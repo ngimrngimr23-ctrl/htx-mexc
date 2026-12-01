@@ -2914,7 +2914,7 @@ def should_preempt(buyer, opp):
 _mexc_xcheck = {}  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
 
 
-async def mexc_cross_check(coin, gate_bid, pct):
+async def mexc_cross_check(coin, gate_bid, spread):
     """Сверка с MEXC (публичный стакан, ключ не нужен): если на MEXC монета стоит около цены HTX,
     а задрана только Gate, — не покупаем: пока монеты дойдут до Gate, цена там обычно вернётся.
     (True, None) — покупать можно (или сверить не с чем); (False, пояснение) — не покупать."""
@@ -2936,9 +2936,15 @@ async def mexc_cross_check(coin, gate_bid, pct):
     if (ma - mb) / mid > D("0.05") or not (D("0.67") < gate_bid / mid < D("1.5")):
         return True, None  # на MEXC пустой стакан или под тем же тикером другая монета — не показатель
     prem = (gate_bid / mid - 1) * 100
-    if prem > D(str(pct)) / 2:
+    # Допуск — доля РЕАЛЬНОГО спреда HTX→Gate (та же настройка, что у медианы: /arb_markets pct 50).
+    # Если HTX дешевле всех, то и при Gate чуть выше MEXC сделка выгодна: важно, чтобы основная
+    # часть спреда была «за счёт дешёвого HTX», а не «за счёт задранной Gate».
+    share = D(str(arb.get("auto_median_share", 50)))
+    allowed = D(str(spread)) * share / 100
+    if prem > allowed:
         return False, (f"на Gate покупают по {fmt(gate_bid)}, а на MEXC цена {fmt(mb)}–{fmt(ma)}: Gate дороже "
-                       f"MEXC на {prem:.2f}% — задрана только Gate, не покупаю")
+                       f"MEXC на {prem:.2f}% при спреде {D(str(spread)):.2f}% (допуск {allowed:.2f}% = "
+                       f"{fmt(share)}% спреда) — задрана в основном Gate, не покупаю")
     return True, None
 
 
@@ -3001,7 +3007,7 @@ async def try_start(coin, cfg, opp, check_only=False):
                                           f"{contract_line(coin, cfg, res)}", every=DAILY)
         return False
 
-    ok, why = await mexc_cross_check(coin, opp["gate_bid"], cfg["pct"])
+    ok, why = await mexc_cross_check(coin, opp["gate_bid"], opp["spread"])
     if not ok:
         await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=DAILY)
         return False
@@ -5541,6 +5547,7 @@ async def cmd_markets(message: types.Message, command: CommandObject):
         "Правило: медиана цены по рынку ниже Gate не больше чем на <b>"
         f"{float(arb.get('auto_median_share', 50)):g}% от спреда HTX→Gate</b> "
         "(при 50% и спреде 6% — не дешевле Gate больше чем на 3%). Задать: /arb_markets pct 50\n"
+        "Тот же допуск у сверки с MEXC (для всех монет): Gate может быть дороже MEXC не больше чем на эту долю спреда.\n"
         f"Мин. спот-рынков у монеты: <b>{arb.get('auto_min_markets', 3)}</b> (HTX и Gate входят в счёт) — "
         f"меньше не покупаю. Задать: /arb_markets 5\n"
         "Список бирж сохранён, но пока не применяется: "
