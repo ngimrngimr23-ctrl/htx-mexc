@@ -16,6 +16,7 @@ BOT = os.environ.get("HALAL_BOT", "CryptoGulfHalal_Bot").strip().lstrip("@")
 TTL_KNOWN = 7 * 24 * 3600   # вердикт может поменяться — бот сам об этом предупреждает
 TTL_NO_RULING = 24 * 3600   # «фатвы пока нет» — новые фатвы появляются нечасто
 TTL_UNKNOWN = 6 * 3600      # прочее «не проверено» перепроверяем чаще
+TTL_TRANSIENT = 15 * 60     # бот не ответил / завис / FloodWait — это сбой, а не ответ: спросим снова скоро
 
 HARAM, HALAL, UNKNOWN = "haram", "halal", "unknown"
 
@@ -102,7 +103,8 @@ class HalalChecker:
         e = self.cache.get(ticker.upper())
         if not e:
             return None
-        ttl = TTL_NO_RULING if e.get("no_ruling") else TTL_UNKNOWN if e["status"] == UNKNOWN else TTL_KNOWN
+        ttl = (TTL_TRANSIENT if e.get("transient") else TTL_NO_RULING if e.get("no_ruling")
+               else TTL_UNKNOWN if e["status"] == UNKNOWN else TTL_KNOWN)
         return e if time.time() - e.get("ts", 0) < ttl else None
 
     async def check(self, ticker, fresh=False):
@@ -122,7 +124,7 @@ class HalalChecker:
             if text is None and note == userbot.SKIPPED:
                 return self.cached(ticker) or _unknown("проверка в очереди")  # пока ждали очереди, уже проверили
             if text is None:
-                res = _unknown(note)
+                res = dict(_unknown(note), transient=True)
             else:
                 res = parse_reply(text, ticker)
                 if res.get("mismatch"):
@@ -130,7 +132,7 @@ class HalalChecker:
             if res["status"] == UNKNOWN and res.get("note"):
                 print("[HALAL] %s: не проверено — %s" % (ticker, res["note"]), flush=True)
         except Exception as e:  # на всякий случай: проверка не должна ронять сканер
-            res = _unknown("ошибка: %s" % type(e).__name__)
+            res = dict(_unknown("ошибка: %s" % type(e).__name__), transient=True)
             print("[HALAL] %s: ошибка %r" % (ticker, e), flush=True)
         res["ts"] = time.time()
         self.cache[ticker] = res

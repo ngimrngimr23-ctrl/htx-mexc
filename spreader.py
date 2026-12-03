@@ -193,6 +193,9 @@ def verdict(sp, gate_ref, spread_pct, markets=None, min_n=MIN_MEDIAN_N, share=50
     median, n = sp.get("median"), sp.get("n") or 0
     if not median or not gate_ref:
         return False, "нет медианы цены по рынку"
+    if not 0.5 < median / float(gate_ref) < 1.5:
+        return False, "медиана %s слишком далеко от Gate — похоже, в Spreader другая монета с тем же тикером" % (
+            ("%.8f" % median).rstrip("0").rstrip("."))
     if n < min_n:
         return False, "монета всего на %d спот-рынках, нужно от %d (/arb_markets)" % (n, min_n)
     below = (float(gate_ref) - median) / float(gate_ref) * 100

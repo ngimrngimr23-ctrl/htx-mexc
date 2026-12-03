@@ -163,7 +163,11 @@ arbitrage.ctx.halal = halal_checker
 arbitrage.ctx.spreader = spreader_checker
 # Монеты, которые ты сам вернул из ЧС после харам-вердикта: их больше не проверяем и не блокируем.
 halal_ignore = set()
-halal_stats = {"skipped": 0, "blocked": 0, "last_log": 0.0}
+halal_stats = {"skipped": 0, "blocked": 0, "last_log": 0.0, "new_this_pass": 0}
+# Сколько НОВЫХ монет (нет в кэше) спрашиваем у халяль-бота за один проход сканера: вопрос
+# занимает до 30 с, и без лимита первый проход с десятком новых монет висел бы минутами.
+# Остальные подождут следующего прохода (сигнал по ним не теряется — кулдаун не ставится).
+HALAL_NEW_PER_PASS = 2
 RENDER_SERVICE = os.environ.get("RENDER_SERVICE_NAME") or "этом сервисе"
 
 # symbol -> timestamp (unix), до которого монета замьючена. Отличается от
@@ -1291,9 +1295,8 @@ def schedule_save():
 
 
 async def save_state():
-    """Сохраняет settings/blacklist/muted_until в Upstash. Вызывается сразу
-    после любого изменения (fire-and-forget из команд), плюс раз в проход
-    сканера как подстраховка."""
+    """Сохраняет settings/blacklist/muted_until/халяль в Upstash. Вызывается сразу
+    после любого изменения (fire-and-forget из команд и проверок)."""
     if not UPSTASH_REDIS_REST_URL or not state_loaded["ok"]:
         return
     await asyncio.gather(
@@ -1428,6 +1431,7 @@ def build_pair_map(gate_data, huobi_data, htx_transfer, gate_contracts):
 
 async def halal_gate(base_coin, pair):
     """Халяль-проверка прямо перед отправкой сигнала: (слать ли, строка для сигнала, вердикт).
+    слать: True / False (не слать) / None (отложить до следующего прохода — лимит новых проверок).
     Вердикт — dict халяль-бота или None, если проверка не делалась."""
     if not settings["halal_check"]:
         return True, "", None
@@ -1439,6 +1443,10 @@ async def halal_gate(base_coin, pair):
             print(f"[HALAL] WARN {base_coin}: строгий режим, а юзербот не настроен — сигнал пропущен", flush=True)
             return False, "", None
         return True, f"🕌 Халяль: проверка не настроена на сервисе {html.escape(RENDER_SERVICE)}", None
+    if halal_checker.cached(base_coin) is None and ub.ready and not ub.cooldown_left():
+        if halal_stats["new_this_pass"] >= HALAL_NEW_PER_PASS:
+            return None, "", None  # спросим на следующем проходе
+        halal_stats["new_this_pass"] += 1
     v = await halal_checker.check(base_coin)
     if v["status"] == halal.HARAM:
         blacklist.add(pair)
@@ -1479,6 +1487,7 @@ async def scanner_task():
                       "blocked_by_profit"):
                 debug_stats[k] = 0
 
+            halal_stats["new_this_pass"] = 0
             if time.time() - halal_stats["last_log"] >= 900 and settings["halal_check"]:
                 halal_stats["last_log"] = time.time()
                 print(f"[HALAL] режим {halal_mode()}; юзербот {ub.describe()}; в кэше {len(halal_checker.cache)}; "
@@ -1707,7 +1716,13 @@ async def scanner_task():
 
                 # ============ ХАЛЯЛЬ (после всех дешёвых фильтров, прямо перед отправкой) ============
                 send, halal_line, halal_verdict = await halal_gate(base_coin, pair)
+                if send is None:
+                    continue  # новых халяль-проверок за проход достаточно — эта монета в следующий
                 if not send:
+                    # Пропущено (харам → ЧС или строгий режим): не перепроверять каждый проход,
+                    # а как обычный сигнал — не чаще кулдауна /cd (и без спама в логе).
+                    alert_memory[pair] = {"time": prev["time"] if prev else now, "last_msg": now,
+                                          "spread": best_spread}
                     continue
 
                 if avg_spread is None:
@@ -1803,10 +1818,14 @@ async def scanner_task():
                     names = []
                     if route.get("best"):
                         names = list(route["best"]["htx"].get("names", [])) + list(route["best"]["gate"].get("names", []))
-                    auto_line = await arbitrage.auto_offer(
-                        base_coin, arbitrage.net_from_names(*names) if names else None, route["contract"],
-                        halal_verdict, best_spread, c["net"], sell_price, buy_price,
-                        settings["fee_htx_pct"] + settings["fee_gate_pct"])
+                    try:
+                        auto_line = await arbitrage.auto_offer(
+                            base_coin, arbitrage.net_from_names(*names) if names else None, route["contract"],
+                            halal_verdict, best_spread, c["net"], sell_price, buy_price,
+                            settings["fee_htx_pct"] + settings["fee_gate_pct"])
+                    except Exception as e:  # сбой автоарбитража не должен терять сигналы всего прохода
+                        print(f"[auto] {base_coin}: {type(e).__name__} {e}", flush=True)
+                        auto_line = f"🤖 Автоарбитраж: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
                     if auto_line:
                         lines.append(auto_line)
                 alert_text = "\n".join(lines)
@@ -1927,7 +1946,7 @@ async def main():
         await bot.set_my_commands(BOT_COMMANDS)
 
         await bot.delete_webhook(drop_pending_updates=True)
-        ub_task = asyncio.create_task(ub.start())  # подключение юзербота не задерживает старт бота
+        ub_task = asyncio.create_task(ub.keep_connected())  # не задерживает старт; не вышло — повторит
         _background_tasks.add(ub_task)
         ub_task.add_done_callback(_background_tasks.discard)
         scanner = asyncio.create_task(scanner_task())

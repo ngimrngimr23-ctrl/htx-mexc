@@ -1093,7 +1093,12 @@ async def _evm_send(net, token, to, want=None):
     deadline = time.time() + 600
     while time.time() < deadline:
         await asyncio.sleep(4)
-        receipt = await rpc(net, "eth_getTransactionReceipt", [tx_hash])
+        try:
+            receipt = await rpc(net, "eth_getTransactionReceipt", [tx_hash])
+        except ExchangeError:
+            raise
+        except Exception:
+            continue  # нода моргнула — транзакция уже отправлена, ждём её дальше, а не шлём заново
         if receipt:
             if int(receipt.get("status", "0x0"), 16) != 1:
                 raise ExchangeError(f"{NET_TITLES[net]}: транзакция {tx_hash} упала")

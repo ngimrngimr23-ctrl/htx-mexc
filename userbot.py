@@ -94,6 +94,16 @@ class UserBot:
             log("юзербот не подключился: %s" % self.last_error, "ERR")
             return False
 
+    async def keep_connected(self, every=300):
+        """Подключается при старте и, если не вышло из-за сети/Telegram, пробует снова раз в
+        every сек. Битую строку сессии не перебираем — её надо заменить."""
+        while True:
+            if self.is_configured() and not self.ready and "недействительна" not in self.last_error:
+                await self.start()
+            if self.ready or not self.is_configured() or "недействительна" in self.last_error:
+                return
+            await asyncio.sleep(every)
+
     async def ask(self, bot, text, is_final, reply_timeout=None, tag="TG", skip_if=None, press=None, observe=None):
         """Отправляет text боту и ждёт ответ. Никогда не бросает исключений.
 
