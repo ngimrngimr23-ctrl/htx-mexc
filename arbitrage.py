@@ -91,6 +91,16 @@ RPC_SPARES = {
     "sol": ["https://api.mainnet.solana.com", "https://solana-rpc.publicnode.com",
             "https://api.mainnet-beta.solana.com"],
 }
+# Запасные ноды по chain id — для сетей, которые бот нашёл сам (Arbitrum, Avalanche…): publicnode,
+# например, на квитанции транзакций в Arbitrum отвечает «Archive requests require a personal token».
+RPC_SPARES_BY_CHAIN = {
+    42161: ["https://arb1.arbitrum.io/rpc", "https://arbitrum.drpc.org", "https://arbitrum-one.public.blastapi.io"],
+    43114: ["https://api.avax.network/ext/bc/C/rpc", "https://avalanche.drpc.org",
+            "https://avalanche-c-chain-rpc.publicnode.com"],
+}
+# Ответы ноды, после которых стоит спросить запасную: лимит запросов или «эта нода такое не отдаёт».
+_RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal token|archive|api key|"
+                            r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX"}
@@ -983,13 +993,16 @@ async def rpc(net, method, params):
     try:
         return await _rpc_once(RPC_URLS[net], net, method, params)
     except ExchangeError as e:
-        # Нода ответила ошибкой по существу — запасная не поможет; но «лимит запросов» — поможет.
-        if not re.search(r"limit|rate|too many|-32005|-32001|-32029", str(e), re.I):
+        # Нода ответила ошибкой по существу — запасная не поможет; но лимит запросов или
+        # «нужен личный токен / архивный запрос» — поможет.
+        if not _RPC_TRY_SPARE.search(str(e)):
             raise
         first = e
     except Exception as e:
         first = e
-    spares = arb.get("networks", {}).get(net, {}).get("rpcs", []) + RPC_SPARES.get(net, [])
+    cid = arb.get("networks", {}).get(net, {}).get("chain_id")
+    spares = (arb.get("networks", {}).get(net, {}).get("rpcs", []) + RPC_SPARES.get(net, [])
+              + RPC_SPARES_BY_CHAIN.get(cid, []))
     for url in dict.fromkeys(u for u in spares if u != RPC_URLS[net]):
         try:
             res = await _rpc_once(url, net, method, params)
@@ -1100,7 +1113,9 @@ async def _evm_send(net, token, to, want=None):
         await asyncio.sleep(4)
         try:
             receipt = await rpc(net, "eth_getTransactionReceipt", [tx_hash])
-        except ExchangeError:
+        except ExchangeError as e:
+            if _RPC_TRY_SPARE.search(str(e)):
+                continue  # нода не отдаёт квитанцию — транзакция уже отправлена, ждём дальше
             raise
         except Exception:
             continue  # нода моргнула — транзакция уже отправлена, ждём её дальше, а не шлём заново
@@ -6125,6 +6140,7 @@ TOPUP_NETS = [
 EVM_KEY_NETS = {"avax": (43114, "avax")}
 TOPUP_MIN = D(10)            # меньше не переводим
 TOPUP_COOLDOWN = 2 * 60      # после перевода столько не переводим снова (деньги в пути)
+TOPUP_HOLD_AFTER_ERROR = 30 * 60  # перевод ушёл, а подтверждение не получили — столько не шлём снова
 
 
 async def _evm_net_by_chain_id(cid, query):
@@ -6186,6 +6202,11 @@ async def topup_step():
     arb.pop("topup_inflight", None)
     arb.pop("topup_pending", None)
     last = arb.get("topup_last") or 0
+    hold = arb.get("topup_hold_until") or 0
+    if time.time() < hold:
+        _topup_say(f"на HTX {fmt(have)} USDT; прошлый перевод не подтвердился — жду зачисления ещё "
+                   f"{int((hold - time.time()) // 60) + 1} мин., повторно не шлю")
+        return
     if time.time() - last < TOPUP_COOLDOWN:
         _topup_say(f"на HTX {fmt(have)} USDT; перевёл {_ago(last)} назад — пауза {TOPUP_COOLDOWN // 60} мин., "
                    f"пока деньги идут")
@@ -6245,14 +6266,21 @@ async def topup_step():
     # подтверждения), пауза не даст отправить ту же сумму второй раз.
     arb["topup_last"] = t_send
     await save()
-    if net == "apt":
-        title = "Aptos"
-        tx = await aptos_send_usdt(address, int(amount * D(10) ** dec))
-        sent = amount
-    else:
-        title = NET_TITLES[net]
-        tx, sent_raw = await evm_send_all(net, token, address, int(amount * D(10) ** dec))
-        sent = D(sent_raw) / D(10) ** dec
+    try:
+        if net == "apt":
+            title = "Aptos"
+            tx = await aptos_send_usdt(address, int(amount * D(10) ** dec))
+            sent = amount
+        else:
+            title = NET_TITLES[net]
+            tx, sent_raw = await evm_send_all(net, token, address, int(amount * D(10) ** dec))
+            sent = D(sent_raw) / D(10) ** dec
+    except Exception:
+        # Перевод мог уйти, а сломалась только проверка подтверждения: 30 мин. не шлём снова —
+        # за это время деньги дойдут до HTX и баланс там покажет, нужно ли ещё.
+        arb["topup_hold_until"] = time.time() + TOPUP_HOLD_AFTER_ERROR
+        await save()
+        raise
     arb["topup_last"] = t_send
     await save()
     _topup_say(f"перевёл {fmt(sent)} USDT ({title})")
