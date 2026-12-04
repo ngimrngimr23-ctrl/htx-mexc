@@ -88,6 +88,8 @@ RPC_SPARES = {
     "eth": ["https://eth.drpc.org", "https://eth-mainnet.public.blastapi.io", "https://ethereum-rpc.publicnode.com"],
     "bsc": ["https://bsc-dataseed1.defibit.io", "https://bsc.drpc.org", "https://bsc-rpc.publicnode.com",
             "https://bsc-dataseed.bnbchain.org"],
+    "sol": ["https://api.mainnet.solana.com", "https://solana-rpc.publicnode.com",
+            "https://api.mainnet-beta.solana.com"],
 }
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron"}
@@ -998,6 +1000,9 @@ async def rpc(net, method, params):
         if net in arb.get("networks", {}):
             arb["networks"][net]["rpc"] = url
         return res
+    if re.search(r"429|too many|rate", str(first), re.I):
+        await asyncio.sleep(3)  # все ноды упёрлись в лимит — короткая пауза и ещё попытка
+        return await _rpc_once(RPC_URLS[net], net, method, params)
     raise first
 
 
@@ -1650,11 +1655,36 @@ async def sol_token_accounts(owner, mint):
     return out
 
 
+_sol_prog_cache = {}
+_sol_scan_at = {}  # mint → когда последний раз искали токен-счета «тяжёлым» запросом
+_sol_off_ata = set()  # mint, у которых монеты нашлись не на ATA: для них баланс только по всем счетам
+
+
 async def sol_balance(mint):
+    """Баланс кошелька бота. Токен — по его основному токен-счёту (ATA) лёгким запросом
+    getTokenAccountBalance: публичная нода Solana жёстко ограничивает getTokenAccountsByOwner
+    (ошибка 429 «Too many requests for a specific RPC call»). Нет ATA — монеты ещё не пришли;
+    тогда раз в минуту проверяем и прочие токен-счета (вдруг биржа прислала не на ATA)."""
     addr = sol_keys()[2]
     if not mint:
         return int((await sol_rpc("getBalance", [addr]))["value"])
-    return sum(a for _, a, _ in await sol_token_accounts(addr, mint))
+    prog = _sol_prog_cache.get(mint)
+    if prog is None:
+        prog = _sol_prog_cache[mint] = await sol_token_program(mint)
+    try:
+        res = await sol_rpc("getTokenAccountBalance", [sol_ata(addr, mint, prog)])
+        amount = int(((res or {}).get("value") or {}).get("amount") or 0)
+    except ExchangeError as e:
+        if not re.search(r"could not find account|Invalid param|not found", str(e), re.I):
+            raise
+        amount = 0
+    if mint not in _sol_off_ata and (amount > 0 or time.time() - _sol_scan_at.get(mint, 0) < 60):
+        return amount
+    _sol_scan_at[mint] = time.time()
+    total = sum(a for _, a, _ in await sol_token_accounts(addr, mint))
+    if total > amount:
+        _sol_off_ata.add(mint)  # монеты лежат не только на ATA — дальше считаем по всем счетам
+    return total
 
 
 async def sol_decimals(mint):
@@ -2746,7 +2776,7 @@ def _err(e):
 def _is_net_error(e):
     """Обрыв связи / таймаут / 5xx биржи — пройдёт само, на следующем проходе."""
     return (isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, RpcUnavailable, json.JSONDecodeError))
-            or bool(re.search(r"HTTP (5\d\d|429)", str(e))))
+            or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit", str(e), re.I)))
 
 
 async def note_once(key, text, every=1800):
