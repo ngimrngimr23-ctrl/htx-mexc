@@ -12,6 +12,7 @@ import os
 
 import arbitrage
 import halal
+import help_text
 import scanner_quality as sq
 import spreader
 import userbot
@@ -298,68 +299,37 @@ def fmt_price(x):
 @dp.message(Command("start"))
 async def start_cmd(message: types.Message):
     settings["chat_id"] = message.chat.id
-    stable_display = "Выкл" if settings["spread_stable_sec"] == 0 else f"{settings['spread_stable_sec']} сек"
-    turnover_display = "Выкл" if settings["min_turnover_usd"] == 0 else f"{settings['min_turnover_usd']:,.0f}$"
-    spm_display = "Выкл (общий /sp)" if settings["spread_percent_gate_to_htx"] == 0 else f"{settings['spread_percent_gate_to_htx']}%"
-    spmax_display = "Выкл" if settings["max_spread_percent"] == 0 else f"{settings['max_spread_percent']}%"
+    schedule_save()
+    arb = arbitrage.arb
     await message.answer(
-        "🔀 <b>Спред-сканер Gate ⇄ HTX (Huobi) запущен</b>\n"
-        "Ищет расхождение цены по ВСЕМ общим USDT-парам на обеих биржах. "
-        "Спред считается по реальным исполнимым ценам топа стакана (bid/ask), "
-        "в обе стороны — берётся направление с большим спредом.\n\n"
+        "🔀 <b>Спред-сканер HTX ⇄ Gate и автоарбитраж</b>\n"
+        "Сигналы будут приходить в этот чат.\n\n"
+        f"Сигнал от чистого спреда: <b>{settings['spread_percent']:g}%</b> (/sp)\n"
+        f"Автоарбитраж: <b>{'вкл' if arb['enabled'] else 'выкл'}</b>, "
+        f"{'🧪 тест' if arb['dry_run'] else '💸 реальные сделки'}, монет в списке: {len(arb['coins'])} (/arb)\n"
+        f"Весь рынок: <b>{'вкл' if arb.get('auto_on') else 'выкл'}</b> (/arb_auto) · "
+        f"Халяль: <b>{halal_mode()}</b> (/halal)\n"
+        f"💾 Upstash: {'подключён' if UPSTASH_REDIS_REST_URL else '⚠️ не настроен — настройки слетят при перезапуске'}\n\n"
+        "Все команды с объяснениями — /help",
+        parse_mode="HTML", reply_markup=help_text.keyboard())
 
-        "⚙️ <b>Команды</b>\n"
-        f"/sp 1.5 — мин. ЧИСТЫЙ % спреда (после торговых комиссий и комиссии вывода), общий для обоих направлений\n"
-        f"   └ сейчас: <b>{settings['spread_percent']}%</b>\n"
-        f"/spm 2 — отдельный порог именно для направления Gate→HTX (0 = использовать общий /sp)\n"
-        f"   └ сейчас: <b>{spm_display}</b>\n"
-        f"/spmax 50 — верхняя отсечка: спреды выше этого % считаются не-арбитражем (разная деноминация одноимённых тикеров), 0 = выключить\n"
-        f"   └ сейчас: <b>{spmax_display}</b>\n"
-        f"/v 100000 — мин. объём торгов за 24ч в $, обязателен на ОБЕИХ биржах сразу (фильтр ликвидности/фантомных спредов)\n"
-        f"   └ сейчас: <b>{settings['min_volume']:,}$</b>\n"
-        f"/mt 500 — мин. сумма в $, которую реально можно прокрутить по глубине стакана (0 = не фильтровать, просто показывать)\n"
-        f"/mp 5 — мин. чистая прибыль сделки в $ после всех комиссий (0 = не фильтровать)\n"
-        f"   └ сейчас: <b>{settings['min_profit_usd']:g}$</b>\n"
-        f"   └ сейчас: <b>{turnover_display}</b>\n"
-        f"/cd 10 — пауза между повторными алертами по одной и той же паре, в минутах\n"
-        f"   └ сейчас: <b>{settings['cooldown_min']} мин</b>\n"
-        f"/ss 30 — спред должен непрерывно держаться выше порога минимум N секунд перед алертом (0 = выключить)\n"
-        f"   └ сейчас: <b>{stable_display}</b>\n"
-        f"/int 4 — как часто проверять спреды, сек\n"
-        f"   └ сейчас: <b>{settings['check_interval']} сек</b>\n"
-        f"/dir — вкл/выкл сигналы Gate→HTX (HTX→Gate есть всегда)\n"
-        f"   └ сейчас: <b>{'оба направления' if settings['scan_gate_to_htx'] else 'только HTX→Gate'}</b>\n"
-        f"/fee 0.2 0.2 — торговые комиссии HTX и Gate (%) для чистого спреда\n"
-        f"/tr — вкл/выкл фильтр «есть общая открытая сеть для перевода»\n"
-        f"   └ сейчас: <b>{'Вкл' if settings['require_transferable'] else 'Выкл'}</b>\n"
-        f"/ca — вкл/выкл отсев монет с разными контрактами на HTX и Gate\n"
-        f"   └ сейчас: <b>{'Вкл' if settings['check_contracts'] else 'Выкл'}</b>\n"
-        f"/b BTC — добавить/убрать монету из чёрного списка (повторный вызов с той же монетой снимает её)\n"
-        f"   └ в ЧС сейчас: <b>{len(blacklist)} шт.</b>\n"
-        f"/bl — показать список монет в ЧС (проверить, что реально добавилось)\n"
-        f"/mute BTC 30 — замьютить монету ВРЕМЕННО на N минут (снимается само)\n"
-        f"   └ в муте сейчас: <b>{len(muted_until)} шт.</b>\n"
-        f"/unmute BTC — снять мут досрочно\n"
-        f"/channel @имя_канала — куда дублировать сигналы (пусто = выкл)\n"
-        f"   └ сейчас: <b>{settings['channel_id'] or 'Не задан'}</b>\n"
-        f"/s — текущий статус настроек\n"
-        f"/debug — воронка последнего прохода сканера (диагностика, если алертов нет)\n"
-        f"/halal — халяль-проверка монет перед сигналом (on/off/only/all, /halal MBL)\n"
-        f"   └ сейчас: <b>{halal_mode()}</b>\n"
-        f"/ask SpreaderApp DGB | Спот — спросить бота через юзербот (и нажать кнопку), увидеть сырой ответ\n"
-        f"/arb — автоарбитраж HTX → кошелёк → Gate (помощь: /arb_help), весь рынок — /arb_auto\n\n"
 
-        f"💾 <b>Upstash</b>: {'подключён — настройки/ЧС/муты переживут перезапуск' if UPSTASH_REDIS_REST_URL else 'не настроен — состояние в памяти, слетит при перезапуске'}\n\n"
+@dp.message(Command("help"))
+async def help_cmd(message: types.Message):
+    await message.answer(help_text.menu_text(), parse_mode="HTML", reply_markup=help_text.keyboard())
 
-        "⚠️ <b>Важно понимать</b>\n"
-        "Это спред между ценами В МОМЕНТ ЗАПРОСА, без учёта комиссий за сделки "
-        "(обычно ~0.1-0.2% на каждой бирже) и БЕЗ учёта времени перевода монеты "
-        "между биржами.\n\n"
-        "🚚 <b>Фильтр перевода (/tr)</b>: сигнал проходит, только если есть "
-        "ОДНА сеть, где на бирже покупки открыт вывод, а на бирже продажи — "
-        "депозит. Статусы HTX — со слов "
-        "HTX, они бывают неточны. Сколько данных HTX реально отдаёт — в /debug.",
-        parse_mode="HTML")
+
+@dp.callback_query(lambda c: (c.data or "").startswith("help:"))
+async def help_button(callback: types.CallbackQuery):
+    key = callback.data[5:]
+    text = help_text.menu_text() if key == "menu" else help_text.section(key, arbitrage.nets_list_text())
+    try:
+        await callback.message.edit_text(text, parse_mode="HTML", reply_markup=help_text.keyboard(
+            None if key == "menu" else key), disable_web_page_preview=True)
+    except Exception:  # то же сообщение (нажали тот же раздел) или старое сообщение — шлём новым
+        await callback.message.answer(text, parse_mode="HTML", reply_markup=help_text.keyboard(
+            None if key == "menu" else key), disable_web_page_preview=True)
+    await callback.answer()
 
 
 @dp.message(Command("channel"))
@@ -1868,31 +1838,55 @@ async def scanner_task():
 
 # ================= WEB & RUN =================
 
-BOT_COMMANDS = [
-    BotCommand(command="start", description="Инфо и список команд"),
-    BotCommand(command="s", description="Текущий статус настроек"),
-    BotCommand(command="debug", description="Диагностика последнего прохода сканера"),
-    BotCommand(command="sp", description="Мин. ЧИСТЫЙ % спреда для алерта"),
-    BotCommand(command="spm", description="Порог спреда именно Gate→HTX"),
-    BotCommand(command="spmax", description="Верхняя отсечка спреда (анти-мусор)"),
-    BotCommand(command="v", description="Мин. объём 24ч на обеих биржах"),
-    BotCommand(command="mt", description="Мин. сумма для прокрутки по стакану"),
-    BotCommand(command="mp", description="Мин. чистая прибыль сделки в $"),
-    BotCommand(command="cd", description="Пауза между повторными алертами"),
-    BotCommand(command="ss", description="Мин. время стабильности спреда"),
-    BotCommand(command="tr", description="Вкл/выкл фильтр общей открытой сети"),
-    BotCommand(command="ca", description="Вкл/выкл отсев разных контрактов"),
-    BotCommand(command="int", description="Как часто проверять спреды, сек"),
-    BotCommand(command="dir", description="Вкл/выкл сигналы Gate→HTX"),
-    BotCommand(command="fee", description="Торговые комиссии для чистого спреда"),
-    BotCommand(command="b", description="Добавить/убрать монету из ЧС"),
-    BotCommand(command="bl", description="Показать список монет в ЧС"),
-    BotCommand(command="mute", description="Временно замьютить монету"),
-    BotCommand(command="unmute", description="Снять мут с монеты"),
-    BotCommand(command="channel", description="Куда дублировать сигналы"),
-    BotCommand(command="halal", description="Халяль-проверка: статус, on/off, only/all, тикер"),
-    BotCommand(command="ask", description="Спросить бота через юзербот (сырой ответ)"),
-] + [BotCommand(command=c, description=d) for c, d in arbitrage.BOT_COMMANDS]
+# Меню команд Telegram (по «/»): самое нужное сверху, дальше по группам. Иконка — группа,
+# как в разделах /help. Команды не переименованы — старые привычки работают.
+BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
+    ("help", "📖 Справка по всем командам"),
+    ("arb", "🤖 Автоарбитраж: что сейчас происходит"),
+    ("arb_list", "🤖 Монеты в автоарбитраже"),
+    ("arb_add", "🤖 Добавить монету: PEPE 3 bsc"),
+    ("arb_pct", "🤖 Новый % у монет: PEPE 2.5 · all 3"),
+    ("arb_del", "🤖 Убрать монету"),
+    ("arb_on", "🤖 Включить автоторговлю"),
+    ("arb_off", "🤖 Выключить автоторговлю"),
+    ("arb_live", "🤖 Реальные сделки on / тест off"),
+    ("arb_stats", "🤖 Прибыль за сутки / неделю / месяц"),
+    ("arb_set", "🤖 Параметры: topup, batch, лесенка"),
+    ("arb_auto", "🌍 Весь рынок: on/off, порог"),
+    ("arb_markets", "🌍 Сверка с медианой: рынки, доля"),
+    ("halal", "🕌 Халяль: статус, on/off, only/all, тикер"),
+    ("stop", "🆘 Остановить спам"),
+    ("arb_resume", "🆘 Снять паузу с монеты"),
+    ("arb_reset", "🆘 Забыть зависшую сделку"),
+    ("s", "🔀 Настройки сканера"),
+    ("sp", "🔀 Порог сигнала: мин. чистый %"),
+    ("v", "🔀 Мин. объём за сутки, $"),
+    ("cd", "🔀 Пауза между сигналами, мин"),
+    ("mt", "🔀 Мин. сумма по стакану, $"),
+    ("mp", "🔀 Мин. чистая прибыль, $"),
+    ("ss", "🔀 Спред держится N сек"),
+    ("spmax", "🔀 Верхняя отсечка спреда"),
+    ("spm", "🔀 Порог для Gate→HTX"),
+    ("dir", "🔀 Сигналы Gate→HTX вкл/выкл"),
+    ("fee", "🔀 Торговые комиссии"),
+    ("tr", "🔀 Фильтр общей сети вкл/выкл"),
+    ("ca", "🔀 Отсев разных контрактов"),
+    ("int", "🔀 Частота проверки, сек"),
+    ("channel", "🔀 Дублировать сигналы в канал"),
+    ("b", "🚫 Монета в ЧС / из ЧС"),
+    ("bl", "🚫 Список ЧС"),
+    ("mute", "🚫 Заглушить монету на N мин"),
+    ("unmute", "🚫 Снять мут"),
+    ("arb_key", "🔑 Ключи бирж и IP сервера"),
+    ("arb_wallet", "🔑 Кошельки бота"),
+    ("arb_net", "🔑 Свои EVM-сети"),
+    ("arb_chains", "🔑 Сети монеты на HTX и Gate"),
+    ("arb_htx", "🔑 Что HTX отдаёт по монете"),
+    ("arb_confirm", "🔑 Подтвердить контракт вручную"),
+    ("ask", "🔧 Спросить бота через юзербот"),
+    ("debug", "🔧 Воронка сканера"),
+    ("start", "Привязать чат и краткий статус"),
+)]
 
 
 async def handle_ping(request):
