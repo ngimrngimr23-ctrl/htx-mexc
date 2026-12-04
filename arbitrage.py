@@ -3017,6 +3017,13 @@ async def try_start(coin, cfg, opp, check_only=False):
         if not ok:
             why_not[coin] = (time.time(), f"автоарбитраж: {why}")
             return False
+    elif cfg.get("min_markets"):
+        ok, why = await median_check(coin, opp, int(cfg["min_markets"]))
+        if not ok:
+            why_not[coin] = (time.time(), f"медиана рынка: {why}")
+            await note_once(f"median:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {html.escape(why)}.",
+                            every=DAILY)
+            return False
 
     if arb["dry_run"] and check_only:
         return False
@@ -5006,6 +5013,10 @@ async def cmd_list(message: types.Message):
             flags.append(f"на HTX {c['htx_coin']}")
         if c.get("probe"):
             flags.append(f"проба {c['probe']:g}$")
+        if c.get("min_markets"):
+            flags.append(f"медиана рынка от {c['min_markets']} рынков")
+        if c.get("auto"):
+            flags.append("🤖 автоарбитраж рынка")
         if coin_paused(coin):
             flags.append(f"⏸ пауза ещё {int((arb['paused'][coin] - time.time()) // 60) + 1} мин.")
         if coin in deals:
@@ -5019,7 +5030,8 @@ async def cmd_list(message: types.Message):
             pass
         lines.append(f"• <b>{coin}</b> — от {c['pct']:g}% · {NET_TITLES.get(net, net)}"
                      + (f" · {', '.join(flags)}" if flags else ""))
-        lines.append(f"   <code>/arb_add {coin} {c['pct']:g} {net}{' ' + format(c['probe'], 'g') if c.get('probe') else ''}</code>")
+        lines.append(f"   <code>/arb_add {coin} {c['pct']:g} {net}{' ' + format(c['probe'], 'g') if c.get('probe') else ''}"
+                     f"{' markets=' + str(c['min_markets']) if c.get('min_markets') else ''}</code>")
     lines.append("\nИзменить — отправь строку с новым процентом · убрать: /arb_del МОНЕТА · спред сейчас: /arb")
     await message.answer("\n".join(lines), parse_mode="HTML")
 
@@ -5131,10 +5143,14 @@ async def cmd_add(message: types.Message, command: CommandObject):
                 cfg["htx_chain"] = a[4:]
             elif a.lower().startswith("gate="):
                 cfg["gate_net"] = a[5:].upper()
+            elif re.fullmatch(r"(?:markets|m|м|рынки)=\d{1,3}", a.lower()):
+                # Мин. число спот-рынков монеты — и сверка цены с медианой рынка (@SpreaderApp)
+                cfg["min_markets"] = int(a.split("=", 1)[1]) or None
             else:
                 cfg["probe"] = abs(float(a.replace(",", ".")))
     except Exception:
         await message.answer("❌ Пример: /arb_add PEPE 3 bsc  ·  /arb_add PEPE 3 bsc 150  ·  /arb_add ATOM 2\n"
+                             "Сверка с медианой рынка: /arb_add PEPE 3 bsc markets=5 (мин. 5 спот-рынков)\n"
                              f"Сети: {nets_list_text()}", parse_mode="HTML")
         return
     await message.answer(await add_coin(coin, cfg), parse_mode="HTML")
@@ -5148,6 +5164,11 @@ async def add_coin(coin, cfg):
     arb.setdefault("stats_coins", {}).setdefault(coin, None)
     text = f"✅ <b>{coin}</b>: от {pct:g}% · {NET_TITLES[net]} · " + \
            (f"проба {cfg['probe']:g}$ → весь баланс" if cfg["probe"] else "сразу весь баланс")
+    if cfg.get("min_markets"):
+        text += (f"\n📊 Сверка с медианой рынка (@SpreaderApp): от {cfg['min_markets']} спот-рынков, медиана ниже "
+                 f"Gate не больше {float(arb.get('auto_median_share', 50)):g}% спреда (/arb_markets pct)")
+        if not (getattr(ctx, "spreader", None) and ctx.spreader.ub.ready):
+            text += "\n⚠️ Юзербот не подключён — пока он не подключится, по этой монете не покупаю"
     # Тикер пишется как на Gate (там продаём). Нет пары на Gate — не добавляем.
     try:
         await gate_symbol(gsym(coin))
@@ -5254,6 +5275,17 @@ def auto_cleanup():
     return gone
 
 
+async def median_check(coin, opp, min_markets):
+    """Сверка с медианой цены по рынку (@SpreaderApp) для монеты, добавленной с markets=N. (ok, почему нет)."""
+    if not getattr(ctx, "spreader", None) or not ctx.spreader.ub.ready:
+        return False, "юзербот не подключён — медиану рынка не проверить"
+    sp = await ctx.spreader.check(coin)
+    if sp["status"] != "ok":
+        return False, "цены по рынку не получил (%s)" % sp.get("note")
+    return spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), None, min_markets,
+                            float(arb.get("auto_median_share", 50)))
+
+
 async def auto_recheck(coin, cfg, opp):
     """Перед покупкой монеты из автоарбитража: всё ещё халяль и рынок подтверждает цену. (ok, почему нет)."""
     hv = ctx.halal.cached(coin) if getattr(ctx, "halal", None) else None
@@ -5321,18 +5353,23 @@ async def cb_add(callback: types.CallbackQuery):
         chat_id,
         f"➕ <b>{coin}</b> в автоарбитраж, сеть {NET_TITLES[net]}.\n"
         f"Напиши процент арбитража (и пробу в $, если нужна): <code>2.5</code> или <code>2.5 20</code>\n"
+        f"Сверка с медианой рынка — добавь в конце мин. число спот-рынков: <code>2.5 m5</code>\n"
         f"<i>= /arb_add {coin} &lt;процент&gt; {net}</i>",
         parse_mode="HTML",
         reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: процент, например 2.5"))
 
 
-@router.message(F.text.regexp(r"^\s*\d+(?:[.,]\d+)?%?(?:\s+\d+(?:[.,]\d+)?\$?)?\s*$"))
+@router.message(F.text.regexp(r"(?i)^\s*\d+(?:[.,]\d+)?%?(?:\s+\d+(?:[.,]\d+)?\$?)?(?:\s+[mм]=?\d{1,3})?\s*$"))
 async def pending_add_reply(message: types.Message):
-    """Ответ на кнопку «в автоарбитраж»: «2.5» или «2.5 20» (процент и проба)."""
+    """Ответ на кнопку «в автоарбитраж»: «2.5», «2.5 20» (процент и проба), в конце можно «m5» —
+    мин. 5 спот-рынков и сверка с медианой рынка."""
     p = pending_add.get(message.chat.id)
     if not p or time.time() - p["ts"] > 600 or not _is_admin(message.from_user.id):
         return
     parts = message.text.replace(",", ".").replace("%", "").replace("$", "").split()
+    min_markets = None
+    if parts and re.fullmatch(r"(?i)[mм]=?\d{1,3}", parts[-1]):
+        min_markets = int(re.sub(r"\D", "", parts.pop())) or None
     pct = abs(float(parts[0]))
     probe = abs(float(parts[1])) if len(parts) > 1 else 0
     if pct <= 0:
@@ -5341,6 +5378,8 @@ async def pending_add_reply(message: types.Message):
     pending_add.pop(message.chat.id, None)
     ctx.chat_set(message.chat.id)
     cfg = {"pct": pct, "net": p["net"], "probe": probe, "htx_chain": None, "gate_net": None}
+    if min_markets:
+        cfg["min_markets"] = min_markets
     await message.answer(await add_coin(p["coin"], cfg), parse_mode="HTML")
 
 
@@ -6262,7 +6301,7 @@ BOT_COMMANDS = [
     ("arb_help", "Автоарбитраж: помощь"),
     ("arb_list", "Список монет в автоарбитраже"),
     ("arb_stats", "Сделки и прибыль за сутки / неделю / месяц"),
-    ("arb_add", "Добавить монету: PEPE 3 bsc [проба$]"),
+    ("arb_add", "Добавить монету: PEPE 3 bsc [проба$] [markets=5]"),
     ("arb_del", "Убрать монету из автоарбитража"),
     ("arb_auto", "Автоарбитраж всего рынка: on/off, порог"),
     ("arb_markets", "Сверка цены по рынку: мин. число рынков (/arb_markets 5)"),
