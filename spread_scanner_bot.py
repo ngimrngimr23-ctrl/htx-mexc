@@ -1845,7 +1845,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb", "🤖 Автоарбитраж: что сейчас происходит"),
     ("arb_list", "🤖 Монеты в автоарбитраже"),
     ("arb_add", "🤖 Добавить монету: PEPE 3 bsc"),
-    ("arb_pct", "🤖 Новый % у монет: PEPE 2.5 · all 3"),
+    ("arb_pct", "🤖 Новый % и рынки: PEPE 2.5 m5 · all 3"),
     ("arb_del", "🤖 Убрать монету"),
     ("arb_on", "🤖 Включить автоторговлю"),
     ("arb_off", "🤖 Выключить автоторговлю"),

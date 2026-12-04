@@ -5601,18 +5601,25 @@ async def cmd_markets(message: types.Message, command: CommandObject):
 
 @router.message(Command("arb_pct"))
 async def cmd_pct(message: types.Message, command: CommandObject):
-    """/arb_pct PEPE 3 · /arb_pct PEPE DKA 3 · /arb_pct all 3 — новый % арбитража у монет из списка."""
+    """/arb_pct PEPE 3 · /arb_pct PEPE 3 m5 · /arb_pct PEPE m5 · /arb_pct PEPE DKA 3 · /arb_pct all 3 m0 —
+    новый % арбитража и/или мин. число спот-рынков (сверка с медианой рынка) у монет из списка."""
     if not await _guard(message):
         return
-    args = (command.args or "").replace(",", ".").replace("%", "").split()
-    try:
-        pct = float(args[-1])
-        names = args[:-1]
-        if pct <= 0 or pct > 100 or not names:
-            raise ValueError
-    except (ValueError, IndexError):
-        await message.answer("Пример: /arb_pct PEPE 3 · /arb_pct PEPE DKA 3 · /arb_pct all 3 (все монеты, "
-                             "кроме взятых автоарбитражем рынка — у них порог /arb_auto)")
+    pct = markets = None
+    names = []
+    for a in (command.args or "").replace(",", ".").replace("%", "").split():
+        m = re.fullmatch(r"(?i)(?:markets=|m=?|м=?)(\d{1,3})", a)
+        if m:
+            markets = int(m.group(1))
+        elif re.fullmatch(r"\d+(?:\.\d+)?", a):
+            pct = float(a)
+        else:
+            names.append(a)
+    if not names or (pct is None and markets is None) or (pct is not None and not 0 < pct <= 100):
+        await message.answer(
+            "Примеры:\n/arb_pct PEPE 3 — новый %\n/arb_pct PEPE 3 m5 — % и мин. 5 спот-рынков (сверка с медианой)\n"
+            "/arb_pct PEPE m5 — только рынки · m0 — выключить сверку с медианой\n"
+            "/arb_pct PEPE DKA 3 — несколько монет · /arb_pct all 3 — все (кроме монет автоарбитража рынка)")
         return
     if len(names) == 1 and names[0].lower() in ("all", "все", "всё"):
         coins = [c for c, cfg in arb["coins"].items() if not cfg.get("auto")]
@@ -5628,17 +5635,37 @@ async def cmd_pct(message: types.Message, command: CommandObject):
         return
     changed, live = [], []
     for c in coins:
-        old = arb["coins"][c].get("pct")
-        arb["coins"][c]["pct"] = pct
-        changed.append(f"{c} {old:g}% → {pct:g}%" if isinstance(old, (int, float)) else f"{c} → {pct:g}%")
+        cfg, parts = arb["coins"][c], []
+        if pct is not None:
+            old = cfg.get("pct")
+            cfg["pct"] = pct
+            parts.append(f"{old:g}% → {pct:g}%" if isinstance(old, (int, float)) else f"{pct:g}%")
+        if markets is not None:
+            old = cfg.get("min_markets")
+            if markets:
+                cfg["min_markets"] = markets
+            else:
+                cfg.pop("min_markets", None)
+            parts.append("рынки " + (f"{old}" if old else "без сверки") + " → "
+                         + (f"от {markets} (сверка с медианой)" if markets else "без сверки с медианой"))
+        changed.append(f"{c}: " + ", ".join(parts))
         d = deals.get(c)
         if d is not None:
-            d["cfg"]["pct"] = pct  # идущая сделка тоже: докупка и цель продажи — уже по новому %
+            # Идущая сделка тоже: докупка и цель продажи — уже по новому %, проверка рынков — у следующей покупки.
+            if pct is not None:
+                d["cfg"]["pct"] = pct
+            if markets is not None:
+                if markets:
+                    d["cfg"]["min_markets"] = markets
+                else:
+                    d["cfg"].pop("min_markets", None)
             live.append(c)
     await save()
-    text = "✅ Новый процент арбитража:\n" + "\n".join(f"• {html.escape(x)}" for x in changed)
-    if live:
+    text = "✅ Изменил:\n" + "\n".join(f"• {html.escape(x)}" for x in changed)
+    if live and pct is not None:
         text += f"\nУ идущих сделок ({', '.join(live)}) — тоже сразу: докупка и цель продажи по новому %."
+    if markets and not (getattr(ctx, "spreader", None) and ctx.spreader.ub.ready):
+        text += "\n⚠️ Юзербот не подключён — пока он не подключится, монеты со сверкой рынков не покупаю"
     if missing:
         text += f"\n❔ Нет в списке: {', '.join(missing)}"
     await message.answer(text, parse_mode="HTML")
@@ -6364,7 +6391,7 @@ BOT_COMMANDS = [
     ("arb_stats", "Сделки и прибыль за сутки / неделю / месяц"),
     ("arb_add", "Добавить монету: PEPE 3 bsc [проба$] [markets=5]"),
     ("arb_del", "Убрать монету из автоарбитража"),
-    ("arb_pct", "Новый % у монет: PEPE 3 · all 3"),
+    ("arb_pct", "Новый % и рынки: PEPE 3 m5 · all 3"),
     ("arb_auto", "Автоарбитраж всего рынка: on/off, порог"),
     ("arb_markets", "Сверка цены по рынку: мин. число рынков (/arb_markets 5)"),
     ("arb_chains", "Сети монеты на HTX и Gate"),
