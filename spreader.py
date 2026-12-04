@@ -181,10 +181,7 @@ def market_check(rows, gate_ref, spread_pct, markets=None, share=50):
     return True, ", ".join(parts) + tail
 
 
-MIN_MEDIAN_N = 3  # медиана по 1–2 биржам (а это почти одни HTX и Gate) — не показатель
-
-
-def verdict(sp, gate_ref, spread_pct, markets=None, min_n=MIN_MEDIAN_N, share=50):
+def verdict(sp, gate_ref, spread_pct, markets=None, share=50):
     """(ok, пояснение) по результату check(): по таблице бирж, если она есть, иначе по медиане.
     Медиана — цена монеты по всем спот-рынкам из Spreader; правило то же: не ниже Gate больше
     чем на половину спреда HTX→Gate."""
@@ -196,8 +193,9 @@ def verdict(sp, gate_ref, spread_pct, markets=None, min_n=MIN_MEDIAN_N, share=50
     if not 0.5 < median / float(gate_ref) < 1.5:
         return False, "медиана %s слишком далеко от Gate — похоже, в Spreader другая монета с тем же тикером" % (
             ("%.8f" % median).rstrip("0").rstrip("."))
-    if n < min_n:
-        return False, "монета всего на %d спот-рынках, нужно от %d (/arb_markets)" % (n, min_n)
+    if 0 < n <= 2:
+        # Только HTX и Gate: медиана — середина между ними, сравнивать не с чем. Покупаем как обычно.
+        return True, "монета только на HTX и Gate — сверять с рынком не с чем"
     below = (float(gate_ref) - median) / float(gate_ref) * 100
     allowed = float(spread_pct) * float(share) / 100
     note = "медиана по %d спот-рынкам %s (%+.2f%% к Gate; допуск −%.2f%% = %g%% спреда)" % (
