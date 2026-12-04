@@ -5639,15 +5639,20 @@ async def cmd_pct(message: types.Message, command: CommandObject):
         if pct is not None:
             old = cfg.get("pct")
             cfg["pct"] = pct
-            parts.append(f"{old:g}% → {pct:g}%" if isinstance(old, (int, float)) else f"{pct:g}%")
+            if old != pct:
+                parts.append(f"{old:g}% → {pct:g}%" if isinstance(old, (int, float)) else f"{pct:g}%")
         if markets is not None:
             old = cfg.get("min_markets")
             if markets:
                 cfg["min_markets"] = markets
             else:
                 cfg.pop("min_markets", None)
-            parts.append("рынки " + (f"{old}" if old else "без сверки") + " → "
-                         + (f"от {markets} (сверка с медианой)" if markets else "без сверки с медианой"))
+            if (old or 0) != markets:
+                was = f"от {old} рынков" if old else "выкл"
+                now = f"от {markets} рынков" if markets else "выкл"
+                parts.append(f"сверка с медианой: {was} → {now}")
+        if not parts:
+            parts.append("без изменений")
         changed.append(f"{c}: " + ", ".join(parts))
         d = deals.get(c)
         if d is not None:
