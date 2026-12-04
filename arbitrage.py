@@ -5060,6 +5060,10 @@ async def cmd_list(message: types.Message):
             flags.append(f"проба {c['probe']:g}$")
         if c.get("min_markets"):
             flags.append(f"медиана рынка от {c['min_markets']} рынков")
+        km = ctx.spreader.known_markets(coin) if getattr(ctx, "spreader", None) else None
+        if km:
+            flags.append(f"реально рынков: {km[0]}{' ⚠️' if c.get('min_markets') and km[0] < c['min_markets'] else ''}"
+                         f" ({_ago(km[1])} назад)")
         if c.get("auto"):
             flags.append("🤖 автоарбитраж рынка")
         if coin_paused(coin):
@@ -5157,6 +5161,8 @@ async def cmd_add(message: types.Message, command: CommandObject):
                              f"Сети: {nets_list_text()}", parse_mode="HTML")
         return
     await message.answer(await add_coin(coin, cfg), parse_mode="HTML")
+    if cfg.get("min_markets") and coin in arb["coins"]:
+        spawn(report_markets(message.chat.id, [coin]))
 
 
 async def add_coin(coin, cfg):
@@ -5384,6 +5390,8 @@ async def pending_add_reply(message: types.Message):
     if min_markets:
         cfg["min_markets"] = min_markets
     await message.answer(await add_coin(p["coin"], cfg), parse_mode="HTML")
+    if min_markets and p["coin"] in arb["coins"]:
+        spawn(report_markets(message.chat.id, [p["coin"]]))
 
 
 @router.message(Command("arb_htx"))
@@ -5599,6 +5607,27 @@ async def cmd_markets(message: types.Message, command: CommandObject):
         parse_mode="HTML")
 
 
+async def report_markets(chat_id, coins):
+    """Сколько спот-рынков у монет на самом деле (по @SpreaderApp) — отдельным сообщением.
+    Спрашивает по очереди через юзербот, поэтому идёт в фоне и может занять пару минут."""
+    sp = getattr(ctx, "spreader", None)
+    if not sp or not sp.ub.ready or not coins:
+        return
+    lines = []
+    for c in coins:
+        res = await sp.check(c)
+        need = (arb["coins"].get(c) or {}).get("min_markets")
+        n = res.get("n") if res["status"] == "ok" else None
+        if n is None:
+            lines.append(f"• {c}: ❔ не узнал ({html.escape(str(res.get('note') or '')[:60])})")
+        else:
+            mark = "" if not need else (" ✅" if n >= need else f" ⚠️ меньше {need} — покупать не будет")
+            lines.append(f"• {c}: {n}{mark}")
+    text = "📊 <b>Сколько спот-рынков реально</b> (по @SpreaderApp, HTX и Gate в счёт):\n" + "\n".join(lines)
+    for i in range(0, len(text), 3900):
+        await ctx.bot.send_message(chat_id, text[i:i + 3900], parse_mode="HTML")
+
+
 @router.message(Command("arb_pct"))
 async def cmd_pct(message: types.Message, command: CommandObject):
     """/arb_pct PEPE 3 · /arb_pct PEPE 3 m5 · /arb_pct PEPE m5 · /arb_pct PEPE DKA 3 · /arb_pct all 3 m0 —
@@ -5669,11 +5698,17 @@ async def cmd_pct(message: types.Message, command: CommandObject):
     text = "✅ Изменил:\n" + "\n".join(f"• {html.escape(x)}" for x in changed)
     if live and pct is not None:
         text += f"\nУ идущих сделок ({', '.join(live)}) — тоже сразу: докупка и цель продажи по новому %."
-    if markets and not (getattr(ctx, "spreader", None) and ctx.spreader.ub.ready):
+    ub_ready = bool(getattr(ctx, "spreader", None) and ctx.spreader.ub.ready)
+    if markets and not ub_ready:
         text += "\n⚠️ Юзербот не подключён — пока он не подключится, монеты со сверкой рынков не покупаю"
+    elif markets:
+        text += f"\n⏳ Проверяю, сколько рынков реально у {len(coins)} монет — пришлю отдельным сообщением" + \
+                (" (по очереди, займёт пару минут)" if len(coins) > 5 else "")
     if missing:
         text += f"\n❔ Нет в списке: {', '.join(missing)}"
     await message.answer(text, parse_mode="HTML")
+    if markets and ub_ready:
+        spawn(report_markets(message.chat.id, coins))
 
 
 @router.message(Command("arb_del"))

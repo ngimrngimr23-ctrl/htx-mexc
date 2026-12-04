@@ -215,6 +215,11 @@ class SpreaderChecker:
     def __init__(self, ub):
         self.ub = ub
         self.cache = {}
+        self.markets = {}  # ТИКЕР -> (сколько спот-рынков у монеты, когда узнали) — живёт дольше кэша цен
+
+    def known_markets(self, ticker):
+        """Последнее известное число спот-рынков монеты: (n, когда) или None."""
+        return self.markets.get(ticker.upper())
 
     def cached(self, ticker):
         e = self.cache.get(ticker.upper())
@@ -252,5 +257,9 @@ class SpreaderChecker:
         if res["status"] != "ok":
             print("[SPREADER] %s: не проверено — %s" % (ticker, res["note"]), flush=True)
         res["ts"] = time.time()
+        if res["status"] == "ok":
+            n = res.get("n") or len({r["ex"] for r in res.get("rows", [])}) or None
+            if n:
+                self.markets[ticker] = (n, res["ts"])
         self.cache[ticker] = res
         return res
