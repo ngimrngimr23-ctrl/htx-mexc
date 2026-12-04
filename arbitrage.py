@@ -5641,6 +5641,51 @@ async def cmd_markets(message: types.Message, command: CommandObject):
         parse_mode="HTML")
 
 
+@router.message(Command("arb_pct"))
+async def cmd_pct(message: types.Message, command: CommandObject):
+    """/arb_pct PEPE 3 · /arb_pct PEPE DKA 3 · /arb_pct all 3 — новый % арбитража у монет из списка."""
+    if not await _guard(message):
+        return
+    args = (command.args or "").replace(",", ".").replace("%", "").split()
+    try:
+        pct = float(args[-1])
+        names = args[:-1]
+        if pct <= 0 or pct > 100 or not names:
+            raise ValueError
+    except (ValueError, IndexError):
+        await message.answer("Пример: /arb_pct PEPE 3 · /arb_pct PEPE DKA 3 · /arb_pct all 3 (все монеты, "
+                             "кроме взятых автоарбитражем рынка — у них порог /arb_auto)")
+        return
+    if len(names) == 1 and names[0].lower() in ("all", "все", "всё"):
+        coins = [c for c, cfg in arb["coins"].items() if not cfg.get("auto")]
+        missing = []
+    else:
+        want = [re.sub(r"[^A-Z0-9]", "", n.upper()) for n in names]
+        want = [c[:-4] if c.endswith("USDT") and len(c) > 4 else c for c in want]
+        coins = [c for c in want if c in arb["coins"]]
+        missing = [c for c in want if c and c not in arb["coins"]]
+    if not coins:
+        await message.answer("❌ Таких монет нет в списке автоарбитража" + (f": {', '.join(missing)}" if missing else "")
+                             + " (список — /arb_list)")
+        return
+    changed, live = [], []
+    for c in coins:
+        old = arb["coins"][c].get("pct")
+        arb["coins"][c]["pct"] = pct
+        changed.append(f"{c} {old:g}% → {pct:g}%" if isinstance(old, (int, float)) else f"{c} → {pct:g}%")
+        d = deals.get(c)
+        if d is not None:
+            d["cfg"]["pct"] = pct  # идущая сделка тоже: докупка и цель продажи — уже по новому %
+            live.append(c)
+    await save()
+    text = "✅ Новый процент арбитража:\n" + "\n".join(f"• {html.escape(x)}" for x in changed)
+    if live:
+        text += f"\nУ идущих сделок ({', '.join(live)}) — тоже сразу: докупка и цель продажи по новому %."
+    if missing:
+        text += f"\n❔ Нет в списке: {', '.join(missing)}"
+    await message.answer(text, parse_mode="HTML")
+
+
 @router.message(Command("arb_del"))
 async def cmd_del(message: types.Message, command: CommandObject):
     if not await _guard(message):
@@ -6361,6 +6406,7 @@ BOT_COMMANDS = [
     ("arb_stats", "Сделки и прибыль за сутки / неделю / месяц"),
     ("arb_add", "Добавить монету: PEPE 3 bsc [проба$] [markets=5]"),
     ("arb_del", "Убрать монету из автоарбитража"),
+    ("arb_pct", "Новый % у монет: PEPE 3 · all 3"),
     ("arb_auto", "Автоарбитраж всего рынка: on/off, порог"),
     ("arb_markets", "Сверка цены по рынку: мин. число рынков (/arb_markets 5)"),
     ("arb_chains", "Сети монеты на HTX и Gate"),
