@@ -1809,6 +1809,12 @@ async def scanner_task():
                         names = list(route["best"]["htx"].get("names", [])) + list(route["best"]["gate"].get("names", []))
                     net = arbitrage.net_from_names(*names) if names else None
                     if net:
+                        # «Отработать»: сразу в работу на 30 мин. с порогом сигнала (/sp) + торговые комиссии —
+                        # бот покупает, пока чистый спред не ниже /sp, проверки MEXC и медианы — как обычно.
+                        go_pct = round(settings["spread_percent"] + settings["fee_htx_pct"] + settings["fee_gate_pct"], 2)
+                        rows.append([InlineKeyboardButton(
+                            text=f"⚡ Отработать сейчас (от {settings['spread_percent']:g}% чистыми)",
+                            callback_data=f"arbgo:{base_coin}:{net}:{go_pct:g}")])
                         rows.append([InlineKeyboardButton(
                             text=f"➕ {base_coin} в автоарбитраж ({arbitrage.NET_TITLES[net]})",
                             callback_data=f"arbadd:{base_coin}:{net}")])

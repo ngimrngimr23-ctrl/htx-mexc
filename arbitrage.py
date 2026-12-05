@@ -5061,6 +5061,9 @@ async def cmd_list(message: types.Message):
             flags.append(f"спот-рынков: {km[0]}{' (только HTX и Gate)' if km[0] <= 2 else ''} ({_ago(km[1])} назад)")
         if c.get("auto"):
             flags.append("🤖 автоарбитраж рынка")
+        if c.get("temp_until"):
+            flags.append(f"⚡ отработать сейчас — уберётся через {max(0, int((c['temp_until'] - time.time()) // 60))} мин. "
+                         f"без сделки")
         if coin_paused(coin):
             flags.append(f"⏸ пауза ещё {int((arb['paused'][coin] - time.time()) // 60) + 1} мин.")
         if coin in deals:
@@ -5257,11 +5260,11 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
 
 
 def auto_cleanup():
-    """Убирает монеты автоарбитража, по которым давно не было сигналов и нет сделки/остатка."""
+    """Убирает монеты автоарбитража рынка и «⚡ Отработать», у которых вышло время и нет сделки/остатка."""
     now, gone = time.time(), []
     for coin, cfg in list(arb["coins"].items()):
-        if cfg.get("auto") and now > cfg.get("auto_until", 0) and coin not in deals \
-                and coin not in arb.get("carry", {}):
+        until = cfg.get("auto_until", 0) if cfg.get("auto") else cfg.get("temp_until")
+        if until and now > until and coin not in deals and coin not in arb.get("carry", {}):
             arb["coins"].pop(coin, None)
             gone.append(coin)
     return gone
@@ -5348,6 +5351,43 @@ async def cb_add(callback: types.CallbackQuery):
         f"<i>= /arb_add {coin} &lt;процент&gt; {net}</i>",
         parse_mode="HTML",
         reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: процент, например 2.5"))
+
+
+@router.callback_query(F.data.startswith("arbgo:"))
+async def cb_go(callback: types.CallbackQuery):
+    """Кнопка «⚡ Отработать сейчас» под сигналом: монета сразу в работу на AUTO_TTL с процентом
+    из кнопки (порог сигнала + торговые комиссии). Проверки перед покупкой — как у всех монет."""
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    try:
+        coin, net, pct = callback.data.split(":")[1:4]
+        pct = float(pct)
+        if net not in NET_TITLES or not 0 < pct <= 100:
+            raise ValueError
+    except Exception:
+        await callback.answer("Не разобрал кнопку")
+        return
+    chat_id = callback.message.chat.id
+    ctx.chat_set(chat_id)
+    cfg0 = arb["coins"].get(coin)
+    if cfg0 is not None:
+        if cfg0.get("temp_until"):
+            cfg0["temp_until"] = time.time() + AUTO_TTL
+        await callback.answer(f"{coin} уже в работе (от {cfg0.get('pct', 0):g}%)")
+        return
+    await callback.answer("⚡ Беру в работу")
+    cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,
+           "temp_until": time.time() + AUTO_TTL}
+    text = await add_coin(coin, cfg)
+    if coin in arb["coins"]:
+        text += (f"\n⚡ Отрабатываю сейчас: покупаю, пока спред ≥ {pct:g}% (чистыми ≈ порог сигнала). "
+                 f"Если за {AUTO_TTL // 60} мин. сделки не будет — монета уберётся из списка сама.")
+        if not arb["enabled"]:
+            text += "\n⚠️ Автоарбитраж выключен — включи /arb_on, иначе покупки не будет"
+        elif arb["dry_run"]:
+            text += "\n🧪 Тестовый режим — бот только напишет, что купил бы (/arb_live on — реальные сделки)"
+    await ctx.bot.send_message(chat_id, text, parse_mode="HTML")
 
 
 @router.message(F.text.regexp(r"^\s*\d+(?:[.,]\d+)?%?(?:\s+\d+(?:[.,]\d+)?\$?)?\s*$"))
