@@ -231,12 +231,26 @@ class SpreaderChecker:
             if hit:
                 return hit
         try:
-            # Кнопку «Spot» не жмём: таблицу бирж Spreader присылает в новом формате Telegram,
-            # и юзербот видит вместо неё пустое сообщение. Хватает медианы из карточки.
-            text, note = await self.ub.ask(BOT, ticker, lambda t: is_final(t, ticker), tag="SPREADER",
-                                           skip_if=None if fresh else (lambda: self.cached(ticker) is not None))
-            if text is None and note == userbot.SKIPPED:
-                return self.cached(ticker) or _unknown("проверка в очереди")
+            # Сначала инлайн-запрос («@SpreaderApp DGB»): один запрос без переписки — быстрее и почти
+            # без риска FloodWait; карточка там та же. Под одним тикером бывает несколько монет —
+            # берём результат, где в карточке именно наш тикер.
+            text = note = None
+            results, inote = await self.ub.inline(BOT, ticker)
+            for r in list(results or []):
+                t = getattr(getattr(r, "message", None), "message", None) or ""
+                c = parse_card(t, ticker)
+                if c["median"] is not None and not c["mismatch"]:
+                    text = t
+                    break
+            if text is None:
+                # Запасной путь — обычное сообщение боту. Кнопку «Spot» не жмём: таблицу бирж Spreader
+                # присылает в новом формате Telegram, юзербот видит её пустой. Хватает медианы из карточки.
+                text, note = await self.ub.ask(BOT, ticker, lambda t: is_final(t, ticker), tag="SPREADER",
+                                               skip_if=None if fresh else (lambda: self.cached(ticker) is not None))
+                if text is None and note == userbot.SKIPPED:
+                    return self.cached(ticker) or _unknown("проверка в очереди")
+                if text is None and inote:
+                    note = "%s; инлайн: %s" % (note, inote)
             if text is None:
                 res = _unknown(note)
             else:
