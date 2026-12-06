@@ -646,42 +646,6 @@ async def halal_cmd(message: types.Message, command: CommandObject):
         parse_mode="HTML")
 
 
-@dp.message(Command("inline"))
-async def inline_cmd(message: types.Message, command: CommandObject):
-    """/inline SpreaderApp DGB — инлайн-запрос к боту от имени юзербота: что он отдаёт текстом."""
-    parts = (command.args or "").split(maxsplit=1)
-    if len(parts) < 2:
-        await message.answer("Пример: /inline SpreaderApp DGB — как «@SpreaderApp DGB» в любом чате")
-        return
-    bot_name, query = parts[0].lstrip("@"), parts[1]
-    if not ub.ready:
-        await message.answer(f"⚠️ Юзербот: {html.escape(ub.describe())}")
-        return
-    await message.answer(f"⏳ Инлайн-запрос @{bot_name}: {html.escape(query)}…", parse_mode="HTML")
-    results, note = await ub.inline(bot_name, query)
-    if results is None:
-        await message.answer(f"❔ {html.escape(note)}")
-        return
-    if not results:
-        await message.answer("Пусто: бот ничего не вернул")
-        return
-    out = [f"📨 @{bot_name} вернул {len(results)} результат(ов):"]
-    for i, r in enumerate(list(results)[:5], 1):
-        msg = getattr(r, "message", None)
-        text = getattr(msg, "message", None) or ""
-        out.append(f"\n<b>#{i}</b> тип: {html.escape(str(getattr(r, 'type', '?')))} · "
-                   f"сообщение: {html.escape(type(msg).__name__ if msg else '—')}, текст {len(text)} симв.")
-        if getattr(r, "title", None):
-            out.append("заголовок: " + html.escape(str(r.title)[:200]))
-        if getattr(r, "description", None):
-            out.append("описание: " + html.escape(str(r.description)[:300]))
-        if text:
-            out.append("<pre>" + html.escape(text[:1500]) + "</pre>")
-    t = "\n".join(out)
-    for i in range(0, len(t), 3900):
-        await message.answer(t[i:i + 3900], parse_mode="HTML", disable_web_page_preview=True)
-
-
 @dp.message(Command("ask"))
 async def ask_cmd(message: types.Message, command: CommandObject):
     """/ask SpreaderApp DGB — отправить текст боту от имени юзербота и показать сырой ответ."""
@@ -1926,7 +1890,6 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb_htx", "🔑 Что HTX отдаёт по монете"),
     ("arb_confirm", "🔑 Подтвердить контракт вручную"),
     ("ask", "🔧 Спросить бота через юзербот"),
-    ("inline", "🔧 Инлайн-запрос к боту через юзербот"),
     ("debug", "🔧 Воронка сканера"),
     ("start", "Привязать чат и краткий статус"),
 )]
