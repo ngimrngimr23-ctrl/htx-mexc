@@ -590,8 +590,12 @@ def ex_menu_text():
         if not (ex_on("buy", k) or ex_on("sell", k)):
             continue
         lines.append(f"{title}: " + (f"✅ данные идут, пар {st['pairs']}" if st["ok"] else f"⚠️ {html.escape(str(st['err']))}"))
+    bx = exchanges._nets_cache["bingx"]
+    lines.append("Сети BingX: " + ("✅ по ключу" if exchanges.BINGX["key"] and not bx.get("err") else
+                                   f"⚠️ {html.escape(str(bx.get('err')))}" if exchanges.BINGX["key"] else
+                                   "❔ нужен ключ только на чтение — /arb_key bingx КЛЮЧ СЕКРЕТ"))
     lines += ["", "HTX → Gate — основная связка (и автоарбитраж). Связки с BingX, DigiFinex, Bybit — только сигналы "
-              "для ручной сделки; ключи не нужны."]
+              "для ручной сделки. Сигнал не придёт, если на одной из бирж перевод закрыт (/tr)."]
     return "\n".join(lines)
 
 
@@ -1660,6 +1664,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     debug_stats["multi_candidates"] = len(cands)
 
     dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
+    bxn = await exchanges.nets_bingx(http_session) if "bingx" in data else {}
 
     def nets(ex, coin):
         if ex == "htx":
@@ -1668,7 +1673,9 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             return sq.unify_gate(gate_contracts.get(coin)) or None
         if ex == "digifinex":
             return dfx.get(coin) or None
-        return None  # BingX / Bybit без ключа сети не отдают
+        if ex == "bingx":
+            return bxn.get(coin) or None  # только с ключом /arb_key bingx
+        return None  # Bybit без ключа сети не отдаёт
 
     async def get_book(ex, pair):
         if ex == "htx":
@@ -1722,7 +1729,9 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             tline, fline = "🚚 ⚠️ Сети бирж не сопоставились — проверь вручную", ""
         else:
             unknown = [x for x, n in ((B, nets(b, coin)), (S, nets(sl, coin))) if not n]
-            tline = f"🚚 ❔ {', '.join(unknown)} без ключа сети не отдаёт — перевод проверь вручную"
+            tline = (f"🚚 ❔ {', '.join(unknown)}: сети неизвестны"
+                     + (" (BingX — задай ключ на чтение: /arb_key bingx)" if "BingX" in unknown and not exchanges.BINGX["key"] else "")
+                     + f"; на {B if B not in unknown else S} перевод открыт — остальное проверь вручную")
             fline = ""
         cline = {"ok": "🔗 Контракт: ✅ совпадает",
                  "mismatch": "🔗 Контракт: ⛔ РАЗНЫЙ — скорее всего разные монеты"}.get(

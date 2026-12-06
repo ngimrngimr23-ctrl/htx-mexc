@@ -39,6 +39,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 import aiohttp
 
+import exchanges
 import spreader
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramRetryAfter
@@ -2632,13 +2633,19 @@ async def load():
     raw = await asyncio.gather(
         ctx.redis("GET", "arb:config"), ctx.redis("GET", "arb:deals"),
         ctx.redis("GET", "arb:rescues"), ctx.redis("GET", "arb:gate_key"), ctx.redis("GET", "arb:aptos_key"),
-        ctx.redis("GET", "arb:evm_keys"), return_exceptions=True)
+        ctx.redis("GET", "arb:evm_keys"), ctx.redis("GET", "arb:bingx_key"), return_exceptions=True)
     err = next((r for r in raw if isinstance(r, Exception)), None)
     if err is not None:
         store["err"] = str(err)[:200] or type(err).__name__
         print(f"[arb] Upstash не ответил, состояние не прочитано: {store['err']}", flush=True)
         return False
-    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm = raw
+    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx = raw
+    try:
+        k = json.loads(raw_bx) if isinstance(raw_bx, str) else None
+        if k and k.get("key") and k.get("secret"):
+            exchanges.set_bingx_key(k["key"], k["secret"], "upstash")
+    except Exception as e:
+        print(f"[arb] ключ BingX из Upstash не разобран: {type(e).__name__}", flush=True)
     try:
         for n, k in (json.loads(raw_evm) if isinstance(raw_evm, str) else {}).items():
             set_evm_net_key(n, k)
@@ -5994,6 +6001,41 @@ async def cmd_key(message: types.Message, command: CommandObject):
         await message.answer("🗑 Ключ Aptos, заданный командой, удалён. Кошелёк Aptos снова — из EVM_PRIVATE_KEY "
                              "(или APTOS_PRIVATE_KEY в Render).")
         return
+    if len(args) == 3 and args[0].lower() == "bingx":
+        try:
+            await message.delete()
+            gone = "сообщение с ключом удалил"
+        except Exception:
+            gone = "⚠️ сообщение с ключом удалить не смог — удали его сам"
+        old = (exchanges.BINGX["key"], exchanges.BINGX["secret"], exchanges.BINGX["from"])
+        exchanges.set_bingx_key(args[1], args[2], "upstash")
+        try:
+            rows = await exchanges.bingx_signed(http(), "/openApi/wallets/v1/capital/config/getall")
+        except Exception as e:
+            exchanges.set_bingx_key(*old)
+            await message.answer(f"❌ BingX этот ключ не принял: <code>{html.escape(_err(e)[:200])}</code>\n"
+                                 f"Не сохранил ({gone}). Нужен ключ с правом только на чтение; если в ключе "
+                                 f"белый список IP — добавь IP бота (/arb_key).", parse_mode="HTML")
+            return
+        saved = "сохранён в Upstash"
+        if ctx.redis:
+            try:
+                await ctx.redis("SET", "arb:bingx_key", json.dumps({"key": args[1], "secret": args[2]}))
+            except Exception as e:
+                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+        await message.answer(f"✅ Ключ BingX <code>{_mask(args[1])}</code> работает: вижу сети {len(rows or [])} монет. "
+                             f"Ключ {saved}; {gone}. Теперь сигналы с BingX учитывают депозит, вывод и комиссии.",
+                             parse_mode="HTML")
+        return
+    if len(args) == 2 and args[0].lower() == "bingx" and args[1].lower() == "off":
+        exchanges.set_bingx_key(None, None, None)
+        if ctx.redis:
+            try:
+                await ctx.redis("DEL", "arb:bingx_key")
+            except Exception:
+                pass
+        await message.answer("🗑 Ключ BingX удалён — сети BingX в сигналах снова неизвестны.")
+        return
     if len(args) == 2 and args[0].lower() == "gate" and args[1].lower() == "off":
         set_gate_key(None, None, None)
         if ctx.redis:
@@ -6031,7 +6073,10 @@ async def cmd_key(message: types.Message, command: CommandObject):
             {"env": "ключ из Render (APTOS_PRIVATE_KEY)", "upstash": "ключ задан командой"}.get(
                 APTOS_KEY_SOURCE["from"], "из EVM_PRIVATE_KEY") +
             "\nСвой кошелёк Aptos: <code>/arb_key aptos ПРИВАТНЫЙ_КЛЮЧ</code>, Avalanche: "
-            "<code>/arb_key avax ПРИВАТНЫЙ_КЛЮЧ</code> (сообщение удалится).")
+            "<code>/arb_key avax ПРИВАТНЫЙ_КЛЮЧ</code> (сообщение удалится).\n\n"
+            "🔑 BingX (только для сигналов): " + (f"<code>{_mask(exchanges.BINGX['key'])}</code>"
+                                                 if exchanges.BINGX["key"] else "не задан") +
+            "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code> — ключ только на чтение (без торговли и вывода).")
     try:
         await wait.edit_text(text, parse_mode="HTML")
     except Exception:

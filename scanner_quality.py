@@ -257,6 +257,12 @@ def find_route_any(buy_nets, sell_nets):
     (нужен вывод), продаём на второй (нужен депозит). None вместо списка — биржа сети не отдаёт.
     Возвращает state/contract/best как find_route; best = {"buy", "sell", "fee", "same_ca"}."""
     if not buy_nets or not sell_nets:
+        # Сети одной биржи неизвестны — но по известной стороне всё равно видно, если перевод закрыт:
+        # на бирже покупки вывод закрыт во всех сетях (или на бирже продажи — депозит).
+        if buy_nets and not any(n.get("withdraw") for n in buy_nets):
+            return {"state": "closed", "contract": "unknown", "best": None, "pairs": [], "why": "withdraw"}
+        if sell_nets and not any(n.get("deposit") for n in sell_nets):
+            return {"state": "closed", "contract": "unknown", "best": None, "pairs": [], "why": "deposit"}
         return {"state": "nodata", "contract": "unknown", "best": None, "pairs": []}
     pairs, mismatched, any_same = [], [], False
     for b in buy_nets:

@@ -169,7 +169,7 @@ def section(key, nets=""):
             "/arb_key — IP сервера бота (для белого списка на биржах) и какие ключи заданы\n"
             "/arb_key gate КЛЮЧ СЕКРЕТ — ключ Gate прямо из чата (сообщение удалится)\n"
             "/arb_key aptos КЛЮЧ · /arb_key avax КЛЮЧ — свой кошелёк в Aptos / Avalanche\n"
-            "/arb_key gate off — удалить ключ Gate, заданный командой\n"
+            "/arb_key gate off — удалить ключ Gate, заданный командой\n"            "/arb_key bingx КЛЮЧ СЕКРЕТ — ключ BingX только на чтение: сети, депозит/вывод и комиссии в сигналах\n"
             "/arb_wallet — адреса и балансы кошельков бота\n"
             "/arb_net — свои EVM-сети; <code>/arb_net add имя https://нода МОНЕТА</code> · "
             "<code>/arb_net del имя</code>\n"

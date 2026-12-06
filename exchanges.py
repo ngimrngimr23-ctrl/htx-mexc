@@ -6,7 +6,11 @@ asks по возрастанию. Сети: {"МОНЕТА": [{"names", "withdra
 (fee — в монетах; None — неизвестно). Где биржа без ключа сетей не отдаёт — None.
 """
 
+import hashlib
+import hmac
+import os
 import time
+import urllib.parse
 
 import aiohttp
 
@@ -135,7 +139,53 @@ async def book(session, ex, pair):
 
 # ---------- сети и комиссии вывода ----------
 
-_nets_cache = {"digifinex": {"ts": 0.0, "data": {}}}
+_nets_cache = {"digifinex": {"ts": 0.0, "data": {}}, "bingx": {"ts": 0.0, "data": {}, "err": None}}
+
+# Ключ BingX только на чтение — нужен лишь для сетей, депозита/вывода и комиссий (/arb_key bingx).
+BINGX = {"key": os.environ.get("BINGX_API_KEY", "").strip(), "secret": os.environ.get("BINGX_API_SECRET", "").strip(),
+         "from": "env" if os.environ.get("BINGX_API_KEY") else None}
+
+
+def set_bingx_key(key, secret, source):
+    BINGX.update(key=(key or "").strip(), secret=(secret or "").strip(), **{"from": source if key else None})
+    _nets_cache["bingx"].update(ts=0.0, data={}, err=None)
+
+
+async def bingx_signed(session, path, params=None):
+    if not BINGX["key"] or not BINGX["secret"]:
+        raise RuntimeError("ключ BingX не задан")
+    q = dict(params or {}, timestamp=int(time.time() * 1000), recvWindow=10000)
+    qs = urllib.parse.urlencode(q)
+    sig = hmac.new(BINGX["secret"].encode(), qs.encode(), hashlib.sha256).hexdigest()
+    async with session.get(f"https://open-api.bingx.com{path}?{qs}&signature={sig}",
+                           headers={"X-BX-APIKEY": BINGX["key"]}, timeout=TIMEOUT) as r:
+        import json
+        data = json.loads(await r.text())
+    if data.get("code") not in (0, None):
+        raise RuntimeError(f"BingX {data.get('code')}: {str(data.get('msg'))[:150]}")
+    return data.get("data")
+
+
+async def nets_bingx(session):
+    """Сети BingX по ключу (только чтение): {МОНЕТА: [...]} или {} без ключа / при ошибке."""
+    c = _nets_cache["bingx"]
+    if not BINGX["key"]:
+        return {}
+    if time.time() - c["ts"] > NETS_TTL or not c["data"]:
+        try:
+            rows = await bingx_signed(session, "/openApi/wallets/v1/capital/config/getall")
+            out = {}
+            for coin in rows or []:
+                name = str(coin.get("coin", "")).upper()
+                out[name] = [{"names": [n.get("network") or "", n.get("name") or ""],
+                              "withdraw": bool(n.get("withdrawEnable")), "deposit": bool(n.get("depositEnable")),
+                              "fee": _f(n.get("withdrawFee")) if n.get("withdrawFee") not in (None, "") else None,
+                              "ca": n.get("contractAddress") or n.get("contract") or None}
+                             for n in coin.get("networkList") or []]
+            c.update(ts=time.time(), data=out, err=None)
+        except Exception as e:
+            c.update(ts=time.time() - NETS_TTL + 120, err=str(e)[:150])  # повторим через 2 мин.
+    return c["data"]
 NETS_TTL = 30 * 60
 
 
