@@ -962,7 +962,8 @@ async def debug_cmd(message: types.Message):
         "🏦 Доп. биржи: " + ", ".join(
             f"{t} {'✅ ' + str(exchanges.status[k]['pairs']) if exchanges.status[k]['ok'] else '⚠️'}"
             for k, t in exchanges.TITLES.items() if ex_on("buy", k) or ex_on("sell", k))
-        + f" · связок-кандидатов: {debug_stats.get('multi_candidates', 0)}, сигналов: {debug_stats.get('multi_alerts', 0)}",
+        + f" · связок-кандидатов: {debug_stats.get('multi_candidates', 0)}, отсеяно медианой рынка: "
+          f"{debug_stats.get('multi_median_blocked', 0)}, сигналов: {debug_stats.get('multi_alerts', 0)}",
         f"🕌 Халяль: {halal_mode()} · харам → ЧС: {halal_stats['blocked']} · пропущено строгим режимом: "
         f"{halal_stats['skipped']} · юзербот {html.escape(ub.describe())}",
     ]
@@ -1621,7 +1622,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     fees = {"htx": settings["fee_htx_pct"], "gate": settings["fee_gate_pct"], **exchanges.TAKER_FEE}
     new = set(extra_data)
     thr, vmin, smax = settings["spread_percent"], settings["min_volume"], settings["max_spread_percent"]
-    debug_stats["multi_candidates"] = debug_stats["multi_alerts"] = 0
+    debug_stats["multi_candidates"] = debug_stats["multi_alerts"] = debug_stats["multi_median_blocked"] = 0
 
     pairs = set().union(*[set(data[k]) for k in new if k in data])
     cands, seen = [], set()
@@ -1715,6 +1716,20 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         alert_memory[f"{pair}|{b}>{sl}"] = {"time": prev["time"] if prev else now, "last_msg": now, "spread": sp}
         if not send:
             continue
+        # Сверка с медианой цены по рынку (@SpreaderApp), как в автоарбитраже: медиана не ниже цены
+        # продажи больше доли спреда (/arb_markets pct). Иначе задрана одна биржа продажи — сигнал не шлём.
+        market_line = ""
+        if ub.is_configured():
+            spr = await spreader_checker.check(coin)
+            if spr["status"] == "ok":
+                ok_m, why_m = spreader.verdict(spr, qs["bid"], sp, None,
+                                               float(arbitrage.arb.get("auto_median_share", 50)))
+                if not ok_m:
+                    debug_stats["multi_median_blocked"] = debug_stats.get("multi_median_blocked", 0) + 1
+                    continue
+                market_line = "📊 Рынок: " + html.escape(why_m.replace("к Gate", f"к {names[sl]}"))
+            else:
+                market_line = f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
         debug_stats["multi_alerts"] += 1
         B, S = names[b], names[sl]
         best = route.get("best")
@@ -1752,6 +1767,8 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             tline, *([fline] if fline else []), cline,
             "<i>Сигнал по доп. биржам — только для ручной сделки (автоарбитраж работает HTX→Gate).</i>",
         ]
+        if market_line:
+            lines.append(market_line)
         if halal_line:
             lines.append(halal_line)
         text = "\n".join(lines)
