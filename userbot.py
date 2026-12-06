@@ -155,6 +155,31 @@ class UserBot:
                                          time.time() - started), tag)
             return reply, note
 
+    async def inline(self, bot, query):
+        """Инлайн-запрос к боту («@bot запрос» в любом чате): список результатов или (None, пояснение).
+        Ничего никому не отправляет. Та же очередь и пауза FloodWait, что у ask()."""
+        if not self.ready:
+            return None, "юзербот не подключён"
+        if self.cooldown_left():
+            return None, "Telegram просит подождать ещё %d с" % self.cooldown_left()
+        async with self.lock:
+            wait = MIN_INTERVAL - (time.time() - self.last_query)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                return await asyncio.wait_for(self.client.inline_query(bot, query), HARD_TIMEOUT), ""
+            except asyncio.TimeoutError:
+                return None, "инлайн-запрос завис дольше %d с" % HARD_TIMEOUT
+            except Exception as e:
+                secs = int(getattr(e, "seconds", 0) or 0)
+                if type(e).__name__ == "FloodWaitError" and secs:
+                    self.cooldown_until = time.time() + secs
+                    return None, "Telegram просит подождать %d с" % secs
+                return None, "ошибка: %s %s" % (type(e).__name__, str(e)[:120])
+            finally:
+                self.last_query = time.time()
+                self.queries += 1
+
     async def _ask(self, bot, text, is_final, reply_timeout, press=None, observe=None):
         """Не client.conversation: бот может сначала прислать «ищу…», а потом
         ОТРЕДАКТИРОВАТЬ это же сообщение в ответ — события новых сообщений правку
