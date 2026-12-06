@@ -2,7 +2,8 @@ import asyncio
 import aiohttp
 import json
 import re
-from aiogram import Bot, Dispatcher, types
+from aiogram import Bot, Dispatcher, F, types
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
 from aiogram.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
@@ -123,9 +124,10 @@ settings = {
     # Строгий режим: сигнал только по подтверждённым халяль; «не проверено» пропускаем (не в ЧС).
     "halal_only": False,
 
-    # Дополнительные биржи для сигналов (публичные данные, без ключей, /ex). Сигналы — по любым
-    # связкам, где хотя бы одна биржа новая; HTX⇄Gate ищет основной сканер, как раньше.
-    "extra_exchanges": {"bingx": True, "digifinex": True, "bybit": True},
+    # На каких биржах покупать и на каких продавать в сигналах (меню «⚙️ Биржи», /ex). Доп. биржи —
+    # публичные данные без ключей; связка B→S проходит, только если B есть в «покупке», а S — в «продаже».
+    "buy_ex": {"htx": True, "gate": True, "bingx": True, "digifinex": True, "bybit": True},
+    "sell_ex": {"htx": True, "gate": True, "bingx": True, "digifinex": True, "bybit": True},
 
     "chat_id": None,
     "channel_id": None,
@@ -317,6 +319,7 @@ async def start_cmd(message: types.Message):
         f"💾 Upstash: {'подключён' if UPSTASH_REDIS_REST_URL else '⚠️ не настроен — настройки слетят при перезапуске'}\n\n"
         "Все команды с объяснениями — /help",
         parse_mode="HTML", reply_markup=help_text.keyboard())
+    await message.answer("Меню настроек — кнопки внизу чата 👇", reply_markup=main_menu())
 
 
 @dp.message(Command("help"))
@@ -579,36 +582,131 @@ async def list_blacklist(message: types.Message):
     await message.answer(f"🚫 <b>Чёрный список ({len(blacklist)}):</b>\n{coins}", parse_mode="HTML")
 
 
-@dp.message(Command("ex"))
-async def ex_cmd(message: types.Message, command: CommandObject):
-    """/ex — дополнительные биржи для сигналов; /ex bingx off — выключить, /ex bingx on — включить."""
-    ex = settings.setdefault("extra_exchanges", {k: True for k in exchanges.TITLES})
-    parts = (command.args or "").lower().split()
-    if parts:
-        key = next((k for k, t in exchanges.TITLES.items() if parts[0] in (k, t.lower())), None)
-        if not key or len(parts) < 2 or parts[1] not in ("on", "off", "вкл", "выкл"):
-            await message.answer("Пример: /ex bingx off · /ex digifinex on · биржи: "
-                                 + ", ".join(t for t in exchanges.TITLES.values()))
-            return
-        ex[key] = parts[1] in ("on", "вкл")
-        schedule_save()
-    lines = ["🏦 <b>Дополнительные биржи для сигналов</b> (публичные данные, ключи не нужны)", ""]
+def ex_menu_text():
+    lines = ["⚙️ <b>Биржи для сигналов</b>",
+             "Слева — где покупать, справа — где продавать. Нажми, чтобы включить ✅ / выключить.", ""]
     for k, title in exchanges.TITLES.items():
         st = exchanges.status[k]
-        if not ex.get(k):
-            state = "⏸ выкл"
-        elif st["ok"]:
-            state = f"✅ работает, пар к USDT: {st['pairs']}"
-        else:
-            state = f"⚠️ {html.escape(str(st['err']))}"
-        lines.append(f"<b>{title}</b>: {state} · комиссия {exchanges.TAKER_FEE[k]:g}%")
-    lines += ["",
-              "Сигналы — по связкам, где хотя бы одна биржа новая (BingX → Gate, HTX → DigiFinex…), с теми же "
-              "фильтрами /sp, /v, /cd, /mt, /mp, ЧС и халяль. HTX ⇄ Gate — как раньше.",
-              "Сети и комиссии вывода: DigiFinex отдаёт сам; BingX и Bybit без ключа — нет, перевод проверяй вручную.",
-              "Это только сигналы — автоарбитраж работает HTX → Gate.",
-              "", "/ex bingx off · /ex bingx on"]
-    await message.answer("\n".join(lines), parse_mode="HTML")
+        if not (ex_on("buy", k) or ex_on("sell", k)):
+            continue
+        lines.append(f"{title}: " + (f"✅ данные идут, пар {st['pairs']}" if st["ok"] else f"⚠️ {html.escape(str(st['err']))}"))
+    lines += ["", "HTX → Gate — основная связка (и автоарбитраж). Связки с BingX, DigiFinex, Bybit — только сигналы "
+              "для ручной сделки; ключи не нужны."]
+    return "\n".join(lines)
+
+
+def ex_menu_kb():
+    rows = [[InlineKeyboardButton(text="Покупка", callback_data="noop"),
+             InlineKeyboardButton(text="Продажа", callback_data="noop")]]
+    for k, title in EX_ALL.items():
+        rows.append([InlineKeyboardButton(text=f"{title} {'✅' if ex_on(side, k) else '▫️'}", callback_data=f"exm:{side}:{k}")
+                     for side in ("buy", "sell")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.message(Command("ex"))
+async def ex_cmd(message: types.Message):
+    """Меню бирж: где покупать и где продавать в сигналах."""
+    await message.answer(ex_menu_text(), parse_mode="HTML", reply_markup=ex_menu_kb())
+
+
+@dp.callback_query(lambda c: (c.data or "").startswith("exm:"))
+async def ex_menu_button(callback: types.CallbackQuery):
+    try:
+        _, side, k = callback.data.split(":")
+        if side not in ("buy", "sell") or k not in EX_ALL:
+            raise ValueError
+    except ValueError:
+        await callback.answer()
+        return
+    d = settings.setdefault(f"{side}_ex", {})
+    d[k] = not ex_on(side, k)
+    schedule_save()
+    await callback.answer(f"{EX_ALL[k]}: {'покупка' if side == 'buy' else 'продажа'} {'вкл' if d[k] else 'выкл'}")
+    try:
+        await callback.message.edit_text(ex_menu_text(), parse_mode="HTML", reply_markup=ex_menu_kb())
+    except Exception:
+        pass
+
+
+# ---------- Главное меню (кнопки внизу чата) ----------
+MENU = {
+    "ex": "⚙️ Биржи", "sp": "💸 Порог спреда", "v": "💰 Объём", "fee": "🧮 Комиссия",
+    "bl": "🚫 Чёрный список", "s": "📊 Статус", "arb": "🤖 Автоарбитраж", "help": "📖 Справка",
+}
+
+
+def main_menu():
+    k = list(MENU.values())
+    return types.ReplyKeyboardMarkup(keyboard=[[types.KeyboardButton(text=k[i]), types.KeyboardButton(text=k[i + 1])]
+                                               for i in range(0, len(k), 2)],
+                                     resize_keyboard=True, is_persistent=True)
+
+
+menu_pending = {}  # chat_id -> (что вводим, когда спросили)
+
+
+@dp.message(Command("menu"))
+async def menu_cmd(message: types.Message):
+    await message.answer("Меню внизу чата 👇 (убрать — /menu off)", reply_markup=main_menu()) \
+        if (message.text or "").strip().lower() != "/menu off" else \
+        await message.answer("Меню убрано. Вернуть — /menu", reply_markup=types.ReplyKeyboardRemove())
+
+
+@dp.message(lambda m: (m.text or "") in MENU.values())
+async def menu_button(message: types.Message):
+    key = next(k for k, t in MENU.items() if t == message.text)
+    settings["chat_id"] = message.chat.id
+    if key == "ex":
+        await ex_cmd(message)
+    elif key == "sp":
+        menu_pending[message.chat.id] = ("sp", time.time())
+        await message.answer(f"💸 Сейчас сигнал от чистого спреда <b>{settings['spread_percent']:g}%</b> "
+                             f"(после торговых комиссий и вывода). Напиши новое значение, например <code>1.5</code>",
+                             parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder="например 1.5"))
+    elif key == "v":
+        menu_pending[message.chat.id] = ("v", time.time())
+        await message.answer(f"💰 Сейчас мин. объём торгов за сутки на обеих биржах: <b>{settings['min_volume']:,}$</b>. "
+                             f"Напиши новое значение, например <code>100000</code>",
+                             parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder="например 100000"))
+    elif key == "fee":
+        menu_pending[message.chat.id] = ("fee", time.time())
+        others = ", ".join(f"{t} {exchanges.TAKER_FEE[k]:g}%" for k, t in exchanges.TITLES.items())
+        await message.answer(f"🧮 Комиссии тейкера: HTX <b>{settings['fee_htx_pct']:g}%</b>, Gate <b>{settings['fee_gate_pct']:g}%</b>"
+                             f" · {others}\nНовые для HTX и Gate — два числа через пробел, например <code>0.2 0.2</code>",
+                             parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder="HTX Gate, например 0.2 0.2"))
+    elif key == "bl":
+        await list_blacklist(message)
+    elif key == "s":
+        await status_cmd(message)
+    elif key == "arb":
+        await arbitrage.cmd_arb(message)
+    elif key == "help":
+        await help_cmd(message)
+
+
+@dp.message(F.text.regexp(r"^\s*\d+(?:[.,]\d+)?(?:\s+\d+(?:[.,]\d+)?)?\s*%?\s*$"))
+async def menu_value(message: types.Message):
+    """Ответ числом на кнопку меню. Не наш ответ — пропускаем дальше (например, процент для кнопки «➕»)."""
+    p = menu_pending.get(message.chat.id)
+    if not p or time.time() - p[1] > 600:
+        raise SkipHandler
+    menu_pending.pop(message.chat.id, None)
+    nums = [abs(float(x.replace(",", "."))) for x in re.findall(r"\d+(?:[.,]\d+)?", message.text)]
+    if p[0] == "sp":
+        settings["spread_percent"] = nums[0]
+        text = f"✅ Сигнал от чистого спреда <b>{nums[0]:g}%</b>"
+    elif p[0] == "v":
+        settings["min_volume"] = int(nums[0])
+        text = f"✅ Мин. объём за сутки: <b>{int(nums[0]):,}$</b>"
+    else:
+        if len(nums) < 2:
+            await message.answer("❌ Нужно два числа: HTX и Gate, например 0.2 0.2")
+            return
+        settings["fee_htx_pct"], settings["fee_gate_pct"] = nums[0], nums[1]
+        text = f"✅ Комиссии: HTX <b>{nums[0]:g}%</b>, Gate <b>{nums[1]:g}%</b>"
+    schedule_save()
+    await message.answer(text, parse_mode="HTML", reply_markup=main_menu())
 
 
 @dp.message(Command("halal"))
@@ -859,7 +957,7 @@ async def debug_cmd(message: types.Message):
         f"📨 Алертов отправлено за этот проход: {debug_stats['alerts_sent']}",
         "🏦 Доп. биржи: " + ", ".join(
             f"{t} {'✅ ' + str(exchanges.status[k]['pairs']) if exchanges.status[k]['ok'] else '⚠️'}"
-            for k, t in exchanges.TITLES.items() if (settings.get('extra_exchanges') or {}).get(k))
+            for k, t in exchanges.TITLES.items() if ex_on("buy", k) or ex_on("sell", k))
         + f" · связок-кандидатов: {debug_stats.get('multi_candidates', 0)}, сигналов: {debug_stats.get('multi_alerts', 0)}",
         f"🕌 Халяль: {halal_mode()} · харам → ЧС: {halal_stats['blocked']} · пропущено строгим режимом: "
         f"{halal_stats['skipped']} · юзербот {html.escape(ub.describe())}",
@@ -1348,6 +1446,16 @@ async def load_state():
                 if a in loaded:
                     loaded.setdefault(b, loaded.pop(a))
             loaded.pop("fee_mexc_pct", None)
+            old_extra = loaded.pop("extra_exchanges", None)  # было: одна галочка на биржу → обе стороны
+            if isinstance(old_extra, dict):
+                for side in ("buy_ex", "sell_ex"):
+                    d = loaded.setdefault(side, dict(settings[side]))
+                    for k, on in old_extra.items():
+                        if not on:
+                            d[k] = False
+            for side in ("buy_ex", "sell_ex"):  # новые биржи из кода не теряются
+                if isinstance(loaded.get(side), dict):
+                    loaded[side] = {**settings[side], **loaded[side]}
             settings.update(loaded)  # merge — новые ключи из кода не потеряются
     except Exception as e:
         print(f"Upstash: не удалось разобрать settings: {e}", flush=True)
@@ -1474,6 +1582,14 @@ async def halal_gate(base_coin, pair):
     return True, f"🕌 Халяль: не проверено ({html.escape(v.get('note') or 'нет ответа')})", v
 
 
+EX_ALL = {"htx": "HTX", "gate": "Gate", **exchanges.TITLES}
+
+
+def ex_on(side, ex):
+    """Включена ли биржа на стороне side ("buy"/"sell") в меню «⚙️ Биржи»."""
+    return bool((settings.get(f"{side}_ex") or {}).get(ex, True))
+
+
 def halal_mode():
     if not settings["halal_check"]:
         return "выкл"
@@ -1517,7 +1633,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         best = None
         for b, qb in quotes.items():
             for sl, qs in quotes.items():
-                if b == sl or not ({b, sl} & new):
+                if b == sl or not ({b, sl} & new) or not ex_on("buy", b) or not ex_on("sell", sl):
                     continue
                 sp = (qs["bid"] - qb["ask"]) / qb["ask"] * 100
                 if best is None or sp > best[0]:
@@ -1642,7 +1758,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
 async def scanner_task():
     while True:
         try:
-            extra_on = [k for k, on in (settings.get("extra_exchanges") or {}).items() if on and k in exchanges.TITLES]
+            extra_on = [k for k in exchanges.TITLES if ex_on("buy", k) or ex_on("sell", k)]
             extra_task = asyncio.gather(*[exchanges.tickers(http_session, k) for k in extra_on])
             gate_data, huobi_data, htx_transfer, gate_contracts = await asyncio.gather(
                 fetch_gate_data(), fetch_huobi_data(),
@@ -1722,9 +1838,10 @@ async def scanner_task():
                 htx_to_gate_threshold = settings["spread_percent"]
 
                 dir_candidates = []
-                if settings["scan_gate_to_htx"] and spread_gate_to_htx >= gate_to_htx_threshold:
+                if settings["scan_gate_to_htx"] and ex_on("buy", "gate") and ex_on("sell", "htx") \
+                        and spread_gate_to_htx >= gate_to_htx_threshold:
                     dir_candidates.append(("Gate", "HTX", spread_gate_to_htx, m["ask"], h["bid"], gate_to_htx_threshold))
-                if spread_htx_to_gate >= htx_to_gate_threshold:
+                if ex_on("buy", "htx") and ex_on("sell", "gate") and spread_htx_to_gate >= htx_to_gate_threshold:
                     dir_candidates.append(("HTX", "Gate", spread_htx_to_gate, h["ask"], m["bid"], htx_to_gate_threshold))
 
                 # ===== САНИТИ-ОТСЕЧКА СВЕРХУ =====
@@ -2090,7 +2207,8 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("ca", "🔀 Отсев разных контрактов"),
     ("int", "🔀 Частота проверки, сек"),
     ("channel", "🔀 Дублировать сигналы в канал"),
-    ("ex", "🔀 Доп. биржи: BingX, DigiFinex, Bybit"),
+    ("ex", "⚙️ Биржи: где покупать и где продавать"),
+    ("menu", "Кнопки меню внизу чата (/menu off — убрать)"),
     ("b", "🚫 Монета в ЧС / из ЧС"),
     ("bl", "🚫 Список ЧС"),
     ("mute", "🚫 Заглушить монету на N мин"),
