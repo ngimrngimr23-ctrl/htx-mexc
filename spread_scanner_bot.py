@@ -11,6 +11,7 @@ import time
 import os
 
 import arbitrage
+import exchanges
 import halal
 import help_text
 import scanner_quality as sq
@@ -121,6 +122,10 @@ settings = {
     "halal_check": True,
     # Строгий режим: сигнал только по подтверждённым халяль; «не проверено» пропускаем (не в ЧС).
     "halal_only": False,
+
+    # Дополнительные биржи для сигналов (публичные данные, без ключей, /ex). Сигналы — по любым
+    # связкам, где хотя бы одна биржа новая; HTX⇄Gate ищет основной сканер, как раньше.
+    "extra_exchanges": {"bingx": True, "digifinex": True, "bybit": True},
 
     "chat_id": None,
     "channel_id": None,
@@ -574,6 +579,38 @@ async def list_blacklist(message: types.Message):
     await message.answer(f"🚫 <b>Чёрный список ({len(blacklist)}):</b>\n{coins}", parse_mode="HTML")
 
 
+@dp.message(Command("ex"))
+async def ex_cmd(message: types.Message, command: CommandObject):
+    """/ex — дополнительные биржи для сигналов; /ex bingx off — выключить, /ex bingx on — включить."""
+    ex = settings.setdefault("extra_exchanges", {k: True for k in exchanges.TITLES})
+    parts = (command.args or "").lower().split()
+    if parts:
+        key = next((k for k, t in exchanges.TITLES.items() if parts[0] in (k, t.lower())), None)
+        if not key or len(parts) < 2 or parts[1] not in ("on", "off", "вкл", "выкл"):
+            await message.answer("Пример: /ex bingx off · /ex digifinex on · биржи: "
+                                 + ", ".join(t for t in exchanges.TITLES.values()))
+            return
+        ex[key] = parts[1] in ("on", "вкл")
+        schedule_save()
+    lines = ["🏦 <b>Дополнительные биржи для сигналов</b> (публичные данные, ключи не нужны)", ""]
+    for k, title in exchanges.TITLES.items():
+        st = exchanges.status[k]
+        if not ex.get(k):
+            state = "⏸ выкл"
+        elif st["ok"]:
+            state = f"✅ работает, пар к USDT: {st['pairs']}"
+        else:
+            state = f"⚠️ {html.escape(str(st['err']))}"
+        lines.append(f"<b>{title}</b>: {state} · комиссия {exchanges.TAKER_FEE[k]:g}%")
+    lines += ["",
+              "Сигналы — по связкам, где хотя бы одна биржа новая (BingX → Gate, HTX → DigiFinex…), с теми же "
+              "фильтрами /sp, /v, /cd, /mt, /mp, ЧС и халяль. HTX ⇄ Gate — как раньше.",
+              "Сети и комиссии вывода: DigiFinex отдаёт сам; BingX и Bybit без ключа — нет, перевод проверяй вручную.",
+              "Это только сигналы — автоарбитраж работает HTX → Gate.",
+              "", "/ex bingx off · /ex bingx on"]
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("halal"))
 async def halal_cmd(message: types.Message, command: CommandObject):
     """/halal — статус; on|off; only|all; /halal MBL — проверить сейчас в обход кэша."""
@@ -820,6 +857,10 @@ async def debug_cmd(message: types.Message):
         f"стакан не загрузился: {debug_stats['depth_fallback']})",
         f"9️⃣ Чистая прибыль ≥ /mp {settings['min_profit_usd']:g}$: отсеяно {debug_stats['blocked_by_profit']}",
         f"📨 Алертов отправлено за этот проход: {debug_stats['alerts_sent']}",
+        "🏦 Доп. биржи: " + ", ".join(
+            f"{t} {'✅ ' + str(exchanges.status[k]['pairs']) if exchanges.status[k]['ok'] else '⚠️'}"
+            for k, t in exchanges.TITLES.items() if (settings.get('extra_exchanges') or {}).get(k))
+        + f" · связок-кандидатов: {debug_stats.get('multi_candidates', 0)}, сигналов: {debug_stats.get('multi_alerts', 0)}",
         f"🕌 Халяль: {halal_mode()} · харам → ЧС: {halal_stats['blocked']} · пропущено строгим режимом: "
         f"{halal_stats['skipped']} · юзербот {html.escape(ub.describe())}",
     ]
@@ -1439,13 +1480,175 @@ def halal_mode():
     return "ТОЛЬКО ХАЛЯЛЬ" if settings["halal_only"] else "вкл (харам → ЧС)"
 
 
+async def _send_alert(chat, text, markup):
+    try:
+        await bot.send_message(chat, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+    except Exception as e:
+        print(f"Ошибка отправки в {chat}: {e}", flush=True)
+
+
+MULTI_MAX_CANDIDATES = 10  # сколько связок с новыми биржами за проход догружаем стаканами
+
+
+async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts):
+    """Сигналы по связкам с дополнительными биржами (BingX, DigiFinex, Bybit): покупка на одной,
+    продажа на другой, хотя бы одна из двух — новая. Фильтры те же, что у основного сканера:
+    объём, ЧС/мут, кулдаун, чистый спред по стакану после комиссий, /mt, /mp, сеть, халяль.
+    Только сигналы: автоарбитраж по-прежнему HTX→Gate."""
+    now = time.time()
+    names = {"htx": "HTX", "gate": "Gate", **exchanges.TITLES}
+    data = {"htx": huobi_data or {}, "gate": gate_data or {}, **{k: v for k, v in extra_data.items() if v}}
+    fees = {"htx": settings["fee_htx_pct"], "gate": settings["fee_gate_pct"], **exchanges.TAKER_FEE}
+    new = set(extra_data)
+    thr, vmin, smax = settings["spread_percent"], settings["min_volume"], settings["max_spread_percent"]
+    debug_stats["multi_candidates"] = debug_stats["multi_alerts"] = 0
+
+    pairs = set().union(*[set(data[k]) for k in new if k in data])
+    cands, seen = [], set()
+    for pair in pairs:
+        if pair in blacklist:
+            continue
+        mute = muted_until.get(pair)
+        if mute is not None and now < mute:
+            continue
+        quotes = {ex: d[pair] for ex, d in data.items() if pair in d and d[pair]["vol"] >= vmin}
+        if len(quotes) < 2 or not (set(quotes) & new):
+            continue
+        best = None
+        for b, qb in quotes.items():
+            for sl, qs in quotes.items():
+                if b == sl or not ({b, sl} & new):
+                    continue
+                sp = (qs["bid"] - qb["ask"]) / qb["ask"] * 100
+                if best is None or sp > best[0]:
+                    best = (sp, b, sl)
+        if not best or best[0] < thr or (smax > 0 and best[0] > smax):
+            continue
+        sp, b, sl = best
+        key = f"{pair}|{b}>{sl}"
+        seen.add(key)
+        if settings["spread_stable_sec"] > 0:
+            first = spread_track.setdefault(key, now)
+            if now - first < settings["spread_stable_sec"]:
+                continue
+        prev = alert_memory.get(key)
+        if prev and now - prev["last_msg"] < settings["cooldown_min"] * 60:
+            continue
+        cands.append((sp, pair, b, sl, prev))
+    for k in [k for k in spread_track if "|" in k and k not in seen]:
+        spread_track.pop(k, None)  # спред по связке упал ниже порога — отсчёт /ss заново
+    if not cands:
+        return []
+    cands.sort(reverse=True)
+    cands = cands[:MULTI_MAX_CANDIDATES]
+    debug_stats["multi_candidates"] = len(cands)
+
+    dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
+
+    def nets(ex, coin):
+        if ex == "htx":
+            return sq.unify_htx((htx_transfer.get(coin) or {}).get("chains")) or None
+        if ex == "gate":
+            return sq.unify_gate(gate_contracts.get(coin)) or None
+        if ex == "digifinex":
+            return dfx.get(coin) or None
+        return None  # BingX / Bybit без ключа сети не отдают
+
+    async def get_book(ex, pair):
+        if ex == "htx":
+            return await get_htx_book(pair.lower())
+        if ex == "gate":
+            return await get_gate_book(pair)
+        return await exchanges.book(http_session, ex, pair)
+
+    books = await asyncio.gather(*[asyncio.gather(get_book(b, pair), get_book(sl, pair)) for _, pair, b, sl, _ in cands],
+                                 return_exceptions=True)
+    out = []
+    for (sp, pair, b, sl, prev), res in zip(cands, books):
+        coin = pair[:-4]
+        qb, qs = data[b][pair], data[sl][pair]
+        bbook, sbook = (None, None) if isinstance(res, Exception) else res
+        if not bbook or not sbook:
+            continue
+        route = sq.find_route_any(nets(b, coin), nets(sl, coin))
+        if settings["check_contracts"] and route["contract"] == "mismatch":
+            continue
+        if settings["require_transferable"] and route["state"] == "closed":
+            continue
+        fee = (route.get("best") or {}).get("fee")
+        fee_usd = fee * qb["ask"] if fee is not None else None
+        trade_fees = fees[b] + fees[sl]
+        r = sq.arb_volume_net(bbook[1], sbook[0], trade_fees, fee_usd or 0.0, thr)
+        if r["cost"] is None:
+            continue
+        tradable, gross, net = r["cost"], r["gross"], r["net"]
+        if settings["min_turnover_usd"] > 0 and tradable < settings["min_turnover_usd"]:
+            continue
+        if settings["min_profit_usd"] > 0 and tradable * net / 100 < settings["min_profit_usd"]:
+            continue
+        send, halal_line, _ = await halal_gate(coin, pair)
+        if send is None:
+            continue
+        alert_memory[f"{pair}|{b}>{sl}"] = {"time": prev["time"] if prev else now, "last_msg": now, "spread": sp}
+        if not send:
+            continue
+        debug_stats["multi_alerts"] += 1
+        B, S = names[b], names[sl]
+        best = route.get("best")
+        if route["state"] == "open" and best:
+            net_name = (best["buy"].get("names") or ["?"])[0] or "?"
+            tline = f"🚚 Общая сеть: <b>{html.escape(net_name)}</b> — вывод {B} ✅ · депозит {S} ✅"
+            fline = (f"💸 Комиссия вывода с {B}: {fee:g} {coin} (~{fmt_money(fee_usd)}$)" if fee is not None
+                     else f"💸 Комиссию вывода {B} не отдал")
+        elif route["state"] == "closed":
+            tline, fline = f"🚚 ❌ Нет общей сети, где открыт вывод {B} и депозит {S}", ""
+        elif route["state"] == "nomatch":
+            tline, fline = "🚚 ⚠️ Сети бирж не сопоставились — проверь вручную", ""
+        else:
+            unknown = [x for x, n in ((B, nets(b, coin)), (S, nets(sl, coin))) if not n]
+            tline = f"🚚 ❔ {', '.join(unknown)} без ключа сети не отдаёт — перевод проверь вручную"
+            fline = ""
+        cline = {"ok": "🔗 Контракт: ✅ совпадает",
+                 "mismatch": "🔗 Контракт: ⛔ РАЗНЫЙ — скорее всего разные монеты"}.get(
+            route["contract"], "🔗 Контракт: ⚠️ не сверен (биржа его не отдаёт)")
+        fee_note = (f"торговые {trade_fees:g}% и вывод ~{fmt_money(fee_usd)}$ на {fmt_money(tradable)}$"
+                    if fee_usd is not None else f"торговые {trade_fees:g}%; комиссия вывода неизвестна — не учтена")
+        lines = [
+            f"🔀 <b>СПРЕД: <code>{coin}</code></b> · {B} → {S}",
+            "",
+            f"💹 <b>{sp:+.2f}%</b> по лучшей цене · Купить на <b>{B}</b> ({fmt_price(qb['ask'])}) → "
+            f"Продать на <b>{S}</b> ({fmt_price(qs['bid'])})",
+            f"📦 Прокрутить с чистым спредом ≥ {thr:g}%: <b>~{fmt_money(tradable)}$</b>, грязный спред на этот объём {gross:+.2f}%",
+            f"🧮 Чистый спред ≈ <b>{net:+.2f}%</b> = <b>{tradable * net / 100:+,.2f}$</b> с {fmt_money(tradable)}$ (минус {fee_note})",
+            "",
+            f"📤 {B}: bid {fmt_price(qb['bid'])} / ask {fmt_price(qb['ask'])} · объём 24ч {fmt_money(qb['vol'])}$",
+            f"📥 {S}: bid {fmt_price(qs['bid'])} / ask {fmt_price(qs['ask'])} · объём 24ч {fmt_money(qs['vol'])}$",
+            "",
+            tline, *([fline] if fline else []), cline,
+            "<i>Сигнал по доп. биржам — только для ручной сделки (автоарбитраж работает HTX→Gate).</i>",
+        ]
+        if halal_line:
+            lines.append(halal_line)
+        text = "\n".join(lines)
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🚫 {coin} в ЧС",
+                                                                             callback_data=f"bl:{pair}")]])
+        if settings["chat_id"]:
+            out.append((settings["chat_id"], text, markup))
+        if settings["channel_id"]:
+            out.append((settings["channel_id"], text, None))
+    return out
+
+
 async def scanner_task():
     while True:
         try:
+            extra_on = [k for k, on in (settings.get("extra_exchanges") or {}).items() if on and k in exchanges.TITLES]
+            extra_task = asyncio.gather(*[exchanges.tickers(http_session, k) for k in extra_on])
             gate_data, huobi_data, htx_transfer, gate_contracts = await asyncio.gather(
                 fetch_gate_data(), fetch_huobi_data(),
                 get_htx_transfer_status(), get_gate_contracts(),
             )
+            extra_data = dict(zip(extra_on, await extra_task))
             debug_stats["ts"] = time.time()
             debug_stats["gate_ok"] = bool(gate_data)
             debug_stats["huobi_ok"] = bool(huobi_data)
@@ -1463,6 +1666,14 @@ async def scanner_task():
                 print(f"[HALAL] режим {halal_mode()}; юзербот {ub.describe()}; в кэше {len(halal_checker.cache)}; "
                       f"харам → ЧС: {halal_stats['blocked']}; пропущено строгим режимом: {halal_stats['skipped']}",
                       flush=True)
+
+            if any(extra_data.values()):
+                try:
+                    multi = await multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts)
+                    await asyncio.gather(*[_send_alert(ch, t, mk) for ch, t, mk in multi])
+                except Exception as e:  # сбой доп. бирж не должен мешать основному сканеру
+                    debug_stats["last_error"] = f"доп. биржи: {type(e).__name__} {e}"
+                    print(f"Ошибка доп. бирж: {type(e).__name__} {e}", flush=True)
 
             if not gate_data or not huobi_data:
                 await asyncio.sleep(settings["check_interval"])
@@ -1879,6 +2090,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("ca", "🔀 Отсев разных контрактов"),
     ("int", "🔀 Частота проверки, сек"),
     ("channel", "🔀 Дублировать сигналы в канал"),
+    ("ex", "🔀 Доп. биржи: BingX, DigiFinex, Bybit"),
     ("b", "🚫 Монета в ЧС / из ЧС"),
     ("bl", "🚫 Список ЧС"),
     ("mute", "🚫 Заглушить монету на N мин"),

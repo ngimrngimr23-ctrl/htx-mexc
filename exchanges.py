@@ -1,0 +1,168 @@
+"""Публичные данные дополнительных бирж для сканера (без ключей): BingX, DigiFinex, Bybit.
+
+Формат цен как у Gate/HTX в сканере: {"BTCUSDT": {"bid", "ask", "vol", "bid_qty", "ask_qty"}},
+vol — оборот за сутки в USDT. Стакан: (bids, asks) — [(цена, кол-во)], bids по убыванию,
+asks по возрастанию. Сети: {"МОНЕТА": [{"names", "withdraw", "deposit", "fee", "ca"}]}
+(fee — в монетах; None — неизвестно). Где биржа без ключа сетей не отдаёт — None.
+"""
+
+import time
+
+import aiohttp
+
+TIMEOUT = aiohttp.ClientTimeout(total=15)
+DEPTH_TIMEOUT = aiohttp.ClientTimeout(total=8)
+
+TITLES = {"bingx": "BingX", "digifinex": "DigiFinex", "bybit": "Bybit"}
+# Комиссия тейкера на споте, % (стандартная, без скидок).
+TAKER_FEE = {"bingx": 0.1, "digifinex": 0.2, "bybit": 0.1}
+# Состояние последнего запроса цен по бирже — для /ex и /debug.
+status = {k: {"ok": False, "pairs": 0, "err": "ещё не запрашивал", "ts": 0.0} for k in TITLES}
+
+
+def _f(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _book(bids, asks):
+    b = sorted(((_f(p), _f(q)) for p, q, *_ in bids or []), key=lambda x: -x[0])
+    a = sorted(((_f(p), _f(q)) for p, q, *_ in asks or []), key=lambda x: x[0])
+    return [x for x in b if x[0] > 0], [x for x in a if x[0] > 0]
+
+
+async def _get(session, url, timeout=TIMEOUT):
+    async with session.get(url, timeout=timeout) as r:
+        text = await r.text()
+        if r.status != 200:
+            raise RuntimeError(f"HTTP {r.status} {text[:120].strip()}")
+    import json
+    return json.loads(text)
+
+
+# ---------- цены всех пар ----------
+
+async def tickers_bingx(session):
+    data = await _get(session, f"https://open-api.bingx.com/openApi/spot/v1/ticker/24hr?timestamp={int(time.time() * 1000)}")
+    if data.get("code") not in (0, None):
+        raise RuntimeError(f"{data.get('code')} {str(data.get('msg'))[:100]}")
+    out = {}
+    for t in data.get("data") or []:
+        sym = str(t.get("symbol", ""))
+        if not sym.endswith("-USDT"):
+            continue
+        bid, ask = _f(t.get("bidPrice")), _f(t.get("askPrice"))
+        if bid > 0 and ask > 0:
+            out[sym.replace("-", "")] = {"bid": bid, "ask": ask, "vol": _f(t.get("quoteVolume")),
+                                         "bid_qty": _f(t.get("bidQty")) or None, "ask_qty": _f(t.get("askQty")) or None}
+    return out
+
+
+async def tickers_digifinex(session):
+    data = await _get(session, "https://openapi.digifinex.com/v3/ticker")
+    out = {}
+    for t in data.get("ticker") or []:
+        sym = str(t.get("symbol", ""))
+        if not sym.endswith("_usdt"):
+            continue
+        bid, ask = _f(t.get("buy")), _f(t.get("sell"))
+        if bid > 0 and ask > 0:
+            # base_vol у DigiFinex — оборот в валюте котировки (USDT), vol — в монетах.
+            out[sym.replace("_", "").upper()] = {"bid": bid, "ask": ask, "vol": _f(t.get("base_vol")),
+                                                 "bid_qty": None, "ask_qty": None}
+    return out
+
+
+async def tickers_bybit(session):
+    data = await _get(session, "https://api.bybit.com/v5/market/tickers?category=spot")
+    if data.get("retCode") not in (0, None):
+        raise RuntimeError(f"{data.get('retCode')} {str(data.get('retMsg'))[:100]}")
+    out = {}
+    for t in (data.get("result") or {}).get("list") or []:
+        sym = str(t.get("symbol", ""))
+        if not sym.endswith("USDT"):
+            continue
+        bid, ask = _f(t.get("bid1Price")), _f(t.get("ask1Price"))
+        if bid > 0 and ask > 0:
+            out[sym] = {"bid": bid, "ask": ask, "vol": _f(t.get("turnover24h")),
+                        "bid_qty": _f(t.get("bid1Size")) or None, "ask_qty": _f(t.get("ask1Size")) or None}
+    return out
+
+
+TICKERS = {"bingx": tickers_bingx, "digifinex": tickers_digifinex, "bybit": tickers_bybit}
+
+
+async def tickers(session, ex):
+    """Цены биржи или {} при ошибке (ошибка — в status[ex])."""
+    try:
+        out = await TICKERS[ex](session)
+        status[ex].update(ok=True, pairs=len(out), err=None, ts=time.time())
+        return out
+    except Exception as e:
+        msg = str(e) or type(e).__name__
+        if "country" in msg.lower() or "403" in msg:
+            msg = "биржа не пускает сервер бота (блок по стране / IP)"
+        status[ex].update(ok=False, pairs=0, err=msg[:150], ts=time.time())
+        return {}
+
+
+# ---------- стаканы ----------
+
+async def book(session, ex, pair):
+    """Стакан по паре «BTCUSDT»: (bids, asks) или None."""
+    base = pair[:-4]
+    try:
+        if ex == "bingx":
+            d = await _get(session, f"https://open-api.bingx.com/openApi/spot/v1/market/depth?symbol={base}-USDT&limit=100",
+                           DEPTH_TIMEOUT)
+            d = d.get("data") or {}
+            return _book(d.get("bids"), d.get("asks"))
+        if ex == "digifinex":
+            d = await _get(session, f"https://openapi.digifinex.com/v3/order_book?symbol={base.lower()}_usdt&limit=100",
+                           DEPTH_TIMEOUT)
+            return _book(d.get("bids"), d.get("asks"))
+        if ex == "bybit":
+            d = await _get(session, f"https://api.bybit.com/v5/market/orderbook?category=spot&symbol={pair}&limit=100",
+                           DEPTH_TIMEOUT)
+            r = d.get("result") or {}
+            return _book(r.get("b"), r.get("a"))
+    except Exception:
+        return None
+    return None
+
+
+# ---------- сети и комиссии вывода ----------
+
+_nets_cache = {"digifinex": {"ts": 0.0, "data": {}}}
+NETS_TTL = 30 * 60
+
+
+async def nets_digifinex(session, prices):
+    """Сети DigiFinex (публично): {МОНЕТА: [...]}. Комиссия бывает в другой монете (у PEPE — в ETH):
+    пересчитываем в монеты по ценам DigiFinex (prices — тикеры биржи)."""
+    c = _nets_cache["digifinex"]
+    if time.time() - c["ts"] > NETS_TTL or not c["data"]:
+        try:
+            data = await _get(session, "https://openapi.digifinex.com/v3/currencies")
+            raw = {}
+            for r in data.get("data") or []:
+                raw.setdefault(str(r.get("currency", "")).upper(), []).append(r)
+            c.update(ts=time.time(), data=raw)
+        except Exception:
+            c["ts"] = time.time() - NETS_TTL + 120  # повторим через 2 мин.
+    out = {}
+    for coin, rows in c["data"].items():
+        lst = []
+        for r in rows:
+            chain = str(r.get("chain") or "")
+            fee, fcur = r.get("min_withdraw_fee"), str(r.get("withdraw_fee_currency") or coin).upper()
+            if fee is not None and fcur != coin:
+                pf, pc = (prices.get(f"{fcur}USDT") or {}).get("bid"), (prices.get(f"{coin}USDT") or {}).get("bid")
+                fee = _f(fee) * pf / pc if pf and pc else None
+            lst.append({"names": [chain] if chain else [coin], "withdraw": r.get("withdraw_status") == 1,
+                        "deposit": r.get("deposit_status") == 1, "fee": _f(fee) if fee is not None else None,
+                        "ca": None})
+        out[coin] = lst
+    return out

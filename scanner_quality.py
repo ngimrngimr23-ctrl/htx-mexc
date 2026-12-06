@@ -237,3 +237,45 @@ def arb_volume_net(asks, bids, trade_fee_pct, withdraw_fee_usd, min_net_pct):
         best["best_net"] = best_net
         best["capped"] = i >= len(asks) or j >= len(bids)
     return best if best is not None else {"cost": None, "best_net": best_net}
+
+
+def unify_htx(chains):
+    """Сети HTX (как в get_htx_transfer_status) → общий вид {"names", "withdraw", "deposit", "fee", "ca"}."""
+    return [{"names": c.get("names", []), "withdraw": bool(c.get("withdraw")), "deposit": bool(c.get("deposit")),
+             "fee": c.get("fee"), "ca": c.get("ca")} for c in chains or []]
+
+
+def unify_gate(nets):
+    """Сети Gate (как в get_gate_contracts) → общий вид."""
+    return [{"names": n.get("names", []), "withdraw": bool(n.get("withdraw_enable")),
+             "deposit": bool(n.get("deposit_enable")), "fee": n.get("withdraw_fee"), "ca": n.get("contract")}
+            for n in nets or []]
+
+
+def find_route_any(buy_nets, sell_nets):
+    """То же, что find_route, но для любых двух бирж: сети в общем виде (unify_*), покупаем на первой
+    (нужен вывод), продаём на второй (нужен депозит). None вместо списка — биржа сети не отдаёт.
+    Возвращает state/contract/best как find_route; best = {"buy", "sell", "fee", "same_ca"}."""
+    if not buy_nets or not sell_nets:
+        return {"state": "nodata", "contract": "unknown", "best": None, "pairs": []}
+    pairs, mismatched, any_same = [], [], False
+    for b in buy_nets:
+        b_ids, b_ca = net_ids(*b.get("names", [])), norm_contract(b.get("ca"))
+        for s in sell_nets:
+            s_ids, s_ca = net_ids(*s.get("names", [])), norm_contract(s.get("ca"))
+            same_ca = bool(b_ca and s_ca and b_ca == s_ca)
+            diff_ca = bool(b_ca and s_ca and b_ca != s_ca)
+            by_name = bool(b_ids & s_ids)
+            if same_ca or (by_name and not diff_ca):
+                any_same = any_same or same_ca
+                pairs.append({"buy": b, "sell": s, "open": b.get("withdraw") and s.get("deposit"),
+                              "fee": b.get("fee"), "same_ca": same_ca})
+            elif by_name and diff_ca:
+                mismatched.append((b, s))
+    contract = "ok" if any_same else ("mismatch" if mismatched and not pairs else "unknown")
+    open_pairs = [p for p in pairs if p["open"]]
+    if open_pairs:
+        best = min(open_pairs, key=lambda p: (not p["same_ca"], p["fee"] is None, p["fee"] or 0))
+        return {"state": "open", "contract": contract, "best": best, "pairs": pairs}
+    return {"state": "closed" if pairs or mismatched else "nomatch", "contract": contract, "best": None,
+            "pairs": pairs}
