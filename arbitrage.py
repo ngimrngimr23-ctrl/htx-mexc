@@ -5381,7 +5381,17 @@ async def cb_go(callback: types.CallbackQuery):
     if cfg0 is not None:
         if cfg0.get("temp_until"):
             cfg0["temp_until"] = time.time() + AUTO_TTL
-        await callback.answer(f"{coin} уже в работе (от {cfg0.get('pct', 0):g}%)")
+        # Монета уже в списке — бот и так её торгует со своим процентом. Подскажем, почему сейчас не покупает.
+        if coin in deals:
+            why = "сделка по ней уже идёт — /arb"
+        elif not arb["enabled"]:
+            why = "автоарбитраж выключен — /arb_on"
+        else:
+            w = why_not.get(coin)
+            why = (f"сейчас не покупает: {_html_to_text(w[1])[:120]}" if w and time.time() - w[0] < 600
+                   else "покупает, как только спред дойдёт до её процента")
+        await callback.answer(f"{coin} уже в списке автоарбитража (от {cfg0.get('pct', 0):g}%) — бот и так её "
+                              f"торгует; {why}. Поменять %: /arb_pct {coin} …", show_alert=True)
         return
     await callback.answer("⚡ Беру в работу")
     cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,
