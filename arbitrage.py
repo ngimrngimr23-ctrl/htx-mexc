@@ -6432,6 +6432,7 @@ GATE_SWEEP_PAUSE = 30 * 60  # после вывода столько не выв
 ARB_USDT = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"  # USDT в Arbitrum One (Gate: ARBEVM)
 RELAY_MIN = D(10)           # с промежуточного кошелька пересылаем от 10 USDT
 gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
+_gate_sweep_check = {"t": 0.0}  # когда последний раз смотрели USDT на Gate
 
 
 async def gate_sweep_step():
@@ -6450,9 +6451,12 @@ async def gate_sweep_step():
             tx, sent = await evm_send_all(net, ARB_USDT, bot_addr, acct=relay)
             await notify(f"🔁 Переслал {fmt(D(sent) / D(10) ** 6)} USDT (Arbitrum) с <code>{relay.address}</code> на "
                          f"кошелёк бота <code>{bot_addr}</code>.\ntx: <code>{tx}</code>")
-    # 2) Gate → промежуточный кошелёк, когда накопилось от порога.
+    # 2) Gate → промежуточный кошелёк, когда накопилось от порога. Gate проверяем раз в 5 мин.
     if time.time() - (arb.get("gate_sweep_last") or 0) < GATE_SWEEP_PAUSE:
         return
+    if time.time() - _gate_sweep_check["t"] < 300:
+        return
+    _gate_sweep_check["t"] = time.time()
     free = await gate_free("USDT")
     amount = (free - GATE_SWEEP_KEEP).quantize(D("0.01"), rounding=ROUND_DOWN)
     if amount < D(str(arb.get("gate_sweep_min") or 700)):
@@ -6499,7 +6503,7 @@ async def gate_sweep_loop():
             await note_once("gate_sweep_err", f"⚠️ Цепочка USDT Gate → кошелёк не прошла: "
                                               f"<code>{html.escape(_err(e)[:200])}</code>\nВероятно, {why}. "
                                               f"Выключить: /arb_set sweep off", every=6 * 3600)
-        await asyncio.sleep(300)
+        await asyncio.sleep(60)  # промежуточный кошелёк — раз в минуту, Gate — раз в 5 мин. (внутри шага)
 
 
 async def topup_loop():
