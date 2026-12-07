@@ -189,6 +189,11 @@ arb = {
     # Пополнение HTX с кошелька бота: если USDT на HTX меньше topup_usd — перевести
     # недостающее из сетей TOPUP_NETS (0 — выключено). /arb_set topup 600
     "topup_usd": 600.0,
+    # Вывод USDT с Gate (выручка от продаж) в сети Arbitrum на кошелёк бота — оттуда бот сам
+    # доливает HTX (/arb_set topup). Выкл. по умолчанию: ключу Gate нужно право на вывод.
+    # /arb_set sweep on · /arb_set sweep 20 — выводить, когда на Gate от 20 USDT.
+    "gate_sweep": False,
+    "gate_sweep_min": 20.0,
     # Автоарбитраж всего рынка (/arb_auto): монету из сигнала сканера HTX→Gate бот берёт сам,
     # если она халяль, контракт на HTX и Gate совпал, сеть поддерживается и рынок (@SpreaderApp)
     # подтверждает цену. auto_net_pct — мин. ЧИСТЫЙ спред (после торговых комиссий и вывода).
@@ -5854,6 +5859,30 @@ async def cmd_set(message: types.Message, command: CommandObject):
             "spam": ("spam_sec", float), "poll": ("poll_sec", float),
             "batch": ("batch_usd", float), "topup": ("topup_usd", float)}
     args = (command.args or "").split()
+    if len(args) == 2 and args[0].lower() == "sweep":
+        v = args[1].lower().replace(",", ".")
+        if v in ("on", "off"):
+            arb["gate_sweep"] = v == "on"
+        else:
+            try:
+                arb["gate_sweep_min"] = max(float(v), float(GATE_SWEEP_FLOOR))
+            except ValueError:
+                await message.answer("Пример: /arb_set sweep on · /arb_set sweep off · /arb_set sweep 20")
+                return
+        await save()
+        try:
+            net = await _evm_net_by_chain_id(42161, "Arbitrum One")
+            addr = evm_account(net).address
+        except Exception as e:
+            addr = f"не получил ({_err(e)[:80]})"
+        await message.answer(
+            f"💸 Вывод USDT с Gate на кошелёк бота (Arbitrum): <b>{'ВКЛ' if arb['gate_sweep'] else 'выкл'}</b>, "
+            f"когда на Gate от {fmt(D(str(arb['gate_sweep_min'])))} USDT.\n"
+            f"Адрес кошелька бота в Arbitrum: <code>{addr}</code> — сверь, что это твой.\n"
+            f"Нужно: у ключа Gate включён вывод, IP сервера в белом списке ключа, адрес — в адресной книге "
+            f"вывода Gate (сеть Arbitrum One). Работает только в реальном режиме (/arb_live on).",
+            parse_mode="HTML")
+        return
     if len(args) == 2 and args[0].lower() == "depth" and args[1].lower() in ("on", "off"):
         arb["book_depth"] = args[1].lower() == "on"
         await save()
@@ -6353,6 +6382,52 @@ async def topup_step():
                  f"с кошелька бота в сети {title} на депозит HTX ({chain}).\ntx: <code>{tx}</code>")
 
 
+GATE_SWEEP_FLOOR = 10       # меньше не выводим: комиссия вывода съест заметную долю
+GATE_SWEEP_KEEP = D(1)      # оставляем на Gate чуть-чуть USDT
+GATE_SWEEP_PAUSE = 30 * 60  # после вывода столько не выводим снова (деньги в пути)
+gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
+
+
+async def gate_sweep_step():
+    """USDT на Gate (выручка от продаж) → кошелёк бота в Arbitrum, чтобы оттуда пополнялся HTX."""
+    if not arb.get("gate_sweep") or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
+        return
+    if time.time() - (arb.get("gate_sweep_last") or 0) < GATE_SWEEP_PAUSE:
+        return
+    free = await gate_free("USDT")
+    amount = (free - GATE_SWEEP_KEEP).quantize(D("0.01"), rounding=ROUND_DOWN)
+    if amount < D(str(arb.get("gate_sweep_min") or GATE_SWEEP_FLOOR)):
+        gate_sweep_status.update(t=time.time(), text=f"на Gate {fmt(free)} USDT — выводить нечего")
+        return
+    net = await _evm_net_by_chain_id(42161, "Arbitrum One")
+    address = evm_account(net).address
+    arb["gate_sweep_last"] = time.time()  # отметка до запроса: ответ мог потеряться, а вывод — уйти
+    await save()
+    res = await gate_req("POST", "/withdrawals", body={
+        "currency": "USDT", "address": address, "amount": dstr(amount), "chain": "ARBEVM"})
+    gate_sweep_status.update(t=time.time(), text=f"вывел {fmt(amount)} USDT")
+    await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети Arbitrum на кошелёк бота <code>{address}</code>"
+                 f" (id {html.escape(str((res or {}).get('id') or '?'))}). Оттуда бот сам пополнит HTX.")
+
+
+async def gate_sweep_loop():
+    while True:
+        try:
+            await gate_sweep_step()
+        except Exception as e:
+            print(f"[arb] gate sweep: {traceback.format_exc()}", flush=True)
+            gate_sweep_status.update(t=time.time(), text=f"ошибка: {_err(e)[:150]}")
+            if is_auth_error(e) or "FORBIDDEN" in str(e) or "PERMISSION" in str(e).upper():
+                why = "у ключа Gate нет права на вывод или IP сервера не в белом списке"
+            elif "address" in str(e).lower() or "ADDRESS" in str(e):
+                why = "адреса кошелька бота нет в адресной книге вывода Gate (сеть Arbitrum One)"
+            else:
+                why = "смотри текст ошибки"
+            await note_once("gate_sweep_err", f"⚠️ Вывод USDT с Gate не прошёл: <code>{html.escape(_err(e)[:200])}</code>\n"
+                                              f"Вероятно, {why}. Выключить: /arb_set sweep off", every=6 * 3600)
+        await asyncio.sleep(300)
+
+
 async def topup_loop():
     while True:
         try:
@@ -6386,7 +6461,8 @@ async def start():
     """Восстанавливает состояние и запускает фоновые задачи. Возвращает их список."""
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
-             asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop())]
+             asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
+             asyncio.create_task(gate_sweep_loop())]
     if loaded:
         tasks += await _resume()
     else:
