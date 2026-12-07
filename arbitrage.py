@@ -189,11 +189,11 @@ arb = {
     # Пополнение HTX с кошелька бота: если USDT на HTX меньше topup_usd — перевести
     # недостающее из сетей TOPUP_NETS (0 — выключено). /arb_set topup 600
     "topup_usd": 600.0,
-    # Вывод USDT с Gate (выручка от продаж) в сети Arbitrum на кошелёк бота — оттуда бот сам
-    # доливает HTX (/arb_set topup). Выкл. по умолчанию: ключу Gate нужно право на вывод.
-    # /arb_set sweep on · /arb_set sweep 20 — выводить, когда на Gate от 20 USDT.
+    # Цепочка USDT в сети Arbitrum: Gate (накопилось от gate_sweep_min) → промежуточный кошелёк
+    # (ключ: /arb_key relay) → кошелёк бота → HTX (обычное пополнение /arb_set topup).
+    # Включается, когда задан ключ промежуточного кошелька; /arb_set sweep off|on|700.
     "gate_sweep": False,
-    "gate_sweep_min": 20.0,
+    "gate_sweep_min": 700.0,
     # Автоарбитраж всего рынка (/arb_auto): монету из сигнала сканера HTX→Gate бот берёт сам,
     # если она халяль, контракт на HTX и Gate совпал, сеть поддерживается и рынок (@SpreaderApp)
     # подтверждает цену. auto_net_pct — мин. ЧИСТЫЙ спред (после торговых комиссий и вывода).
@@ -1048,6 +1048,18 @@ def evm_account(net=None):
     return _evm_account
 
 
+# Промежуточный кошелёк для USDT с Gate (/arb_key relay КЛЮЧ): Gate → он → кошелёк бота → HTX.
+RELAY = {"key": None, "acct": None}
+
+
+def set_relay_key(key):
+    if key:
+        from eth_account import Account
+        RELAY.update(key=key.strip(), acct=Account.from_key(key.strip()))
+    else:
+        RELAY.update(key=None, acct=None)
+
+
 def set_evm_net_key(net, key):
     if key:
         EVM_NET_KEYS[net] = key
@@ -1056,8 +1068,8 @@ def set_evm_net_key(net, key):
     _evm_net_accounts.pop(net, None)
 
 
-async def evm_balance(net, token):
-    addr = evm_account(net).address
+async def evm_balance(net, token, acct=None):
+    addr = (acct or evm_account(net)).address
     if not token:
         return int(await rpc(net, "eth_getBalance", [addr, "latest"]), 16)
     data = "0x70a08231" + _pad32(addr[2:].lower())
@@ -1075,23 +1087,25 @@ async def evm_decimals(net, token):
 _evm_send_locks = {}
 
 
-async def evm_send_all(net, token, to, amount=None):
+async def evm_send_all(net, token, to, amount=None, acct=None):
     """Отправляет ВЕСЬ баланс токена (или нативной монеты за вычетом газа), а если
     задан amount (в минимальных единицах токена) — столько, но не больше баланса.
+    acct — с какого кошелька (по умолчанию кошелёк бота в этой сети).
     Возвращает (tx_hash, отправлено_в_минимальных_единицах)."""
-    lock = _evm_send_locks.setdefault(net, asyncio.Lock())
-    async with lock:  # две отправки в одной сети одновременно получили бы один nonce
-        return await _evm_send(net, token, to, amount)
+    acct = acct or evm_account(net)
+    lock = _evm_send_locks.setdefault((net, acct.address), asyncio.Lock())
+    async with lock:  # две отправки с одного кошелька в одной сети получили бы один nonce
+        return await _evm_send(net, token, to, amount, acct)
 
 
-async def _evm_send(net, token, to, want=None):
+async def _evm_send(net, token, to, want=None, acct=None):
     from eth_utils import to_checksum_address
-    acct = evm_account(net)
+    acct = acct or evm_account(net)
     to = to_checksum_address(to)
     chain_id = int(await rpc(net, "eth_chainId", []), 16)
     nonce = int(await rpc(net, "eth_getTransactionCount", [acct.address, "pending"]), 16)
     gas_price = int(int(await rpc(net, "eth_gasPrice", []), 16) * 1.2)
-    balance = await evm_balance(net, token)
+    balance = await evm_balance(net, token, acct)
     if token:
         amount = balance if want is None else min(int(want), balance)
         data = "0xa9059cbb" + _pad32(to[2:].lower()) + _pad32(format(amount, "x"))
@@ -2638,13 +2652,19 @@ async def load():
     raw = await asyncio.gather(
         ctx.redis("GET", "arb:config"), ctx.redis("GET", "arb:deals"),
         ctx.redis("GET", "arb:rescues"), ctx.redis("GET", "arb:gate_key"), ctx.redis("GET", "arb:aptos_key"),
-        ctx.redis("GET", "arb:evm_keys"), ctx.redis("GET", "arb:bingx_key"), return_exceptions=True)
+        ctx.redis("GET", "arb:evm_keys"), ctx.redis("GET", "arb:bingx_key"), ctx.redis("GET", "arb:relay_key"),
+        return_exceptions=True)
     err = next((r for r in raw if isinstance(r, Exception)), None)
     if err is not None:
         store["err"] = str(err)[:200] or type(err).__name__
         print(f"[arb] Upstash не ответил, состояние не прочитано: {store['err']}", flush=True)
         return False
-    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx = raw
+    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx, raw_relay = raw
+    try:
+        if isinstance(raw_relay, str) and raw_relay.strip():
+            set_relay_key(raw_relay.strip())
+    except Exception as e:
+        print(f"[arb] ключ промежуточного кошелька из Upstash не разобран: {type(e).__name__}", flush=True)
     try:
         k = json.loads(raw_bx) if isinstance(raw_bx, str) else None
         if k and k.get("key") and k.get("secret"):
@@ -5867,21 +5887,10 @@ async def cmd_set(message: types.Message, command: CommandObject):
             try:
                 arb["gate_sweep_min"] = max(float(v), float(GATE_SWEEP_FLOOR))
             except ValueError:
-                await message.answer("Пример: /arb_set sweep on · /arb_set sweep off · /arb_set sweep 20")
+                await message.answer("Пример: /arb_set sweep on · /arb_set sweep off · /arb_set sweep 700")
                 return
         await save()
-        try:
-            net = await _evm_net_by_chain_id(42161, "Arbitrum One")
-            addr = evm_account(net).address
-        except Exception as e:
-            addr = f"не получил ({_err(e)[:80]})"
-        await message.answer(
-            f"💸 Вывод USDT с Gate на кошелёк бота (Arbitrum): <b>{'ВКЛ' if arb['gate_sweep'] else 'выкл'}</b>, "
-            f"когда на Gate от {fmt(D(str(arb['gate_sweep_min'])))} USDT.\n"
-            f"Адрес кошелька бота в Arbitrum: <code>{addr}</code> — сверь, что это твой.\n"
-            f"Нужно: у ключа Gate включён вывод, IP сервера в белом списке ключа, адрес — в адресной книге "
-            f"вывода Gate (сеть Arbitrum One). Работает только в реальном режиме (/arb_live on).",
-            parse_mode="HTML")
+        await message.answer(_sweep_text(), parse_mode="HTML")
         return
     if len(args) == 2 and args[0].lower() == "depth" and args[1].lower() in ("on", "off"):
         arb["book_depth"] = args[1].lower() == "on"
@@ -6040,6 +6049,39 @@ async def cmd_key(message: types.Message, command: CommandObject):
         await message.answer("🗑 Ключ Aptos, заданный командой, удалён. Кошелёк Aptos снова — из EVM_PRIVATE_KEY "
                              "(или APTOS_PRIVATE_KEY в Render).")
         return
+    if len(args) == 2 and args[0].lower() == "relay" and args[1].lower() != "off":
+        try:
+            await message.delete()
+            gone = "сообщение с ключом удалил"
+        except Exception:
+            gone = "⚠️ сообщение с ключом удалить не смог — удали его сам"
+        try:
+            set_relay_key(args[1])
+        except Exception:
+            await message.answer(f"❌ Это не приватный ключ EVM-кошелька ({gone}).")
+            return
+        saved = "сохранён в Upstash"
+        if ctx.redis:
+            try:
+                await ctx.redis("SET", "arb:relay_key", RELAY["key"])
+            except Exception as e:
+                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+        arb["gate_sweep"] = True
+        await save()
+        await message.answer(f"✅ Промежуточный кошелёк <code>{RELAY['acct'].address}</code>: ключ {saved}; {gone}.\n\n"
+                             + _sweep_text(), parse_mode="HTML")
+        return
+    if len(args) == 2 and args[0].lower() == "relay" and args[1].lower() == "off":
+        set_relay_key(None)
+        arb["gate_sweep"] = False
+        await save()
+        if ctx.redis:
+            try:
+                await ctx.redis("DEL", "arb:relay_key")
+            except Exception:
+                pass
+        await message.answer("🗑 Ключ промежуточного кошелька удалён, цепочка USDT Gate → кошелёк выключена.")
+        return
     if len(args) == 3 and args[0].lower() == "bingx":
         try:
             await message.delete()
@@ -6115,7 +6157,9 @@ async def cmd_key(message: types.Message, command: CommandObject):
             "<code>/arb_key avax ПРИВАТНЫЙ_КЛЮЧ</code> (сообщение удалится).\n\n"
             "🔑 BingX (только для сигналов): " + (f"<code>{_mask(exchanges.BINGX['key'])}</code>"
                                                  if exchanges.BINGX["key"] else "не задан") +
-            "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code> — ключ только на чтение (без торговли и вывода).")
+            "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code> — ключ только на чтение (без торговли и вывода).\n\n"
+            "🔑 Промежуточный кошелёк для USDT с Gate: " + (f"<code>{RELAY['acct'].address}</code>" if RELAY["acct"] else "не задан") +
+            "\nЗадать: <code>/arb_key relay ПРИВАТНЫЙ_КЛЮЧ</code> (цепочка Gate → он → кошелёк бота → HTX, /arb_set sweep)")
     try:
         await wait.edit_text(text, parse_mode="HTML")
     except Exception:
@@ -6385,29 +6429,58 @@ async def topup_step():
 GATE_SWEEP_FLOOR = 10       # меньше не выводим: комиссия вывода съест заметную долю
 GATE_SWEEP_KEEP = D(1)      # оставляем на Gate чуть-чуть USDT
 GATE_SWEEP_PAUSE = 30 * 60  # после вывода столько не выводим снова (деньги в пути)
+ARB_USDT = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"  # USDT в Arbitrum One (Gate: ARBEVM)
+RELAY_MIN = D(10)           # с промежуточного кошелька пересылаем от 10 USDT
 gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
 
 
 async def gate_sweep_step():
-    """USDT на Gate (выручка от продаж) → кошелёк бота в Arbitrum, чтобы оттуда пополнялся HTX."""
-    if not arb.get("gate_sweep") or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
+    """Цепочка USDT в Arbitrum: Gate → промежуточный кошелёк → кошелёк бота (дальше — пополнение HTX)."""
+    if not RELAY["acct"] or not arb.get("gate_sweep") or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
         return
+    net = await _evm_net_by_chain_id(42161, "Arbitrum One")
+    relay, bot_addr = RELAY["acct"], evm_account(net).address
+    # 1) Промежуточный кошелёк → кошелёк бота: всё, что пришло с Gate.
+    bal = D(await evm_balance(net, ARB_USDT, relay)) / D(10) ** 6
+    if bal >= RELAY_MIN:
+        if await evm_balance(net, None, relay) <= 0:
+            await note_once("relay_gas", f"⚠️ На промежуточном кошельке <code>{relay.address}</code> {fmt(bal)} USDT, "
+                                         f"но нет ETH в Arbitrum на газ — пополни на 1–2$.", every=6 * 3600)
+        else:
+            tx, sent = await evm_send_all(net, ARB_USDT, bot_addr, acct=relay)
+            await notify(f"🔁 Переслал {fmt(D(sent) / D(10) ** 6)} USDT (Arbitrum) с <code>{relay.address}</code> на "
+                         f"кошелёк бота <code>{bot_addr}</code>.\ntx: <code>{tx}</code>")
+    # 2) Gate → промежуточный кошелёк, когда накопилось от порога.
     if time.time() - (arb.get("gate_sweep_last") or 0) < GATE_SWEEP_PAUSE:
         return
     free = await gate_free("USDT")
     amount = (free - GATE_SWEEP_KEEP).quantize(D("0.01"), rounding=ROUND_DOWN)
-    if amount < D(str(arb.get("gate_sweep_min") or GATE_SWEEP_FLOOR)):
-        gate_sweep_status.update(t=time.time(), text=f"на Gate {fmt(free)} USDT — выводить нечего")
+    if amount < D(str(arb.get("gate_sweep_min") or 700)):
+        gate_sweep_status.update(t=time.time(), text=f"на Gate {fmt(free)} USDT — до порога ещё не накопилось")
         return
-    net = await _evm_net_by_chain_id(42161, "Arbitrum One")
-    address = evm_account(net).address
     arb["gate_sweep_last"] = time.time()  # отметка до запроса: ответ мог потеряться, а вывод — уйти
     await save()
     res = await gate_req("POST", "/withdrawals", body={
-        "currency": "USDT", "address": address, "amount": dstr(amount), "chain": "ARBEVM"})
+        "currency": "USDT", "address": relay.address, "amount": dstr(amount), "chain": "ARBEVM"})
     gate_sweep_status.update(t=time.time(), text=f"вывел {fmt(amount)} USDT")
-    await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети Arbitrum на кошелёк бота <code>{address}</code>"
-                 f" (id {html.escape(str((res or {}).get('id') or '?'))}). Оттуда бот сам пополнит HTX.")
+    await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети Arbitrum на <code>{relay.address}</code> "
+                 f"(id {html.escape(str((res or {}).get('id') or '?'))}). Дальше — на кошелёк бота и на HTX.")
+
+
+def _sweep_text():
+    try:
+        bot_addr = evm_account().address
+    except Exception as e:
+        bot_addr = f"не получил ({_err(e)[:60]})"
+    relay = RELAY["acct"].address if RELAY["acct"] else None
+    return (f"💸 <b>Цепочка USDT в Arbitrum</b>: {'✅ ВКЛ' if arb.get('gate_sweep') and relay else '⏸ выкл'}\n"
+            f"1. Gate → <code>{relay or 'промежуточный кошелёк не задан — /arb_key relay КЛЮЧ'}</code>, когда на Gate "
+            f"накопилось от {fmt(D(str(arb.get('gate_sweep_min') or 700)))} USDT\n"
+            f"2. → кошелёк бота <code>{bot_addr}</code>\n"
+            f"3. → HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT (/arb_set topup)\n"
+            f"Нужно: у ключа Gate право на вывод, IP сервера в его белом списке, промежуточный кошелёк — в адресной "
+            f"книге вывода Gate (Arbitrum One); на промежуточном кошельке немного ETH на газ. Только при /arb_live on.\n"
+            f"/arb_set sweep on · off · 700")
 
 
 async def gate_sweep_loop():
@@ -6417,14 +6490,15 @@ async def gate_sweep_loop():
         except Exception as e:
             print(f"[arb] gate sweep: {traceback.format_exc()}", flush=True)
             gate_sweep_status.update(t=time.time(), text=f"ошибка: {_err(e)[:150]}")
-            if is_auth_error(e) or "FORBIDDEN" in str(e) or "PERMISSION" in str(e).upper():
+            if "/withdrawals" in str(e) and ("FORBIDDEN" in str(e) or "PERMISSION" in str(e).upper()):
                 why = "у ключа Gate нет права на вывод или IP сервера не в белом списке"
-            elif "address" in str(e).lower() or "ADDRESS" in str(e):
-                why = "адреса кошелька бота нет в адресной книге вывода Gate (сеть Arbitrum One)"
+            elif "/withdrawals" in str(e) and "address" in str(e).lower():
+                why = "адреса промежуточного кошелька нет в адресной книге вывода Gate (сеть Arbitrum One)"
             else:
                 why = "смотри текст ошибки"
-            await note_once("gate_sweep_err", f"⚠️ Вывод USDT с Gate не прошёл: <code>{html.escape(_err(e)[:200])}</code>\n"
-                                              f"Вероятно, {why}. Выключить: /arb_set sweep off", every=6 * 3600)
+            await note_once("gate_sweep_err", f"⚠️ Цепочка USDT Gate → кошелёк не прошла: "
+                                              f"<code>{html.escape(_err(e)[:200])}</code>\nВероятно, {why}. "
+                                              f"Выключить: /arb_set sweep off", every=6 * 3600)
         await asyncio.sleep(300)
 
 
