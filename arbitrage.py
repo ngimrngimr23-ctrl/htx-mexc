@@ -5879,6 +5879,10 @@ async def cmd_set(message: types.Message, command: CommandObject):
             "spam": ("spam_sec", float), "poll": ("poll_sec", float),
             "batch": ("batch_usd", float), "topup": ("topup_usd", float)}
     args = (command.args or "").split()
+    if len(args) == 1 and args[0].lower() == "sweep":
+        await _sweep_now()
+        await message.answer(_sweep_text(), parse_mode="HTML")
+        return
     if len(args) == 2 and args[0].lower() == "sweep":
         v = args[1].lower().replace(",", ".")
         if v in ("on", "off"):
@@ -5890,6 +5894,7 @@ async def cmd_set(message: types.Message, command: CommandObject):
                 await message.answer("Пример: /arb_set sweep on · /arb_set sweep off · /arb_set sweep 700")
                 return
         await save()
+        await _sweep_now()
         await message.answer(_sweep_text(), parse_mode="HTML")
         return
     if len(args) == 2 and args[0].lower() == "depth" and args[1].lower() in ("on", "off"):
@@ -6068,6 +6073,7 @@ async def cmd_key(message: types.Message, command: CommandObject):
                 saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         arb["gate_sweep"] = True
         await save()
+        await _sweep_now()
         await message.answer(f"✅ Промежуточный кошелёк <code>{RELAY['acct'].address}</code>: ключ {saved}; {gone}.\n\n"
                              + _sweep_text(), parse_mode="HTML")
         return
@@ -6436,7 +6442,13 @@ gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
 
 async def gate_sweep_step():
     """Цепочка USDT в Arbitrum: Gate → промежуточный кошелёк → кошелёк бота (дальше — пополнение HTX)."""
-    if not RELAY["acct"] or not arb.get("gate_sweep") or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
+    why = ("не задан ключ промежуточного кошелька (/arb_key relay)" if not RELAY["acct"] else
+           "выключено (/arb_set sweep on)" if not arb.get("gate_sweep") else
+           "автоарбитраж выключен (/arb_on)" if not arb["enabled"] else
+           "тестовый режим — выводы не делаю (/arb_live on)" if arb["dry_run"] else
+           "Upstash не прочитан" if not store["loaded"] else None)
+    if why:
+        gate_sweep_status.update(t=time.time(), text=why)
         return
     net = await _evm_net_by_chain_id(42161, "Arbitrum One")
     relay, bot_addr = RELAY["acct"], evm_account(net).address
@@ -6452,11 +6464,14 @@ async def gate_sweep_step():
                          f"кошелёк бота <code>{bot_addr}</code>.\ntx: <code>{tx}</code>")
     # 2) Gate → промежуточный кошелёк, когда накопилось от порога.
     if time.time() - (arb.get("gate_sweep_last") or 0) < GATE_SWEEP_PAUSE:
+        gate_sweep_status.update(t=time.time(), text=f"вывел с Gate {_ago(arb.get('gate_sweep_last'))} назад — "
+                                                     f"пауза {GATE_SWEEP_PAUSE // 60} мин., пока деньги идут")
         return
     free = await gate_free("USDT")
     amount = (free - GATE_SWEEP_KEEP).quantize(D("0.01"), rounding=ROUND_DOWN)
     if amount < D(str(arb.get("gate_sweep_min") or 700)):
-        gate_sweep_status.update(t=time.time(), text=f"на Gate {fmt(free)} USDT — до порога ещё не накопилось")
+        gate_sweep_status.update(t=time.time(), text=f"на Gate свободно {fmt(free)} USDT — до порога "
+                                                     f"{fmt(D(str(arb.get('gate_sweep_min') or 700)))} не хватает")
         return
     arb["gate_sweep_last"] = time.time()  # отметка до запроса: ответ мог потеряться, а вывод — уйти
     await save()
@@ -6465,6 +6480,14 @@ async def gate_sweep_step():
     gate_sweep_status.update(t=time.time(), text=f"вывел {fmt(amount)} USDT")
     await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети Arbitrum на <code>{relay.address}</code> "
                  f"(id {html.escape(str((res or {}).get('id') or '?'))}). Дальше — на кошелёк бота и на HTX.")
+
+
+async def _sweep_now():
+    """Проверить цепочку сразу (а не через ≤5 мин.); ошибку — в статус, сообщение об ошибке шлёт цикл."""
+    try:
+        await gate_sweep_step()
+    except Exception as e:
+        gate_sweep_status.update(t=time.time(), text=f"ошибка: {_err(e)[:200]}")
 
 
 def _sweep_text():
@@ -6480,7 +6503,8 @@ def _sweep_text():
             f"3. → HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT (/arb_set topup)\n"
             f"Нужно: у ключа Gate право на вывод, IP сервера в его белом списке, промежуточный кошелёк — в адресной "
             f"книге вывода Gate (Arbitrum One); на промежуточном кошельке немного ETH на газ. Только при /arb_live on.\n"
-            f"/arb_set sweep on · off · 700")
+            f"Последняя проверка ({_ago(gate_sweep_status['t'])} назад): {html.escape(gate_sweep_status['text'])}\n"
+            f"/arb_set sweep on · off · 700 · /arb_set sweep — статус и проверить сейчас")
 
 
 async def gate_sweep_loop():
