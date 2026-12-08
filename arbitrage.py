@@ -4894,6 +4894,41 @@ def _qty(x):
     return f"{x:,.4f}".rstrip("0").rstrip(".").replace(",", " ")
 
 
+async def usdt_capital():
+    """USDT, доступный боту сейчас: HTX + Gate + кошельки бота (BNB, Arbitrum, Avalanche, Aptos) +
+    промежуточный кошелёк цепочки. Возвращает (сумма, [(где, сколько)], [что не посчиталось])."""
+    parts, errs = [], []
+
+    async def one(name, coro):
+        try:
+            parts.append((name, D(str(await coro))))
+        except Exception as e:
+            errs.append(f"{name}: {_err(e)[:60]}")
+
+    async def htx_usdt():
+        free, frozen = await htx_balance("usdt")
+        return free + frozen
+
+    async def evm_usdt(cid, query, token, acct=None):
+        net = await _evm_net_by_chain_id(cid, query)
+        dec = await evm_decimals(net, token)
+        return D(await evm_balance(net, token, acct)) / D(10) ** dec
+
+    async def apt_usdt():
+        return D(await aptos_usdt_balance()) / D(10) ** 6
+
+    jobs = [one("HTX", htx_usdt()), one("Gate", gate_total("USDT"))]
+    titles = {56: "кошелёк BNB", 42161: "кошелёк Arbitrum", 43114: "кошелёк Avalanche"}
+    for cid, query, token in TOPUP_NETS:
+        jobs.append(one(titles.get(cid, query), evm_usdt(cid, query, token)))
+    if APTOS_PRIVATE_KEY or EVM_PRIVATE_KEY:
+        jobs.append(one("кошелёк Aptos", apt_usdt()))
+    if RELAY["acct"]:
+        jobs.append(one("промежуточный", evm_usdt(42161, "Arbitrum One", ARB_USDT, RELAY["acct"])))
+    await asyncio.gather(*jobs)
+    return sum((v for _, v in parts), D(0)), parts, errs
+
+
 @router.message(Command("arb_stats"))
 async def cmd_stats(message: types.Message):
     """Сделки и прибыль за сутки / неделю / месяц по истории бирж — по всем монетам."""
@@ -5021,6 +5056,11 @@ async def cmd_stats(message: types.Message):
         books[asset] = (trades, tops, uses, lots, opening)
 
     blocks = ["📊 <b>Итоги по всем сделкам HTX и Gate</b>" + (" (и старым на MEXC)" if mexc_tr is not None else "")]
+    capital, cap_parts, cap_err = await usdt_capital()
+    blocks.append(f"💼 Капитал — USDT, доступный боту сейчас: <b>{_money(capital)}$</b> ("
+                  + ", ".join(f"{k} {_money(v)}" for k, v in cap_parts if v > 0) + ")"
+                  + (f"\n⚠️ Не посчитал: {html.escape(', '.join(cap_err))}" if cap_err else "")
+                  + "\n<i>% прибыли за период — от этого капитала.</i>")
     if problems:
         blocks.append("⚠️ <b>Не удалось получить</b> (итог может быть неполным): " + "; ".join(problems))
     for title, since in periods:
@@ -5048,7 +5088,7 @@ async def cmd_stats(message: types.Message):
         if not rows:
             blocks.append(block + ": сделок не было")
             continue
-        pct = f" ({tot['pnl'] / tot['cost'] * 100:+.2f}%)" if tot["cost"] > 0 else ""
+        pct = f" ({tot['pnl'] / capital * 100:+.2f}% от капитала)" if capital > 0 else ""
         block += (f": прибыль <b>{tot['pnl']:+.2f}$</b>{pct} · куплено на {_money(tot['buy_usd'])}$ · "
                   f"продано на {_money(tot['sell_usd'])}$")
         blocks.append(block)
