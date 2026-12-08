@@ -5042,7 +5042,9 @@ async def cmd_stats(message: types.Message):
             if notes:
                 line += "\n   " + " · ".join(notes)
             rows.append((abs(r["pnl"]), line))
-        block = f"\n📅 <b>{title}</b>"
+        # Те же границы, по которым считается период: с since до момента запроса (now), время МСК.
+        msk = lambda ts: datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=3)))
+        block = f"\n📅 <b>{title}</b> ({msk(since):%d.%m %H:%M} – {msk(now):%d.%m %H:%M} МСК)"
         if not rows:
             blocks.append(block + ": сделок не было")
             continue
