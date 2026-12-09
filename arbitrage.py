@@ -4471,7 +4471,23 @@ async def cmd_arb(message: types.Message):
         "",
         "Команды: /arb_help",
     ]
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    for chunk in _chunks(lines):
+        await message.answer(chunk, parse_mode="HTML")
+
+
+def _chunks(lines, limit=3900):
+    """Строки → сообщения не длиннее лимита Telegram (4096): режем только между строками,
+    чтобы HTML-теги внутри строки не разорвались."""
+    out, cur = [], ""
+    for ln in lines:
+        ln = ln if len(ln) <= limit else ln[:limit - 1] + "…"
+        if cur and len(cur) + len(ln) + 1 > limit:
+            out.append(cur)
+            cur = ""
+        cur += ("\n" if cur else "") + ln
+    if cur:
+        out.append(cur)
+    return out
 
 
 # ================= СТАТИСТИКА (/arb_stats) =================
@@ -5166,7 +5182,8 @@ async def cmd_list(message: types.Message):
                      + (f" · {', '.join(flags)}" if flags else ""))
         lines.append(f"   <code>/arb_add {coin} {c['pct']:g} {net}{' ' + format(c['probe'], 'g') if c.get('probe') else ''}</code>")
     lines.append("\nИзменить — отправь строку с новым процентом · убрать: /arb_del МОНЕТА · спред сейчас: /arb")
-    await message.answer("\n".join(lines), parse_mode="HTML")
+    for chunk in _chunks(lines):
+        await message.answer(chunk, parse_mode="HTML")
 
 
 @router.message(Command("arb_help"))
