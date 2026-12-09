@@ -2810,6 +2810,10 @@ def _html_to_text(t):
 
 DAILY = 24 * 3600  # отказы по монете — одно сообщение на монету в сутки
 CHK_FAIL_SEC = 600  # спред не проверяется подряд столько — тогда уже сообщаем
+# Пары нет на бирже (делистинг, пару убрали): такую монету не проверяем, раз в GONE_RECHECK смотрим снова.
+_GONE_RE = re.compile(r"INVALID_CURRENCY|delisted|invalid symbol|invalid-parameter.*symbol|symbol.*not exist", re.I)
+GONE_RECHECK = 6 * 3600
+_gone = {}
 _chk_fail = {}      # монета → с какого времени спред не проверяется подряд
 
 
@@ -2943,13 +2947,22 @@ async def engine_loop():
                 for c in arb["coins"]:
                     if coin_paused(c):
                         why_not[c] = (time.time(), "на паузе после /stop аварии — /arb_resume")
+                now = time.time()
+                for c in arb["coins"]:
+                    if _gone.get(c, 0) > now:
+                        why_not[c] = (now, "пары нет на бирже (делистинг) — не проверяю, загляну через 6 ч")
                 coins = [(c, cfg) for c, cfg in arb["coins"].items()
-                         if cfg.get("htx_symbol") and not coin_paused(c) and c not in deals]
+                         if cfg.get("htx_symbol") and not coin_paused(c) and c not in deals and _gone.get(c, 0) <= now]
                 opps = await asyncio.gather(*[check_opportunity(c, cfg) for c, cfg in coins],
                                             return_exceptions=True)
                 found = []
                 now = time.time()
                 for (coin, cfg), opp in zip(coins, opps):
+                    if isinstance(opp, Exception) and _GONE_RE.search(str(opp)):
+                        # Пары больше нет на бирже (делистинг) — молча не проверяем, раз в 6 ч смотрим снова.
+                        _gone[coin] = now + GONE_RECHECK
+                        _chk_fail.pop(coin, None)
+                        continue
                     if isinstance(opp, Exception):
                         # Разовый обрыв связи — не повод писать: через секунду проверим снова.
                         since = _chk_fail.setdefault(coin, now)
