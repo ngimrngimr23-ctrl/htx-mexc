@@ -2827,7 +2827,7 @@ def _is_net_error(e):
             or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit", str(e), re.I)))
 
 
-async def note_once(key, text, every=1800):
+async def note_once(key, text, every=1800, kb=None):
     """Сообщение не чаще раза в every секунд на ключ (чтобы не засыпать чат).
     Суточные отказы по монете — одно сообщение на монету, какой бы ни была причина;
     время запоминаем в Upstash, чтобы перезапуск бота не слал их заново."""
@@ -2848,7 +2848,7 @@ async def note_once(key, text, every=1800):
                 sent.pop(k)
             sent[slot] = now
             await save()
-        await notify(text)
+        await notify(text, kb=kb) if kb is not None else await notify(text)
 
 
 engine_state = {"last_pass": 0.0}
@@ -3155,11 +3155,14 @@ async def try_start(coin, cfg, opp, check_only=False):
                                               f"пропускаю.", every=DAILY)
         return False
     extra = fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
-    if D(str(opp["spread"])) < D(cfg["pct"]) + extra:
+    forced = (cfg.get("force_until") or 0) > time.time()
+    if D(str(opp["spread"])) < D(cfg["pct"]) + extra and not forced:
         if not check_only:
             await note_once(f"fee:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но комиссия вывода с HTX "
                                            f"~{fmt(fee_usd)}$ даже на весь баланс {fmt(have)}$ съест {extra:.2f}% — "
-                                           f"чистыми меньше {cfg['pct']}%. Не покупаю.", every=DAILY)
+                                           f"чистыми меньше {cfg['pct']}%. Не покупаю.", every=DAILY,
+                            kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                                text="⚡ Всё равно отработать", callback_data=f"arbforce:{coin}")]]))
         return False
     # Ключ Gate должен видеть балансы — иначе сделка встанет на первом же шаге.
     try:
@@ -3175,6 +3178,7 @@ async def try_start(coin, cfg, opp, check_only=False):
     if check_only:
         return True
     d = new_deal(coin, cfg, res)
+    cfg.pop("force_until", None)  # «всё равно отработать» — только на эту сделку (её копия настроек его хранит)
     d["wd_fee"] = str(res["htx_fee"])
     d["wd_min"] = str(res["htx_min_withdraw"])
     await _take_carry(d)
@@ -3370,7 +3374,7 @@ async def buy_step(d):
     # Покупаем только по цене, при которой после комиссии вывода (размазанной на
     # всю партию: уже купленное + оставшиеся деньги) чистыми остаётся заданный %.
     pct = D(cfg["pct"])
-    if d.get("wd_fee") is not None:
+    if d.get("wd_fee") is not None and not cfg.get("force_until"):
         pct += fee_extra_pct(D(d["wd_fee"]), gbids[0][0], _dd(d, "unw_cost") + budget)
     max_price = round_down(gbids[0][0] / (1 + pct / 100), tick)
 
@@ -3401,7 +3405,8 @@ async def buy_step(d):
         # раскладываем на РЕАЛЬНУЮ покупку (+ уже купленное, не выведенное), а не на
         # весь баланс; цена от этого строже — пересчитываем, пока не сойдётся.
         base_pct, unw_c = D(cfg["pct"]), _dd(d, "unw_cost")
-        wd_fee = D(d["wd_fee"]) if d.get("wd_fee") is not None else None
+        # «⚡ Всё равно отработать»: комиссию вывода в цену покупки не закладываем.
+        wd_fee = D(d["wd_fee"]) if d.get("wd_fee") is not None and not cfg.get("force_until") else None
         cap_pct = base_pct
         for _ in range(5):
             cap = round_down(gbids[0][0] / (1 + cap_pct / 100), tick)
@@ -5310,6 +5315,7 @@ async def add_coin(coin, cfg):
     return text
 
 
+FORCE_SEC = 10 * 60  # «⚡ Всё равно отработать»: столько минут не учитываем комиссию вывода
 AUTO_TTL = 30 * 60  # монета из автоарбитража убирается, если сигналов по ней нет столько времени
 
 
@@ -5455,6 +5461,24 @@ async def cb_add(callback: types.CallbackQuery):
         f"<i>= /arb_add {coin} &lt;процент&gt; {net}</i>",
         parse_mode="HTML",
         reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: процент, например 2.5"))
+
+
+@router.callback_query(F.data.startswith("arbforce:"))
+async def cb_force(callback: types.CallbackQuery):
+    """«⚡ Всё равно отработать» под отказом «комиссия вывода съест…»: 10 мин. бот покупает монету по её %,
+    не закладывая комиссию вывода. Остальные проверки (MEXC, медиана, контракт, адрес) — как обычно."""
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    coin = callback.data.split(":", 1)[1]
+    cfg = arb["coins"].get(coin)
+    if not cfg:
+        await callback.answer(f"{coin} уже нет в списке автоарбитража", show_alert=True)
+        return
+    cfg["force_until"] = time.time() + FORCE_SEC
+    await save()
+    await callback.answer(f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю при спреде от {cfg['pct']:g}%, комиссию вывода "
+                          f"не учитываю. Остальные проверки — как обычно.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("arbgo:"))
