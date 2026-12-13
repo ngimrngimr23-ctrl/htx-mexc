@@ -43,6 +43,7 @@ KEEP_DAYS = {
 PRIORITY = {"ep", "sig", "why", "msg", "fill", "deal", "net", "cap"}
 
 DEPTH_LEVELS = (1, 2, 5)  # % от лучшей цены, до которых считаем глубину стакана в $
+X_LEVELS = (1, 2, 3, 4, 5)  # «а если бы % монеты был такой»: сколько $ можно прокрутить при каждом
 EP_GAP = 15               # сек. без возможности — эпизод закрыт
 SCAN_WIN = 300            # окно сводки по рынку, сек.
 SCAN_MIN = 0.5            # монету в окне пишем, если спред хоть раз был ≥ этого %
@@ -230,6 +231,7 @@ class DataLog:
         ha, gb = float(hasks[0][0]), float(gbids[0][0])
         sp = (gb - ha) / ha * 100
         cost, proceeds, _ = cross(hasks[:150], gbids[:150], pct)
+        xl = [cross(hasks[:150], gbids[:150], lv)[0] for lv in X_LEVELS] if sp >= X_LEVELS[0] else None
         minute = int(now // 60) * 60
         b = self.bars.get(coin)
         if b and b["m"] != minute:
@@ -245,6 +247,8 @@ class DataLog:
             b["mx"] = sp
         if cost > b["x"]:
             b["x"], b["xs"] = cost, (proceeds - cost) / cost * 100
+        if xl:
+            b["xl"] = [max(a, c) for a, c in zip(b.get("xl") or [0] * len(xl), xl)]
         # Глубина — по снимку с лучшим спредом за минуту (и последнему, если спреда нет).
         if sp >= b["mx"] or "ha" not in b:
             b.update(ha=ha, hb=float(hbids[0][0]) if hbids else None, gb=gb,
@@ -273,6 +277,7 @@ class DataLog:
         if b["mx"] > -1 or b["x"] > 0:
             # Минута, когда спред был близко к нулю или выше, — пишем подробно.
             row.update(pct=b["pct"], x=_r(b["x"], 5), xs=_r(b["xs"], 4), deal=b.get("deal") or None,
+                       xl=[_r(v, 4) for v in b["xl"]] if b.get("xl") else None,
                        ha=_r(b.get("ha")), hb=_r(b.get("hb")), gb=_r(b.get("gb")), ga=_r(b.get("ga")),
                        hd=[_r(v, 4) for v in b.get("hd") or []], gd=[_r(v, 4) for v in b.get("gd") or []])
         self.add("bar", row)
