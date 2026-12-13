@@ -10,15 +10,17 @@
 
 import asyncio
 import datetime
-import io
 import json
+import os
 import re
+import shutil
+import tempfile
 import time
 import zipfile
 
 from aiogram import Router, types
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile
+from aiogram.types import FSInputFile
 
 import arbitrage as A
 import datalog
@@ -63,27 +65,10 @@ prof.jsonl  раз в сутки профиль каждой общей моне
 === История задним числом (/arb_data hist N) ===
 fills_htx.jsonl / fills_gate.jsonl   наши исполнения (как отдают биржи), поле asset добавлено.
 transfers_htx.jsonl / transfers_gate.jsonl   депозиты и выводы (сырые записи бирж).
-klines.jsonl   свечи: ex, asset, iv (5m/1h), t, o/h/l/c, v (объём в USDT, где есть).
-chat.jsonl     переписка с ботом: id, t, out (true — твоё сообщение), text, btn (кнопки).
+klines.jsonl   свечи по монетам, где мы торговали: [биржа, монета, интервал 5m/1h, t, o, h, l, c, объём USDT].
+chat.jsonl     переписка с ботом, от новых к старым: id, t, out (true — твоё сообщение), text, btn (кнопки).
 problems.txt   что не удалось загрузить.
 """
-
-
-def _jl(rows):
-    return "\n".join(json.dumps(r, ensure_ascii=False, default=str, separators=(",", ":")) for r in rows)
-
-
-async def _send_zip(message, name, files, caption):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for fname, text in files.items():
-            z.writestr(fname, text)
-    data = buf.getvalue()
-    if len(data) > 48 * 1024 * 1024:
-        await message.answer(f"⚠️ Архив {len(data) // 1024 // 1024} МБ — больше лимита Telegram (50 МБ). "
-                             f"Возьми меньше дней.")
-        return
-    await message.answer_document(BufferedInputFile(data, filename=name), caption=caption)
 
 
 def _status_text():
@@ -145,23 +130,32 @@ async def cmd_data(message: types.Message, command: CommandObject):
 
 async def _export_job(message, days):
     wait = await message.answer(f"⏳ Собираю архив за {days} дн.…")
+    out = _Out()
     try:
         await datalog.log.flush()
         since = time.time() - days * 86400
-        files = {"README.txt": README}
+        out.text("README.txt", README)
         counts = []
         for kind in datalog.KEEP_DAYS:
-            rows = await datalog.log.read(kind, since)
-            if rows:
-                files[f"{kind}.jsonl"] = _jl(rows)
-            counts.append(f"{kind} {len(rows)}")
+            n = 0
+            async for r in datalog.log.each(kind, since):
+                out.row(f"{kind}.jsonl", r)
+                n += 1
+            counts.append(f"{kind} {n}")
+        path = out.zip_bytes()
+        size = os.path.getsize(path)
+        if size > 48 * 1024 * 1024:
+            await message.answer(f"⚠️ Архив {size // 1024 // 1024} МБ — больше лимита Telegram (50 МБ). "
+                                 f"Возьми меньше дней.")
+            return
         stamp = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M")
-        await _send_zip(message, f"arb_data_{days}d_{stamp}.zip", files,
-                        f"📊 Данные за {days} дн.: " + ", ".join(counts))
+        await message.answer_document(FSInputFile(path, filename=f"arb_data_{days}d_{stamp}.zip"),
+                                      caption=f"📊 Данные за {days} дн.: " + ", ".join(counts))
     except Exception as e:
         await message.answer(f"⚠️ Архив не собрался: <code>{type(e).__name__}: {str(e)[:200]}</code>",
                              parse_mode="HTML")
     finally:
+        out.close()
         try:
             await wait.delete()
         except Exception:
@@ -224,9 +218,10 @@ async def _gate_transfers_raw(since, until, problems):
     return out
 
 
-async def _klines(asset, hsym, since, problems):
-    """Свечи HTX (публичные: 5 мин ~7 дней, 1 ч ~83 дня) и Gate (1 ч за весь период, 5 мин 7 дней)."""
-    out = []
+async def _klines(out, asset, hsym, since, problems):
+    """Свечи HTX (публичные: 5 мин ~7 дней, 1 ч ~83 дня) и Gate (1 ч за весь период, 5 мин 7 дней).
+    Сразу в файл, компактно: [биржа, монета, интервал, t, o, h, l, c, v]. Возвращает число свечей."""
+    n = 0
     s = A.http()
     for iv, per in (("5m", "5min"), ("1h", "60min")):
         if not hsym:
@@ -238,8 +233,9 @@ async def _klines(asset, hsym, since, problems):
                 data = await r.json(content_type=None)
             for k in data.get("data") or []:
                 if k["id"] >= since:
-                    out.append({"ex": "HTX", "asset": asset, "iv": iv, "t": k["id"], "o": k["open"], "h": k["high"],
-                                "l": k["low"], "c": k["close"], "v": k.get("vol")})
+                    out.row("klines.jsonl", ["HTX", asset, iv, k["id"], k["open"], k["high"], k["low"], k["close"],
+                                             k.get("vol")])
+                    n += 1
         except Exception as e:
             problems.append(f"{asset} свечи HTX {iv}: {str(e)[:80]}")
         await asyncio.sleep(0.2)
@@ -258,23 +254,63 @@ async def _klines(asset, hsym, since, problems):
                     break
                 for k in data:
                     # [время, объём в USDT, закрытие, макс, мин, открытие, ...]
-                    out.append({"ex": "Gate", "asset": asset, "iv": iv, "t": int(k[0]), "o": float(k[5]),
-                                "h": float(k[3]), "l": float(k[4]), "c": float(k[2]), "v": float(k[1])})
+                    out.row("klines.jsonl", ["Gate", asset, iv, int(k[0]), float(k[5]), float(k[3]), float(k[4]),
+                                             float(k[2]), float(k[1])])
+                    n += 1
             except Exception as e:
                 problems.append(f"{asset} свечи Gate {iv}: {str(e)[:80]}")
                 break
             t = end
             await asyncio.sleep(0.2)
-    return out
+    return n
 
 
-async def _chat_history(since, problems, progress):
-    """Переписка с ботом через юзербот (твой аккаунт): все сообщения начиная с since."""
+class _Out:
+    """Файлы архива на диске: строки пишутся сразу, в памяти ничего не копится
+    (на Render ~512 МБ — история за 90 дней в памяти роняла бота)."""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="arbhist_")
+        self.files, self.counts = {}, {}
+
+    def row(self, name, r):
+        f = self.files.get(name)
+        if f is None:
+            f = self.files[name] = open(os.path.join(self.dir, name), "w", encoding="utf-8")
+        f.write(json.dumps(r, ensure_ascii=False, default=str, separators=(",", ":")) + "\n")
+        self.counts[name] = self.counts.get(name, 0) + 1
+
+    def text(self, name, t):
+        with open(os.path.join(self.dir, name), "w", encoding="utf-8") as f:
+            f.write(t)
+
+    def zip_bytes(self):
+        for f in self.files.values():
+            f.close()
+        path = os.path.join(self.dir, "out.zip")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            for name in sorted(os.listdir(self.dir)):
+                if name != "out.zip":
+                    z.write(os.path.join(self.dir, name), name)
+        return path
+
+    def close(self):
+        for f in self.files.values():
+            try:
+                f.close()
+            except Exception:
+                pass
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+async def _chat_history(out, since, problems, progress):
+    """Переписка с ботом через юзербот (твой аккаунт): все сообщения начиная с since — сразу в файл.
+    Сообщения идут от новых к старым. Возвращает их число."""
     sp = getattr(A.ctx, "spreader", None)
     ub = sp.ub if sp else None
     if not ub or not ub.ready:
         problems.append("переписка: юзербот не подключён (TG_API_ID / TG_API_HASH / TG_SESSION)")
-        return []
+        return 0
     try:
         from telethon.errors import FloodWaitError
     except Exception:
@@ -285,7 +321,7 @@ async def _chat_history(since, problems, progress):
     else:
         me = await A.ctx.bot.get_me()
         entity = me.username
-    out, offset, tries = [], 0, 0
+    n, offset, tries = 0, 0, 0
     while True:
         try:
             msgs = await ub.client.get_messages(entity, limit=100, offset_id=offset)
@@ -312,15 +348,15 @@ async def _chat_history(since, problems, progress):
                     for b in row:
                         data = getattr(b, "data", None)
                         btn.append([b.text, data.decode(errors="replace") if isinstance(data, bytes) else None])
-            out.append({"id": m.id, "t": round(ts), "out": bool(m.out), "text": m.message or "", "btn": btn})
+            out.row("chat.jsonl", {"id": m.id, "t": round(ts), "out": bool(m.out), "text": m.message or "",
+                                   "btn": btn})
+            n += 1
         offset = msgs[-1].id
-        if len(out) % 2000 < 100:
-            await progress(f"переписка: {len(out)} сообщений…")
+        await progress(f"переписка: {n} сообщений…")
         if stop:
             break
         await asyncio.sleep(0.5)  # не злить Telegram
-    out.sort(key=lambda r: r["t"])
-    return out
+    return n
 
 
 async def _hist_job(message, days):
@@ -337,24 +373,31 @@ async def _hist_job(message, days):
         except Exception:
             pass
 
-    problems, files = [], {"README.txt": README}
+    problems = []
+    out = _Out()
     now = time.time()
     since = now - days * 86400
     try:
+        out.text("README.txt", README)
         await A._hist_cache_load()
-        # Монеты: список автоарбитража, всё, что встречалось в статистике, и монеты из переводов.
-        await progress("депозиты и выводы Gate…")
+        await progress("депозиты и выводы…")
         gtr = await _gate_transfers_raw(since, now, problems)
-        assets = {c.upper() for c in A.arb["coins"]} | {c.upper() for c in A.arb.get("stats_coins", {})}
-        assets |= {str(r.get("currency", "")).upper().split("-")[0] for r in gtr}
-        assets = sorted(a for a in assets if a and a not in A.STABLES)
         htx_of = {c.upper(): (cfg.get("htx_coin") or c).upper() for c, cfg in A.arb["coins"].items()}
-        await progress("депозиты и выводы HTX…")
-        htr = await _htx_transfers_raw(since, [htx_of.get(a, a) for a in assets], problems)
-        files["transfers_gate.jsonl"] = _jl(gtr)
-        files["transfers_htx.jsonl"] = _jl(htr)
+        asset_of = {v: k for k, v in htx_of.items()}
+        htr = await _htx_transfers_raw(since, sorted(set(htx_of.values())), problems)
+        for r in gtr:
+            out.row("transfers_gate.jsonl", r)
+        for r in htr:
+            out.row("transfers_htx.jsonl", r)
+        # Монеты: список автоарбитража и всё, что за период выводилось/заводилось на HTX и Gate, —
+        # в каждой сделке монета уходит с HTX и приходит на Gate. Не все монеты, что когда-либо были.
+        assets = {c.upper() for c in A.arb["coins"]}
+        assets |= {str(r.get("currency", "")).upper().split("-")[0] for r in gtr}
+        assets |= {asset_of.get(str(r.get("currency", "")).upper(), str(r.get("currency", "")).upper()) for r in htr}
+        assets = sorted(a for a in assets if a and a not in A.STABLES)
+        del gtr, htr
 
-        fh, fg, kl = [], [], []
+        nh = ng = nk = 0
         for i, asset in enumerate(assets):
             await progress(f"сделки и свечи: {asset} ({i + 1}/{len(assets)})…")
             hc = htx_of.get(asset, asset)
@@ -364,35 +407,50 @@ async def _hist_job(message, days):
                     hsym = await A.htx_usdt_pair(hc)
                 except Exception as e:
                     problems.append(f"{asset}: пара на HTX не найдена ({str(e)[:60]})")
+            had = 0
             if hsym:
                 try:
-                    fh += [dict(r, asset=asset, symbol=hsym) for r in await A.htx_trades(hsym, since, now)]
+                    for r in await A.htx_trades(hsym, since, now):
+                        out.row("fills_htx.jsonl", dict(r, asset=asset, symbol=hsym))
+                        nh += 1
+                        had += 1
                 except Exception as e:
                     problems.append(f"{asset} сделки HTX: {str(e)[:100]}")
             try:
-                fg += [dict(r, asset=asset) for r in await A.gate_trades(A.gsym(asset), since, now)]
+                for r in await A.gate_trades(A.gsym(asset), since, now):
+                    out.row("fills_gate.jsonl", dict(r, asset=asset))
+                    ng += 1
+                    had += 1
             except Exception as e:
                 if not re.search(r"INVALID_CURRENCY|INVALID_PARAM", str(e)):
                     problems.append(f"{asset} сделки Gate: {str(e)[:100]}")
-            kl += await _klines(asset, hsym, since, problems)
+            if had or asset in A.arb["coins"]:  # свечи — только по монетам, где мы торговали
+                nk += await _klines(out, asset, hsym, since, problems)
+            if i % 10 == 9:
+                await A._hist_cache_save()  # если процесс перезапустят — скачанное не пропадёт
         await A._hist_cache_save()
-        files["fills_htx.jsonl"] = _jl(fh)
-        files["fills_gate.jsonl"] = _jl(fg)
-        files["klines.jsonl"] = _jl(kl)
 
         await progress("переписка с ботом…")
-        chat = await _chat_history(since, problems, progress)
-        files["chat.jsonl"] = _jl(chat)
-        files["problems.txt"] = "\n".join(problems) or "всё загрузилось"
+        nc = await _chat_history(out, since, problems, progress)
+        out.text("problems.txt", "\n".join(problems) or "всё загрузилось")
+        path = out.zip_bytes()
+        size = os.path.getsize(path)
+        if size > 48 * 1024 * 1024:
+            await message.answer(f"⚠️ Архив {size // 1024 // 1024} МБ — больше лимита Telegram (50 МБ). "
+                                 f"Возьми меньше дней.")
+            return
         stamp = datetime.datetime.utcnow().strftime("%Y%m%d_%H%M")
-        await _send_zip(message, f"arb_hist_{days}d_{stamp}.zip", files,
-                        f"📚 История за {days} дн.: монет {len(assets)}, исполнений HTX {len(fh)} / Gate {len(fg)}, "
-                        f"переводов {len(htr) + len(gtr)}, свечей {len(kl)}, сообщений {len(chat)}"
-                        + (f"; проблем: {len(problems)} (problems.txt)" if problems else ""))
+        ntr = out.counts.get("transfers_htx.jsonl", 0) + out.counts.get("transfers_gate.jsonl", 0)
+        await message.answer_document(
+            FSInputFile(path, filename=f"arb_hist_{days}d_{stamp}.zip"),
+            caption=(f"📚 История за {days} дн.: монет {len(assets)}, исполнений HTX {nh} / Gate {ng}, "
+                     f"переводов {ntr}, свечей {nk}, сообщений {nc}"
+                     + (f"; проблем: {len(problems)} (problems.txt)" if problems else "")))
     except Exception as e:
         await message.answer(f"⚠️ История не собралась: <code>{type(e).__name__}: {str(e)[:200]}</code>",
                              parse_mode="HTML")
     finally:
+        out.close()
         try:
             await wait.delete()
         except Exception:

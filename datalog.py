@@ -182,14 +182,13 @@ class DataLog:
             except Exception as e:
                 self.stats["last_err"] = f"{type(e).__name__}: {str(e)[:120]}"
 
-    async def read(self, kind, since, until=None):
-        """Строки вида kind за [since, until]: читаем списки по дням кусками."""
+    async def each(self, kind, since, until=None):
+        """Строки вида kind за [since, until] — по одной, без накопления в памяти
+        (за месяц их сотни тысяч, а у сервиса ~512 МБ)."""
         # Время строки округлено до 0.1 с — только что записанная может быть чуть «в будущем».
         until = until or time.time() + 60
         since = max(since, time.time() - 800 * 86400)  # дольше ничего не хранится
-        out = []
-        d = since - 86400
-        days = []
+        d, days = since - 86400, []
         while d <= until + 86400:
             days.append(_day(d))
             d += 86400
@@ -208,9 +207,15 @@ class DataLog:
                         except Exception:
                             continue
                         if since <= r.get("t", 0) <= until:
-                            out.append(r)
+                            yield r
         # Ещё не сброшенное в Upstash — тоже отдаём.
-        out += [r for r in self.buf.get(kind, []) if since <= r.get("t", 0) <= until]
+        for r in list(self.buf.get(kind, [])):
+            if since <= r.get("t", 0) <= until:
+                yield r
+
+    async def read(self, kind, since, until=None):
+        """То же списком, по времени (для небольших выборок)."""
+        out = [r async for r in self.each(kind, since, until)]
         out.sort(key=lambda r: r.get("t", 0))
         return out
 
