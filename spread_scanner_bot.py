@@ -763,7 +763,7 @@ async def halal_cmd(message: types.Message, command: CommandObject):
         await message.answer(f"⏳ Спрашиваю @{halal.BOT} про <b>{base}</b>…{queue}", parse_mode="HTML")
         v = await halal_checker.check(base, fresh=True)
         schedule_save()
-        verdict = {halal.HARAM: "❌ харам (غير مباح) — сигналы по ней будут блокироваться",
+        verdict = {halal.HARAM: f"❌ {v.get('note') or 'харам (غير مباح)'} — сигналы по ней будут блокироваться",
                    halal.HALAL: "✅ халяль (مباح)"}.get(v["status"], f"❔ не проверено: {v.get('note')}")
         extra = ""
         if v.get("link"):
@@ -1579,7 +1579,8 @@ async def halal_gate(base_coin, pair):
         blacklist.add(pair)
         schedule_save()
         halal_stats["blocked"] += 1
-        print(f"[HALAL] ХАРАМ {base_coin}: сигнал не отправлен, монета в ЧС ({v.get('link') or 'без ссылки'})", flush=True)
+        print(f"[HALAL] ХАРАМ {base_coin}{' (' + v['note'] + ')' if v.get('note') else ''}: сигнал не отправлен, "
+              f"монета в ЧС ({v.get('link') or 'без ссылки'})", flush=True)
         return False, "", v
     if v["status"] == halal.HALAL:
         return True, "🕌 Халяль: <b>مباح ✅</b>", v
