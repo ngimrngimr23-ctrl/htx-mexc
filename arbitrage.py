@@ -39,6 +39,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 import aiohttp
 
+import datalog
 import exchanges
 import spreader
 from aiogram import F, Router, types
@@ -254,6 +255,7 @@ def setup(bot, session_getter, redis_cmd, chat_get, chat_set):
     ctx.redis = redis_cmd
     ctx.chat_get = chat_get
     ctx.chat_set = chat_set
+    datalog.log.setup(redis_cmd)
 
 
 def http():
@@ -411,6 +413,8 @@ async def htx_balance(currency):
             free += D(item.get("balance") or 0)
         elif item.get("type") == "frozen":
             frozen += D(item.get("balance") or 0)
+    if currency.lower() == "usdt":
+        datalog.log.state["usdt"] = float(free)  # для эпизодов: сколько было денег на HTX
     return free, frozen
 
 
@@ -2537,6 +2541,7 @@ _tg_flood = {"until": 0.0}  # до какого времени Telegram прос
 
 async def notify(text, kb=None):
     global _notify_q
+    _dl_add("msg", lambda: {"text": _html_to_text(text)[:1500]})
     if _notify_q is None:
         _notify_q = asyncio.Queue()
         spawn(_notify_worker())
@@ -2720,17 +2725,34 @@ async def load():
 
 # ================= ПОИСК ВОЗМОЖНОСТИ =================
 
+def _dl_add(kind, build):
+    """Строка в данные для анализа. build() собирает её; любой сбой только в лог — сделке не мешает."""
+    try:
+        datalog.log.add(kind, build())
+    except Exception as e:
+        print(f"[datalog] {kind}: {type(e).__name__} {e}", flush=True)
+
+
+def _dl_book(coin, pct, hasks, hbids, gasks, gbids, deal=""):
+    """Снимок стаканов монеты в данные для анализа (сбой записи сделке не мешает)."""
+    try:
+        datalog.log.book_tick(coin, float(pct), hasks, hbids, gasks, gbids, deal=deal)
+    except Exception as e:
+        print(f"[datalog] {coin}: {type(e).__name__} {e}", flush=True)
+
+
 async def check_opportunity(coin, cfg):
     """Спред HTX→Gate по лучшим ценам. None, если ниже минимума."""
     sym = gsym(coin)
     hpair = hsym(coin, cfg)
     try:
-        (gbids, _), (hbids, hasks) = await asyncio.gather(gate_depth(sym), htx_depth(hpair))
+        (gbids, gasks), (hbids, hasks) = await asyncio.gather(gate_depth(sym), htx_depth(hpair))
     except ExchangeError as e:
         # Чтобы из ошибки было видно, по какой именно паре спрашивали каждую биржу.
         raise ExchangeError(f"Gate {sym} / HTX {hpair}: {e}")
     if not gbids or not hasks:
         return None
+    _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
     gate_bid = gbids[0][0]
     max_price = gate_bid / (1 + coin_pct(cfg) / 100)
     if hasks[0][0] <= max_price:
@@ -2800,7 +2822,27 @@ _skip_notes = {}
 
 # Почему бот сейчас не покупает монету: {монета: (когда, текст)} — для /arb.
 # В чат такие причины пишутся редко (note_once), а тут видна свежая.
-why_not = {}
+class _WhyNot(dict):
+    """Почему монета сейчас не торгуется: {монета: (время, текст)}. Каждую новую причину пишем
+    в данные (одна и та же причина по монете — не чаще раза в 10 мин.)."""
+    _seen = {}
+
+    def __setitem__(self, coin, val):
+        super().__setitem__(coin, val)
+        try:
+            text = str(val[1])
+            key = (coin, re.sub(r"\d+(?:[.,]\d+)?", "#", text)[:120])
+            now = time.time()
+            if now - self._seen.get(key, 0) >= 600:
+                if len(self._seen) > 5000:
+                    self._seen.clear()
+                self._seen[key] = now
+                datalog.log.add("why", {"c": coin, "text": text[:400]})
+        except Exception:
+            pass
+
+
+why_not = _WhyNot()
 _INFO_KEYS = ("addr1", "carrymsg", "dealerr", "auth")  # это не отказ по монете, а пояснение
 
 
@@ -3366,9 +3408,10 @@ async def buy_step(d):
 
     await _sync_order(d)
 
-    (gbids, _), (hbids, hasks) = await asyncio.gather(gate_depth(gsym(coin)), htx_depth(hpair))
+    (gbids, gasks), (hbids, hasks) = await asyncio.gather(gate_depth(gsym(coin)), htx_depth(hpair))
     if not gbids:
         return
+    _dl_book(coin, D(cfg["pct"]), hasks, hbids, gasks, gbids, deal="b")
     free_usdt, _ = await htx_balance("usdt")
     o = d["order"]
     locked = (D(o["amount"]) - D(o["filled"])) * D(o["price"]) if o else D(0)
@@ -3455,6 +3498,16 @@ async def buy_step(d):
                     d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
                 await notify(f"🟢 <b>{coin}</b>: выкупил на HTX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
                              f"(ср. {fmt(st['cash'] / st['filled'])}, Gate bid {fmt(gbids[0][0])})")
+            # Сколько было в стаканах при этом проценте без ограничения деньгами — отсюда видно,
+            # сколько недокупили из-за баланса HTX.
+            _dl_add("fill", lambda: {"c": coin, "ev": "buy", "id": d["id"], "q": float(st["filled"]),
+                                     "usd": float(st["cash"]), "plan_q": float(qty), "plan_usd": float(cost),
+                                     "price": float(price), "pct": float(cap_pct), "budget": float(budget),
+                                     "avail": round(datalog.cross(hasks, gbids, cap_pct)[0], 2), "ha": float(hasks[0][0]), "gb": float(gbids[0][0]),
+                                     "hd": [round(datalog.depth_usd(hasks, hasks[0][0], p_, "ask"), 2)
+                                            for p_ in datalog.DEPTH_LEVELS],
+                                     "gd": [round(datalog.depth_usd(gbids, gbids[0][0], p_, "bid"), 2)
+                                            for p_ in datalog.DEPTH_LEVELS]})
             d["idle_since"] = None
             return
 
@@ -3682,6 +3735,8 @@ async def withdraw_batch(d):
                          "qty": str(amount), "bought": str(unw_q), "cost": str(unw_c), "ok": False, "fwd": False})
     d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
     await save()
+    _dl_add("fill", lambda: {"c": coin, "ev": "wd", "id": d["id"], "q": float(amount), "usd": float(unw_c),
+                             "fee": float(res["htx_fee"]), "chain": res["htx_chain"], "net": cfg["net"]})
     was = (f"куплено сейчас {fmt(unw_q - extra_q)} шт. + лежало на HTX {fmt(extra_q)} шт., всего на {fmt(unw_c)}$"
            if extra_q > 0 else f"куплено {fmt(unw_q)} шт. на {fmt(unw_c)}$")
     await notify(f"📤 <b>{coin}</b>: вывожу всё с HTX — {fmt(amount)} шт. ({was}; "
@@ -3725,6 +3780,9 @@ async def check_batches(d):
                                        f"свободна на HTX — вывод не прошёл", qty=stuck + _dd(d, "unw_qty"))
             return
         b["ok"] = True
+        b["ok_at"] = time.time()
+        _dl_add("fill", lambda: {"c": coin, "ev": "wd_ok", "id": d["id"], "q": float(D(b["amount"])),
+                                 "after": round(b["ok_at"] - b["at"], 1)})
         remember_address(wallet_address(d["cfg"]["net"]), hcoin(coin, d["cfg"]), True)
         _add(d, "qty", b["qty"])
         _add(d, "cost", b["cost"])
@@ -3791,7 +3849,10 @@ async def transport_step(d):
         if covered + D(b["amount"]) * D("0.9") <= sent:
             covered += D(b["amount"])
             b["fwd"] = True
+            b["fwd_at"] = time.time()
     _add(d, "forwarded", sent)
+    _dl_add("fill", lambda: {"c": coin, "ev": "fwd", "id": d["id"], "q": float(sent), "net": net,
+                             "after": round(time.time() - waiting[0]["at"], 1)})
     await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>",
                  kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                      text="✋ Не продавать на Gate — продам сам", callback_data=f"arbmanual:{d['id']}")]]))
@@ -3843,6 +3904,9 @@ async def sell_step(d, alarm):
             s["filled"], s["quote"] = str(o["filled"]), str(o["quote"])
             _add(d, "sold_qty", dq)
             _add(d, "proceeds", dc)
+            _dl_add("fill", lambda: {"c": coin, "ev": "sell", "id": d["id"], "mode": s.get("mode") or "ladder",
+                                     "q": float(dq), "usd": float(dc), "price": float(D(s["price"])),
+                                     "be": float(breakeven), "stood": round(time.time() - s.get("placed", time.time()), 1)})
         if o["status"] == "FILLED":
             d["sell"] = None
         elif o["status"] in ("CANCELED", "PARTIALLY_CANCELED") and not s.get("self_cancel"):
@@ -3857,6 +3921,10 @@ async def sell_step(d, alarm):
     enough = lambda q, p: q > 0 and q >= info["min_qty"] and q * p >= info["min_value"]
 
     # 1) Новое зачисление — сразу по ордерам на покупку, пока держится процент.
+    if enough(new, breakeven) and not d.get("credit_at"):
+        d["credit_at"] = time.time()
+        _dl_add("fill", lambda: {"c": coin, "ev": "credit", "id": d["id"], "q": float(new),
+                                 "after": round(d["credit_at"] - d["started"], 1)})
     if enough(new, breakeven):
         bids, _ = await gate_depth(sym)
         if bids and bids[0][0] >= target:
@@ -3866,6 +3934,11 @@ async def sell_step(d, alarm):
             _add(d, "sold_qty", o["filled"])
             _add(d, "proceeds", o["quote"])
             new -= o["filled"]
+            _dl_add("fill", lambda: {"c": coin, "ev": "sell", "id": d["id"], "mode": "ioc", "q": float(o["filled"]),
+                                     "usd": float(o["quote"]), "want": float(new + o["filled"]), "price": float(price),
+                                     "be": float(breakeven), "gb": float(bids[0][0]),
+                                     "gd": [round(datalog.depth_usd(bids, bids[0][0], p_, "bid"), 2)
+                                            for p_ in datalog.DEPTH_LEVELS]})
             if o["filled"] > 0:
                 await notify(f"💰 <b>{coin}</b>: продано на Gate {fmt(o['filled'])} шт. на {fmt(o['quote'])}$ "
                              f"(≥ {fmt(price)}, цель +{cfg['pct']}%).")
@@ -4011,6 +4084,14 @@ async def finish_deal(d):
         return
     d["sold_qty"] = str(sold)
     pnl = proceeds - cost
+    _dl_add("deal", lambda: {"c": d["coin"], "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
+                             "pct": d["cfg"].get("pct"), "net": d["cfg"].get("net"), "auto": bool(d["cfg"].get("auto")),
+                             "cost": float(cost), "proceeds": float(proceeds), "pnl": float(pnl),
+                             "bought_q": float(_dd(d, "bought_qty")), "qty": float(_dd(d, "qty")),
+                             "fwd_q": float(_dd(d, "forwarded")), "sold_q": float(sold), "credit_at": d.get("credit_at"),
+                             "wd_fee": d.get("wd_fee"),
+                             "batches": [{k: b.get(k) for k in ("at", "ok_at", "fwd_at", "amount", "cost", "ok")}
+                                         for b in d["batches"]]})
     hist = arb.setdefault("history", [])
     hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds)})
     del hist[:-500]
@@ -6626,6 +6707,37 @@ async def gate_sweep_loop():
         await asyncio.sleep(60)  # и Gate, и промежуточный кошелёк — раз в минуту
 
 
+CAP_EVERY = 600         # USDT на HTX и Gate — раз в 10 мин.
+CAP_FULL_EVERY = 3600   # весь капитал (кошельки, промежуточный) — раз в час
+
+
+async def capital_log_loop():
+    """Капитал в данные для анализа: где лежат деньги и сколько их свободно для покупки."""
+    last_full = 0.0
+    while True:
+        await asyncio.sleep(CAP_EVERY)
+        if not (HTX_API_KEY and HTX_API_SECRET):
+            continue
+        try:
+            row = {"deals": {c: ("b" if d.get("buying") else "s") for c, d in deals.items()}}
+            try:
+                f, z = await htx_balance("usdt")
+                row.update(htx_free=float(f), htx_frozen=float(z))
+            except Exception as e:
+                row["htx_err"] = _err(e)[:80]
+            try:
+                row["gate"] = float(await gate_total("USDT"))
+            except Exception as e:
+                row["gate_err"] = _err(e)[:80]
+            if time.time() - last_full >= CAP_FULL_EVERY:
+                last_full = time.time()
+                total, parts, errs = await usdt_capital()
+                row.update(total=float(total), parts={k: float(v) for k, v in parts}, errs=errs or None)
+            datalog.log.add("cap", row)
+        except Exception as e:
+            print(f"[datalog] капитал: {type(e).__name__} {e}", flush=True)
+
+
 async def topup_loop():
     while True:
         try:
@@ -6660,7 +6772,8 @@ async def start():
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
-             asyncio.create_task(gate_sweep_loop())]
+             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(datalog.log.loop()),
+             asyncio.create_task(capital_log_loop())]
     if loaded:
         tasks += await _resume()
     else:

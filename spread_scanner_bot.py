@@ -12,6 +12,8 @@ import time
 import os
 
 import arbitrage
+import dataexport
+import datalog
 import exchanges
 import halal
 import help_text
@@ -245,6 +247,7 @@ debug_stats = {
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 dp.include_router(arbitrage.router)
+dp.include_router(dataexport.router)
 
 
 # Если задан ARB_ADMIN_IDS — бот отвечает ТОЛЬКО этим людям. Без этого любой,
@@ -1781,6 +1784,93 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     return out
 
 
+def _datalog_pass(pair_map, gate_data, huobi_data, htx_transfer, gate_contracts, extra_data):
+    """Проход сканера в данные для анализа: спреды всего рынка, смены статусов сетей, профили монет."""
+    try:
+        dl = datalog.log
+        dl.scan_pass()
+        prices = {}
+        for pair, hpair in pair_map.items():
+            m, h = gate_data[pair], huobi_data[hpair]
+            dl.scan_tick(pair[:-4], h, m)
+            prices[pair[:-4]] = (h["ask"], m["bid"])
+            if hpair != pair:
+                prices.setdefault(hpair[:-4], (h["ask"], m["bid"]))
+        dl.net_status(htx_transfer, gate_contracts, prices)
+        if dl.profile_due():
+            task = asyncio.create_task(_datalog_profiles(pair_map, gate_data, huobi_data, htx_transfer,
+                                                         gate_contracts, extra_data))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+    except Exception as e:
+        print(f"[datalog] сканер: {type(e).__name__} {e}", flush=True)
+
+
+def _datalog_signals(cands):
+    """Каждый кандидат прохода (дошёл до стаканов) — с цифрами и тем, чем закончился."""
+    try:
+        for c in cands:
+            m, h = c["m"], c["h"]
+            datalog.log.add("sig", {
+                "c": c["base_coin"], "hc": c["htx_base"] if c["htx_base"] != c["base_coin"] else None,
+                "dir": f"{c['buy_ex']}>{c['sell_ex']}", "sp": round(c["best_spread"], 3),
+                "bp": c["buy_price"], "spp": c["sell_price"], "thr": c["threshold"],
+                "usd": round(c["tradable_usd"], 2) if c.get("tradable_usd") is not None else None,
+                "avg": round(c["avg_spread"], 3) if c.get("avg_spread") is not None else None,
+                "net": round(c["net"], 3) if c.get("net") is not None else None,
+                "fee": round(c["withdraw_fee_usd"], 3) if c.get("withdraw_fee_usd") is not None else None,
+                "route": c["route"].get("state"), "ca": c["route"].get("contract"),
+                "wu": c["withdraw_unknown"] or None, "hv": round(h["vol"]), "gv": round(m["vol"]),
+                "first": c["prev"]["time"] if c.get("prev") else None,
+                "out": c.get("out", "?"), "auto": c.get("auto")})
+    except Exception as e:
+        print(f"[datalog] сигналы: {type(e).__name__} {e}", flush=True)
+
+
+async def _datalog_profiles(pair_map, gate_data, huobi_data, htx_transfer, gate_contracts, extra_data):
+    """Раз в сутки — профиль каждой общей монеты HTX/Gate: объёмы, спред стакана, сети, комиссии,
+    даты листинга, на каких ещё биржах есть, сколько спот-рынков. Чтобы понять, чем подходящие
+    монеты (как DKA) отличаются от остальных."""
+    htx_sym, gate_pairs = {}, {}
+    try:
+        data = await _htx_json("https://api.huobi.pro/v2/settings/common/symbols")
+        for r in data.get("data") or []:
+            if str(r.get("qc", "")).lower() == "usdt":
+                htx_sym[str(r.get("bc", "")).upper()] = {k: r.get(k) for k in ("state", "toa", "tags", "at", "w", "lr", "smlr") if k in r}
+    except Exception as e:
+        print(f"[datalog] HTX symbols: {e}", flush=True)
+    try:
+        async with http_session.get("https://api.gateio.ws/api/v4/spot/currency_pairs", timeout=TIMEOUT_HEAVY) as resp:
+            for r in await resp.json(content_type=None) or []:
+                if str(r.get("quote", "")).upper() == "USDT":
+                    gate_pairs[str(r.get("base", "")).upper()] = {k: r.get(k) for k in ("trade_status", "buy_start", "sell_start", "fee", "type") if k in r}
+    except Exception as e:
+        print(f"[datalog] Gate pairs: {e}", flush=True)
+    extra_sets = {k: set(v or {}) for k, v in (extra_data or {}).items()}
+    for pair, hpair in pair_map.items():
+        try:
+            coin, hcoin = pair[:-4], hpair[:-4]
+            m, h = gate_data[pair], huobi_data[hpair]
+            hst = htx_transfer.get(hcoin) or {}
+            mk = spreader_checker.known_markets(coin)
+            datalog.log.add("prof", {
+                "c": coin, "hc": hcoin if hcoin != coin else None,
+                "hv": round(h["vol"]), "gv": round(m["vol"]),
+                "hsp": round((h["ask"] - h["bid"]) / h["ask"] * 100, 3),
+                "gsp": round((m["ask"] - m["bid"]) / m["ask"] * 100, 3),
+                "px": m["bid"],
+                "hch": [[ch.get("names", [None])[0] or ch.get("chain"), int(bool(ch.get("withdraw"))),
+                         int(bool(ch.get("deposit"))), ch.get("fee")] for ch in hst.get("chains") or []],
+                "gch": [[n.get("network"), int(bool(n.get("withdraw_enable"))), int(bool(n.get("deposit_enable")))]
+                        for n in gate_contracts.get(coin) or []],
+                "hs": htx_sym.get(hcoin), "gs": gate_pairs.get(coin),
+                "ex": sorted(k for k, s in extra_sets.items() if f"{coin}USDT" in s or coin in s) or None,
+                "mk": mk[0] if mk else None,
+                "bl": pair in blacklist or None, "mute": pair in muted_until or None})
+        except Exception:
+            continue
+
+
 async def scanner_task():
     while True:
         try:
@@ -1824,6 +1914,7 @@ async def scanner_task():
             pair_map = build_pair_map(gate_data, huobi_data, htx_transfer, gate_contracts)
             common = set(pair_map) - blacklist
             debug_stats["common_pairs"] = len(common)
+            _datalog_pass(pair_map, gate_data, huobi_data, htx_transfer, gate_contracts, extra_data)
 
             now = time.time()
 
@@ -1966,6 +2057,7 @@ async def scanner_task():
             # фильтров единицы, так что запросов немного; ограничиваем сверху.
             candidates.sort(key=lambda c: c["best_spread"], reverse=True)
             candidates = candidates[:MAX_DEPTH_CANDIDATES]
+            all_candidates = list(candidates)  # для данных: каждый кандидат с итогом (/arb_data)
             books = await asyncio.gather(
                 *[asyncio.gather(get_htx_book(c["hpair"].lower()), get_gate_book(c["pair"]))
                   for c in candidates],
@@ -1990,6 +2082,7 @@ async def scanner_task():
                     r = sq.arb_volume_net(asks, bids, trade_fees, fee_usd, c["threshold"])
                     if r["cost"] is None:
                         debug_stats["blocked_by_net"] += 1
+                        c["out"] = "net"
                         continue
                     c["tradable_usd"], c["avg_spread"], c["net"] = r["cost"], r["gross"], r["net"]
                     # «Стакан глубже загруженного» — только если упёрлись в лимит
@@ -2007,6 +2100,7 @@ async def scanner_task():
                         c["net"] = c["best_spread"] - trade_fees - fee_usd / c["tradable_usd"] * 100
                     if c["net"] is None or c["net"] < c["threshold"]:
                         debug_stats["blocked_by_net"] += 1
+                        c["out"] = "net"
                         continue
                 passed.append(c)
             candidates = passed
@@ -2026,8 +2120,10 @@ async def scanner_task():
                 if settings["min_turnover_usd"] > 0:
                     if tradable_usd is None:
                         debug_stats["blocked_by_unknown_depth"] += 1
+                        c["out"] = "depth?"
                         continue
                     if tradable_usd < settings["min_turnover_usd"]:
+                        c["out"] = "mt"
                         continue
                 debug_stats["passed_turnover_filter"] += 1
 
@@ -2036,13 +2132,17 @@ async def scanner_task():
                     profit = (tradable_usd or 0) * (c["net"] or 0) / 100
                     if profit < settings["min_profit_usd"]:
                         debug_stats["blocked_by_profit"] += 1
+                        c["out"] = "mp"
                         continue
 
                 # ============ ХАЛЯЛЬ (после всех дешёвых фильтров, прямо перед отправкой) ============
                 send, halal_line, halal_verdict = await halal_gate(base_coin, pair)
                 if send is None:
+                    c["out"] = "halal_later"
                     continue  # новых халяль-проверок за проход достаточно — эта монета в следующий
                 if not send:
+                    c["out"] = "halal"
+
                     # Пропущено (харам → ЧС или строгий режим): не перепроверять каждый проход,
                     # а как обычный сигнал — не чаще кулдауна /cd (и без спама в логе).
                     alert_memory[pair] = {"time": prev["time"] if prev else now, "last_msg": now,
@@ -2152,7 +2252,9 @@ async def scanner_task():
                         auto_line = f"🤖 Автоарбитраж: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
                     if auto_line:
                         lines.append(auto_line)
+                        c["auto"] = re.sub(r"<[^>]+>", "", auto_line)[:300]
                 alert_text = "\n".join(lines)
+                c["out"] = "sent"
 
                 # Кнопка «В автоарбитраж» — только для направления HTX→Gate и сети,
                 # которую автоарбитраж умеет (EVM/Sui/Cosmos и свои EVM-сети).
@@ -2178,6 +2280,8 @@ async def scanner_task():
                     messages.append((settings["chat_id"], alert_text, markup))
                 if settings["channel_id"]:
                     messages.append((settings["channel_id"], alert_text, None))
+
+            _datalog_signals(all_candidates)
 
             # ===== Отправка всех сообщений этого прохода ПАРАЛЛЕЛЬНО =====
             async def _send(chat, text, markup):
@@ -2211,6 +2315,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb_off", "🤖 Выключить автоторговлю"),
     ("arb_live", "🤖 Реальные сделки on / тест off"),
     ("arb_stats", "🤖 Прибыль за сутки / неделю / месяц"),
+    ("arb_data", "📊 Данные для анализа арбитража"),
     ("arb_set", "🤖 Параметры: topup, batch, лесенка"),
     ("arb_auto", "🌍 Весь рынок: on/off, порог"),
     ("arb_markets", "📊 Сверка с медианой рынка: допуск"),
@@ -2319,6 +2424,10 @@ async def main():
             t.cancel()
         await save_state()
         await arbitrage.save()
+        try:
+            await datalog.log.flush()  # не терять данные последних минут при перезапуске
+        except Exception:
+            pass
         await http_session.close()
         await runner.cleanup()
 
