@@ -17,6 +17,7 @@ TTL_KNOWN = 7 * 24 * 3600   # вердикт может поменяться —
 TTL_NO_RULING = 24 * 3600   # «фатвы пока нет» — новые фатвы появляются нечасто
 TTL_UNKNOWN = 6 * 3600      # прочее «не проверено» перепроверяем чаще
 TTL_TRANSIENT = 15 * 60     # бот не ответил / завис / FloodWait — это сбой, а не ответ: спросим снова скоро
+TTL_TRANSIENT_MAX = 24 * 3600  # молчит раз за разом (на «A» халяль-бот не отвечает вовсе) — пауза растёт до суток
 
 HARAM, HALAL, UNKNOWN = "haram", "halal", "unknown"
 
@@ -105,7 +106,8 @@ class HalalChecker:
         e = self.cache.get(ticker.upper())
         if not e:
             return None
-        ttl = (TTL_TRANSIENT if e.get("transient") else TTL_NO_RULING if e.get("no_ruling")
+        ttl = (min(TTL_TRANSIENT * 2 ** (e.get("fails", 1) - 1), TTL_TRANSIENT_MAX) if e.get("transient")
+               else TTL_NO_RULING if e.get("no_ruling")
                else TTL_UNKNOWN if e["status"] == UNKNOWN else TTL_KNOWN)
         return e if time.time() - e.get("ts", 0) < ttl else None
 
@@ -137,6 +139,10 @@ class HalalChecker:
             res = dict(_unknown("ошибка: %s" % type(e).__name__), transient=True)
             print("[HALAL] %s: ошибка %r" % (ticker, e), flush=True)
         res["ts"] = time.time()
+        prev = self.cache.get(ticker)
+        if res.get("transient"):
+            # Подряд без ответа — каждый раз ждём вдвое дольше: 15 мин, 30, 1 ч … до суток.
+            res["fails"] = (prev.get("fails", 1) + 1) if prev and prev.get("transient") else 1
         self.cache[ticker] = res
         print("[HALAL] %s: %s%s" % (ticker, res["status"], " — " + res["note"] if res.get("note") else ""), flush=True)
         return res
