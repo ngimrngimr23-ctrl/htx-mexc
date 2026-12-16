@@ -203,6 +203,8 @@ MAX_DEPTH_CANDIDATES = 25
 UNKNOWN_WITHDRAW_COOLDOWN = 300
 
 gate_contracts_cache = {"ts": 0.0, "data": {}}
+gate_names = {}  # МОНЕТА → полное название на Gate («ASM» → «Assemble AI»): для выбора монеты в @SpreaderApp
+spreader_checker.names = gate_names
 GATE_CONTRACTS_TTL = 30 * 60  # 30 мин.: контракты не меняются, но статус депозита/вывода — бывает
 
 debug_stats = {
@@ -1148,6 +1150,8 @@ async def get_gate_contracts():
     for item in (data if isinstance(data, list) else []):
         try:
             coin = str(item.get("currency", "")).upper()
+            if item.get("name"):
+                gate_names[coin] = str(item["name"]).strip()
             if item.get("delisted") or "_" in coin:
                 continue
             networks = []
