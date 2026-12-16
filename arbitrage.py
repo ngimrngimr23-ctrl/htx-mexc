@@ -200,6 +200,19 @@ arb = {
     # подтверждает цену. auto_net_pct — мин. ЧИСТЫЙ спред (после торговых комиссий и вывода).
     "auto_on": False,
     "auto_net_pct": 3.0,
+    # Заявки первыми среди покупателей на HTX (/arb_set ambush on). «Пустые» монеты (большой разрыв
+    # бид/аск, HTX не даёт купить у продавцов дороже своего потолка) — маленькие заявки по
+    # amb_small_usd, до amb_small_max штук; «живые» (разрыв меньше live_gap_pct) — на сумму, которую
+    # Gate купит с процентом монеты, до amb_live_max. Купленное — в отложенные, дальше обычный
+    # вывод и продажа; при спреде от amb_fast_wd_pct выводим сразу.
+    "ambush_on": False,
+    "amb_small_usd": 45.0,
+    "amb_small_max": 6,
+    "amb_live_max": 4,
+    "live_gap_pct": 15.0,
+    "band_pct": 15.0,
+    "amb_fast_wd_pct": 7.0,
+    "ambush": {},
     # Биржи для сверки цены (/arb_markets): ключи вроде binance, okx; пусто — весь рынок.
     "auto_markets": [],
     # Насколько медиана по рынку может быть ниже Gate — в % ОТ СПРЕДА HTX→Gate (/arb_markets pct 50).
@@ -499,6 +512,28 @@ async def without_my_asks(sym, asks):
     return [(p, q) for p, q in asks if D(p) < cut]
 
 
+htx_caps = {}   # пара HTX → (когда, потолок цены покупки из отказа HTX «Buy price cannot be higher than X»)
+htx_last = {}   # пара HTX (BTCUSDT) → последняя цена сделки (ставит сканер раз в несколько секунд)
+
+
+def exact_cap(hpair):
+    """Потолок покупки, который HTX сама назвала за последние 2 мин. (иначе None)."""
+    hit = htx_caps.get(hpair.lower())
+    return hit[1] if hit and time.time() - hit[0] < 120 else None
+
+
+def band_cap(hpair):
+    """Потолок цены покупки на HTX: точный — из недавнего отказа биржи, иначе последняя цена + band_pct%.
+    None — неизвестен."""
+    hit = htx_caps.get(hpair.lower())
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    last = htx_last.get(hpair.upper())
+    if last:
+        return D(str(last)) * (1 + D(str(arb.get("band_pct", 15))) / 100)
+    return None
+
+
 async def htx_place(sym, order_type, amount, price=None):
     body = {
         "account-id": str(await htx_account_id()),
@@ -519,6 +554,8 @@ async def htx_place(sym, order_type, amount, price=None):
         if price is None or not m or "price-m" not in str(e):
             raise
         limit = D(m.group(2))
+        if m.group(1) == "higher":
+            htx_caps[sym.lower()] = (time.time(), limit)  # потолок покупки — для заявок и чтобы не долбить
         if (m.group(1) == "higher" and limit >= D(price)) or (m.group(1) == "lower" and limit <= D(price)):
             raise
         body["price"] = dstr(limit)
@@ -2749,8 +2786,14 @@ async def check_opportunity(coin, cfg):
     if not gbids or not hasks:
         return None
     _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
+    _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
     gate_bid = gbids[0][0]
     max_price = gate_bid / (1 + coin_pct(cfg) / 100)
+    cap = exact_cap(hpair)  # только точный: по оценке не отсекаем — вдруг потолок выше
+    if cap is not None and hasks[0][0] > cap:
+        # HTX не даст купить у этих продавцов (потолок цены) — ордер «купить сразу» уйдёт впустую.
+        # Такие монеты ловит заявка первыми среди покупателей (ambush).
+        return None
     if hasks[0][0] <= max_price:
         # Продавец по нужной цене есть — проверяем, не наш ли это ордер.
         hasks = await without_my_asks(hpair, hasks)
@@ -2852,6 +2895,7 @@ CHK_FAIL_SEC = 600  # спред не проверяется подряд сто
 _GONE_RE = re.compile(r"INVALID_CURRENCY|delisted|invalid symbol|invalid-parameter.*symbol|symbol.*not exist", re.I)
 GONE_RECHECK = 6 * 3600
 _gone = {}
+_books = {}         # монета → последние стаканы из проверки спреда (для заявок)
 _chk_fail = {}      # монета → с какого времени спред не проверяется подряд
 
 
@@ -3032,7 +3076,300 @@ async def engine_loop():
         except Exception as e:
             await note_once("engine_err", f"⚠️ Автоарбитраж: ошибка цикла: <code>{e}</code>", every=600)
             print(f"[arb] engine: {traceback.format_exc()}", flush=True)
+        try:
+            await ambush_pass()
+        except Exception as e:
+            if is_auth_error(e):
+                await notify_auth_error(e)
+            elif not _is_net_error(e):
+                await note_once("amb_err", f"⚠️ Заявки: ошибка: <code>{html.escape(_err(e))}</code>", every=1800)
+                print(f"[amb] {traceback.format_exc()}", flush=True)
         await asyncio.sleep(arb["poll_sec"])
+
+
+
+# ================= ЗАЯВКИ ПЕРВЫМИ СРЕДИ ПОКУПАТЕЛЕЙ (ambush) =================
+#
+# HTX не даёт купить дороже потолка (последняя цена + ~15%). Когда разрыв бид/аск большой, продавцы
+# выше потолка и ордер «купить сразу» исполняется на 0. Тогда ставим свою заявку на покупку первыми
+# среди покупателей — по самой высокой цене, при которой до Gate остаётся процент монеты (с комиссией
+# вывода) и HTX её примет. Купленное уходит в отложенные (carry): дальше обычный вывод и продажа.
+#   * «пустые» монеты (разрыв бид/аск ≥ live_gap_pct) — заявки по amb_small_usd, до amb_small_max;
+#   * «живые» — на сумму, которую Gate купит с процентом монеты, до amb_live_max;
+#   * деньги из заявок снимаем, только когда их не хватает живым продавцам или живой заявке,
+#     по которой идут исполнения (сначала маленькие, потом живые с меньшим спредом).
+
+AMB_ELIG_TTL = 600      # проверки монеты (сети, MEXC, медиана…) для заявки — раз в 10 мин.
+AMB_REPRICE_SEC = 5     # поднимать цену заявки не чаще (снижать — сразу)
+AMB_SYNC_SEC = 3        # как часто смотреть исполнения заявок
+AMB_ACTIVE_SEC = 600    # живая заявка «исполняется», если исполнения были за это время
+_amb_elig = {}          # монета → (когда, можно ли, res монеты)
+_amb_state = {"sync": 0.0, "boot": False}
+
+
+def _amb_orders():
+    return arb.setdefault("ambush", {})
+
+
+async def _amb_res(coin, cfg):
+    hit = _amb_elig.get(coin)
+    if hit and time.time() - hit[0] < AMB_ELIG_TTL:
+        return hit[2]
+    return None
+
+
+async def _amb_eligible(coin, cfg, plan, gbids):
+    """Те же проверки, что перед покупкой (сети, вывод/депозит, адрес, контракт, MEXC, медиана), раз в 10 мин."""
+    hit = _amb_elig.get(coin)
+    if hit and time.time() - hit[0] < AMB_ELIG_TTL:
+        return hit[1]
+    opp = {"gate_bid": plan["gate_bid"], "max_price": plan["price"], "asks": [(plan["price"], D(10) ** 9)],
+           "bids": gbids, "pct": coin_pct(cfg), "mode": "taker", "spread": plan["spread"]}
+    try:
+        ok = await try_start(coin, cfg, opp, check_only=True, ignore_funds=True)
+        res = await resolve_coin(coin, cfg) if ok else None
+    except Exception:
+        ok, res = False, None
+    _amb_elig[coin] = (time.time(), bool(ok), res)
+    return bool(ok)
+
+
+def _gate_absorb_usd(gbids, price, pct):
+    """Сколько $ (по цене заявки) Gate сейчас купит с процентом монеты."""
+    lim = price * (1 + pct / 100)
+    return sum((q for p, q in gbids if p >= lim), D(0)) * price
+
+
+async def _amb_plan(coin, cfg, b):
+    """Где и на сколько ставить заявку по монете. None — не ставить."""
+    hasks, hbids, gbids, hpair = b["hasks"], b["hbids"], b["gbids"], b["hpair"]
+    if not hasks or not gbids:
+        return None
+    info = await htx_symbol(hpair)
+    tick, step = info["tick"], info["step"]
+    pct = coin_pct(cfg)
+    gate_bid = gbids[0][0]
+    best_bid = hbids[0][0] if hbids else D(0)
+    best_ask = hasks[0][0]
+    gap = (best_ask - best_bid) / best_bid * 100 if best_bid > 0 else D(10) ** 6
+    live = gap < D(str(arb.get("live_gap_pct", 15)))
+    res = await _amb_res(coin, cfg)
+    wd_fee = res["htx_fee"] if res else None
+    cap = band_cap(hpair)
+    usd = D(str(arb.get("amb_small_usd", 45)))
+    price = None
+    for _ in range(3):  # цена зависит от суммы (комиссия вывода), сумма у живых — от цены
+        extra = fee_extra_pct(wd_fee, gate_bid, usd) if wd_fee is not None else D(0)
+        price = round_down(gate_bid / (1 + (pct + extra) / 100), tick)
+        if cap is not None:
+            price = min(price, round_down(cap, tick))
+        if price <= 0:
+            return None
+        if live:
+            usd = _gate_absorb_usd(gbids, price, pct)
+    if price <= best_bid:
+        return None  # первыми среди покупателей не встать — не ставим
+    if best_ask <= price and (cap is None or best_ask <= cap):
+        return None  # продавцы по нужной цене есть и HTX даёт у них купить — это «купить сразу», не заявка
+    qty = round_down(usd / price, step)
+    if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
+        return None
+    return {"kind": "live" if live else "small", "price": price, "qty": qty, "usd": qty * price,
+            "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap)}
+
+
+def _amb_locked(o):
+    return max(D(o["qty"]) - D(o["filled"]), D(0)) * D(o["price"])
+
+
+async def _amb_account(coin, o, filled, cash):
+    """Новые исполнения заявки — в отложенные монеты (их выведет и продаст обычная сделка)."""
+    dq, dc = filled - D(o["filled"]), cash - D(o["cash"])
+    if dq <= 0:
+        return
+    o["filled"], o["cash"] = str(filled), str(cash)
+    o["last_fill"] = time.time()
+    if o.get("kind") == "live":
+        _amb_mark_active(coin)  # по живой монете идут исполнения — ей деньги в первую очередь
+    c = arb.setdefault("carry", {}).setdefault(coin, {"qty": "0", "cost": "0"})
+    c["qty"], c["cost"] = str(D(c["qty"]) + dq), str(D(c["cost"]) + dc)
+    gb = (_books.get(coin) or {}).get("gbids")
+    spread = float((gb[0][0] * dq / dc - 1) * 100) if gb and dc > 0 else None
+    _dl_add("fill", lambda: {"c": coin, "ev": "amb_fill", "kind": o["kind"], "q": float(dq), "usd": float(dc),
+                             "price": float(dc / dq), "spread": spread})
+    await notify(f"🎣 <b>{coin}</b>: заявка купила на HTX {fmt(dq)} шт. на {fmt(dc)}$ (ср. {fmt(dc / dq)}"
+                 + (f", до Gate {spread:+.2f}%" if spread is not None else "") + ").")
+    if spread is not None and spread >= float(arb.get("amb_fast_wd_pct", 7)):
+        o["fast_wd"] = True  # спред большой — выводим сразу, не дожидаясь конца заявки
+
+
+async def _amb_cancel(coin, why=""):
+    """Снимает заявку и учитывает, что по ней успело купиться."""
+    o = _amb_orders().get(coin)
+    if not o:
+        return D(0)
+    await htx_cancel(o["id"])
+    try:
+        st = await htx_wait_final(o["id"], timeout=6)
+        await _amb_account(coin, o, st["filled"], st["cash"])
+    except Exception as e:
+        print(f"[amb] {coin}: итог снятой заявки не узнал: {_err(e)}", flush=True)
+    freed = _amb_locked(o)
+    _amb_orders().pop(coin, None)
+    if o.get("last_fill") or o.get("fast_wd"):
+        _carry_tried[coin] = 0  # купленное по заявке — выводим при первой возможности
+    _dl_add("fill", lambda: {"c": coin, "ev": "amb_cancel", "kind": o["kind"], "why": why[:80]})
+    return freed
+
+
+async def amb_release(need, keep=None):
+    """Освобождает деньги из заявок, пока не наберётся need $: сначала маленькие, потом живые
+    с меньшим спредом. Возвращает, сколько освободили."""
+    orders = _amb_orders()
+    order = sorted((c for c in orders if c != keep),
+                   key=lambda c: (orders[c]["kind"] == "live", orders[c].get("spread", 0)))
+    freed = D(0)
+    for c in order:
+        if freed >= need:
+            break
+        freed += await _amb_cancel(c, "деньги нужны живой сделке")
+    if freed > 0:
+        await save()
+    return freed
+
+
+async def _amb_sync():
+    """Исполнения заявок: один запрос открытых ордеров на все пары, ушедшие — по одному."""
+    orders = _amb_orders()
+    if not orders or time.time() - _amb_state["sync"] < AMB_SYNC_SEC:
+        return
+    _amb_state["sync"] = time.time()
+    open_rows = None
+    try:
+        rows = await htx_req("GET", "/v1/order/openOrders", {
+            "account-id": str(await htx_account_id()), "side": "buy", "size": 500}) or []
+        open_rows = {str(r.get("id")): r for r in rows}
+    except ExchangeError:
+        open_rows = None
+    changed = False
+    for coin, o in list(orders.items()):
+        if open_rows is not None and o["id"] in open_rows:
+            r = open_rows[o["id"]]
+            filled = D(str(r.get("filled-amount", r.get("field-amount")) or 0))
+            cash = D(str(r.get("filled-cash-amount", r.get("field-cash-amount")) or 0))
+            final = False
+        else:
+            st = await htx_order(o["id"])
+            filled, cash = st["filled"], st["cash"]
+            final = st["state"] in ("filled", "canceled", "partial-canceled")
+        before = o["filled"]
+        await _amb_account(coin, o, filled, cash)
+        changed |= o["filled"] != before
+        if final:
+            orders.pop(coin, None)
+            _carry_tried[coin] = 0
+            changed = True
+        elif o.get("fast_wd"):
+            await _amb_cancel(coin, f"спред ≥ {arb.get('amb_fast_wd_pct', 7)}% — вывожу купленное сразу")
+            changed = True
+    if changed:
+        await save()
+
+
+async def ambush_pass():
+    """Раз за проход движка: учесть исполнения, решить, где стоять, переставить/снять/поставить."""
+    orders = _amb_orders()
+    on = arb["enabled"] and arb.get("ambush_on") and not arb["dry_run"] and store["loaded"]
+    if not _amb_state["boot"] and store["loaded"]:
+        # После перезапуска заявки могли простоять без присмотра — снимаем и ставим заново по свежим ценам.
+        _amb_state["boot"] = True
+        for c in list(orders):
+            await _amb_cancel(c, "перезапуск бота")
+        await save()
+    if not on:
+        if orders:
+            for c in list(orders):
+                await _amb_cancel(c, "заявки выключены")
+            await save()
+        return
+    await _amb_sync()
+    now = time.time()
+    plans = []
+    for coin, cfg in list(arb["coins"].items()):
+        b = _books.get(coin)
+        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now or not b or now - b["t"] > 5:
+            continue
+        try:
+            pl = await _amb_plan(coin, cfg, b)
+        except Exception:
+            continue
+        if pl:
+            plans.append((coin, cfg, pl))
+    pick = lambda kind, n: sorted((x for x in plans if x[2]["kind"] == kind), key=lambda x: -x[2]["spread"])[:n]
+    chosen = {}
+    for coin, cfg, pl in pick("live", int(arb.get("amb_live_max", 4))) + pick("small", int(arb.get("amb_small_max", 6))):
+        fresh = await _amb_res(coin, cfg) is None
+        if not await _amb_eligible(coin, cfg, pl, _books[coin]["gbids"]):
+            continue
+        if fresh:  # цену считали без комиссии вывода (её узнали только сейчас) — пересчитываем
+            pl = await _amb_plan(coin, cfg, _books[coin])
+            if not pl:
+                continue
+        chosen[coin] = (cfg, pl)
+    changed = False
+    for coin in list(orders):
+        if coin not in chosen:
+            await _amb_cancel(coin, "условия заявки больше не выполняются")
+            changed = True
+    free = None
+    for coin, (cfg, pl) in sorted(chosen.items(), key=lambda x: (x[1][1]["kind"] != "live", -x[1][1]["spread"])):
+        o = orders.get(coin)
+        if o:
+            cur = D(o["price"])
+            if pl["price"] < cur or (pl["price"] > cur and now - o["placed"] >= AMB_REPRICE_SEC):
+                await _amb_cancel(coin, "переставляю по новой цене")
+                changed = True
+            else:
+                continue
+        if free is None:
+            free = (await htx_balance("usdt"))[0] * D("0.995")
+        need = pl["usd"]
+        info = await htx_symbol(pl["hpair"])
+        if free < need:
+            active = pl["kind"] == "live" and now - (arb.setdefault("amb_active", {}).get(coin) or 0) < AMB_ACTIVE_SEC
+            if active:
+                free += await amb_release(need - free, keep=coin)
+            if free < need:
+                if pl["kind"] != "live":
+                    continue
+                # Живой — ставим на сколько есть (Gate купит больше, но денег меньше).
+                qty = round_down(free / pl["price"], info["step"])
+                if qty <= 0 or qty < info["min_qty"] or qty * pl["price"] < info["min_value"]:
+                    continue
+                pl = dict(pl, qty=qty, usd=qty * pl["price"])
+                need = pl["usd"]
+        try:
+            oid = await htx_place(pl["hpair"], "buy-limit", pl["qty"], pl["price"])
+        except ExchangeError as e:
+            _amb_elig.pop(coin, None)
+            print(f"[amb] {coin}: заявку не поставил: {_err(e)}", flush=True)
+            continue
+        price = pl["price"]
+        cap = exact_cap(pl["hpair"])
+        if cap is not None and cap < price:
+            price = round_down(cap, info["tick"])  # HTX прижал цену к своему потолку
+        orders[coin] = {"id": oid, "price": str(price), "qty": str(pl["qty"]), "filled": "0", "cash": "0",
+                        "kind": pl["kind"], "spread": pl["spread"], "placed": now, "hpair": pl["hpair"]}
+        free -= need
+        changed = True
+        _dl_add("fill", lambda: {"c": coin, "ev": "amb_place", "kind": pl["kind"], "price": float(price),
+                                 "usd": float(pl["usd"]), "spread": pl["spread"], "gap": pl["gap"]})
+    if changed:
+        await save()
+
+
+def _amb_mark_active(coin):
+    arb.setdefault("amb_active", {})[coin] = time.time()
 
 
 def should_preempt(buyer, opp):
@@ -3074,7 +3411,7 @@ async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
     return True, None
 
 
-async def try_start(coin, cfg, opp, check_only=False):
+async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     try:
         res = await resolve_coin(coin, cfg)
         wallet_address(cfg["net"])
@@ -3180,10 +3517,22 @@ async def try_start(coin, cfg, opp, check_only=False):
     # Комиссия вывода фиксированная: даже если выкупить на весь баланс, заданный %
     # должен остаться ЧИСТЫМИ, после комиссии вывода. Иначе покупать нет смысла.
     fee_usd = res["htx_fee"] * opp["gate_bid"]
+    if _amb_orders() and not check_only:
+        # Живые продавцы — главное: не хватает свободных денег — снимаем заявки (сначала маленькие).
+        try:
+            _, need, _ = plan_buy(opp["asks"], opp["max_price"], D(10) ** 9,
+                                  opp["bids"] if arb.get("book_depth", True) else None, opp["pct"])
+            free0 = (await htx_balance("usdt"))[0] * D("0.995")
+            if free0 < need:
+                await amb_release(need - free0)
+        except Exception as e:
+            print(f"[amb] {coin}: не освободил деньги из заявок: {_err(e)}", flush=True)
     try:
         usdt_free = (await htx_balance("usdt"))[0]
     except Exception:
         usdt_free = D(0)
+    if ignore_funds:
+        usdt_free = max(usdt_free, D(10) ** 6)  # проверка для заявки: деньги могут стоять в наших же заявках
     carry = arb.get("carry", {}).get(coin)
     have = usdt_free * D("0.995") + (D(carry["cost"]) if carry else 0)
     if have < D(5):
@@ -3439,8 +3788,18 @@ async def buy_step(d):
     #    на продажу из стакана вычитаем).
     if hasks and hasks[0][0] <= max_price:
         hasks = await without_my_asks(hpair, hasks)
+    cap = exact_cap(hpair)
+    if cap is not None:
+        # Выше потолка HTX купить не даст (ордер исполнится на 0) — берём только продавцов ниже него.
+        # Наши покупки двигают последнюю цену вверх, потолок растёт — следующая ступенька откроется сама.
+        hasks = [(p_, q_) for p_, q_ in hasks if p_ <= cap]
     if hasks and hasks[0][0] <= max_price:
         await _cancel_order(d)
+        if _amb_orders():
+            _, need, _ = plan_buy(hasks, max_price, D(10) ** 9, gbids if arb.get("book_depth", True) else None, pct)
+            free0, _ = await htx_balance("usdt")
+            if free0 * D("0.995") < need:
+                await amb_release(need - free0 * D("0.995"))
         free_usdt, _ = await htx_balance("usdt")
         budget = free_usdt * D("0.995")
         if d["probe_left"] is not None:
@@ -4552,6 +4911,8 @@ async def cmd_arb(message: types.Message):
          + (f"последняя {_ago(topup_status['t'])} назад: " if topup_status["t"] else "")
          + html.escape(topup_status["text"])
          if arb.get("topup_usd") else "пополнение HTX с кошелька: выкл"),
+        "",
+        _amb_text(),
         "",
         _keys_text(),
         "",
@@ -6117,8 +6478,17 @@ async def cmd_set(message: types.Message, command: CommandObject):
     keys = {"step": ("step_pct", float), "interval": ("step_sec", int),
             "floor": ("floor_pct", float), "check": ("check_sec", int),
             "spam": ("spam_sec", float), "poll": ("poll_sec", float),
-            "batch": ("batch_usd", float), "topup": ("topup_usd", float)}
+            "batch": ("batch_usd", float), "topup": ("topup_usd", float),
+            "small": ("amb_small_usd", float), "smallmax": ("amb_small_max", int),
+            "livemax": ("amb_live_max", int), "livegap": ("live_gap_pct", float),
+            "band": ("band_pct", float), "fastwd": ("amb_fast_wd_pct", float)}
     args = (command.args or "").split()
+    if len(args) in (1, 2) and args[0].lower() == "ambush":
+        if len(args) == 2 and args[1].lower() in ("on", "off"):
+            arb["ambush_on"] = args[1].lower() == "on"
+            await save()
+        await message.answer(_amb_text(), parse_mode="HTML")
+        return
     if len(args) == 2 and args[0].lower() == "sweep":
         v = args[1].lower().replace(",", ".")
         if v in ("on", "off"):
@@ -6148,6 +6518,27 @@ async def cmd_set(message: types.Message, command: CommandObject):
         return
     await save()
     await message.answer(f"✅ {args[0]} = {arb[key]}")
+
+
+def _amb_text():
+    o = _amb_orders()
+    lines = [f"🎣 <b>Заявки первыми среди покупателей: {'включены' if arb.get('ambush_on') else 'выключены'}</b>",
+             f"«Пустые» монеты (разрыв бид/аск на HTX ≥ {arb.get('live_gap_pct', 15):g}%): по "
+             f"{arb.get('amb_small_usd', 45):g}$, до {arb.get('amb_small_max', 6)} штук · "
+             f"«живые»: на сумму, которую Gate купит с процентом, до {arb.get('amb_live_max', 4)}.",
+             f"Потолок HTX: из её отказа, иначе последняя цена + {arb.get('band_pct', 15):g}%. "
+             f"Спред купленного от {arb.get('amb_fast_wd_pct', 7):g}% — вывод сразу."]
+    if arb["dry_run"]:
+        lines.append("🧪 Тестовый режим (/arb_live off) — заявки не ставятся.")
+    for c, x in o.items():
+        lines.append(f"• <b>{c}</b> ({'живая' if x['kind'] == 'live' else 'маленькая'}): {fmt(D(x['qty']))} шт. по "
+                     f"{fmt(D(x['price']))} (~{fmt(D(x['qty']) * D(x['price']))}$), до Gate {x.get('spread', 0):+.2f}%"
+                     + (f", куплено {fmt(D(x['filled']))}" if D(x["filled"]) > 0 else ""))
+    if not o:
+        lines.append("Сейчас заявок нет.")
+    lines.append("\n<code>/arb_set ambush on|off</code> · <code>small 45</code> · <code>smallmax 6</code> · "
+                 "<code>livemax 4</code> · <code>livegap 15</code> · <code>band 15</code> · <code>fastwd 7</code>")
+    return "\n".join(lines)
 
 
 async def outbound_ips(tries=6):

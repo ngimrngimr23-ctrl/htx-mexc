@@ -1118,6 +1118,7 @@ async def fetch_huobi_data():
                 "bid": bid, "ask": ask, "vol": vol,
                 # None (а не 0), если поля нет — 0 означал бы «стакан пустой» и
                 # ошибочно резал бы пару фильтром /mt.
+                "last": _opt_num(item.get("close")),  # последняя цена сделки — от неё HTX считает потолок
                 "bid_qty": _opt_num(item.get("bidSize")),
                 "ask_qty": _opt_num(item.get("askSize")),
             }
@@ -1906,6 +1907,9 @@ async def scanner_task():
                 get_htx_transfer_status(), get_gate_contracts(),
             )
             extra_data = dict(zip(extra_on, await extra_task))
+            for _sym, _h in huobi_data.items():  # последняя цена HTX — для потолка цены заявок автоарбитража
+                if _h.get("last"):
+                    arbitrage.htx_last[_sym] = _h["last"]
             debug_stats["ts"] = time.time()
             debug_stats["gate_ok"] = bool(gate_data)
             debug_stats["huobi_ok"] = bool(huobi_data)
