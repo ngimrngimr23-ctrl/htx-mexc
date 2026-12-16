@@ -144,24 +144,52 @@ def is_choice(text):
     return bool(re.search(r"several assets match|несколько (?:монет|активов)", text or "", re.I))
 
 
-def pick_button(msg, ticker, name):
-    """Кнопка нужной монеты под «Several assets match»: «ASM · Assemble AI · 3».
-    Выбираем по полному названию монеты на Gate; не совпало ни одно — ничего не жмём."""
-    if not name or not is_choice(getattr(msg, "raw_text", "") or ""):
-        return None
-    exact, loose = [], []
+def options(msg, ticker):
+    """Варианты под «Several assets match»: [(текст кнопки, название, кнопка)] для нашего тикера."""
+    out = []
+    if not is_choice(getattr(msg, "raw_text", "") or ""):
+        return out
     for row in getattr(msg, "buttons", None) or []:
         for b in row:
             parts = [x.strip() for x in (getattr(b, "text", "") or "").split("·")]
-            if len(parts) < 2 or parts[0].upper() != ticker.upper():
-                continue
-            if _norm(parts[1]) == _norm(name):
-                exact.append(b)
-            elif same_name(parts[1], name):
-                loose.append(b)
-    if exact:
-        return exact[0]
-    return loose[0] if len(loose) == 1 else None
+            if len(parts) >= 2 and parts[0].upper() == ticker.upper():
+                out.append((b.text, parts[1], b))
+    return out
+
+
+def pick_button(msg, ticker, names):
+    """Кнопка нужной монеты под «Several assets match»: «ASM · Assemble AI · 3».
+    names — полные названия монеты (с Gate, с HTX, выбранное раньше); сначала точное совпадение,
+    потом «одно входит в другое» (если такое одно). Не совпало — ничего не жмём."""
+    names = [n for n in ([names] if isinstance(names, str) else names or []) if n]
+    opts = options(msg, ticker)
+    for n in names:
+        exact = [b for _, nm, b in opts if _norm(nm) == _norm(n)]
+        if exact:
+            return exact[0]
+    for n in names:
+        loose = [b for _, nm, b in opts if same_name(nm, n)]
+        if len(loose) == 1:
+            return loose[0]
+    return None
+
+
+PRICE_FIT = (0.6, 1.6)  # медиана / цена из сигнала: дальше — другая монета (у двойников цены отличаются в разы)
+MAX_OPTIONS = 4
+
+
+def by_price(found, ref):
+    """found — [(название, текст карточки, медиана)]. Монета, чья медиана ближе всего к цене из сигнала,
+    если она в пределах PRICE_FIT. Иначе None."""
+    import math
+    best = None
+    for nm, t, med in found:
+        if not med or not ref:
+            continue
+        k = med / float(ref)
+        if PRICE_FIT[0] <= k <= PRICE_FIT[1] and (best is None or abs(math.log(k)) < best[0]):
+            best = (abs(math.log(k)), nm, t)
+    return (best[1], best[2]) if best else None
 
 
 def is_final(text, ticker):
@@ -259,6 +287,8 @@ class SpreaderChecker:
         # ТИКЕР -> полное название монеты на Gate («ASM» → «Assemble AI»). Под одним тикером в Spreader
         # бывает несколько монет: по названию выбираем нужную. Заполняет сканер из /spot/currencies Gate.
         self.names = {}
+        self.htx_names = {}  # ТИКЕР -> полное название на HTX (запасной вариант, если Gate не отдал или не совпало)
+        self.chosen = {}     # ТИКЕР -> название, выбранное по цене: в следующий раз сразу его
 
     def known_markets(self, ticker):
         """Последнее известное число спот-рынков монеты: (n, когда) или None."""
@@ -268,10 +298,16 @@ class SpreaderChecker:
         e = self.cache.get(ticker.upper())
         return e if e and time.time() - e.get("ts", 0) < TTL else None
 
-    async def check(self, ticker, fresh=False):
-        """Цены по биржам. status ok — таблица разобрана. Никогда не бросает исключений."""
+    async def check(self, ticker, fresh=False, ref=None):
+        """Цены по биржам. status ok — таблица разобрана. Никогда не бросает исключений.
+        ref — цена монеты из сигнала: если под тикером в Spreader несколько монет и ни одно название
+        (Gate, HTX) не совпало, выбираем ту, чья медиана близка к этой цене."""
         ticker = ticker.upper()
-        name = self.names.get(ticker) or ""
+        names = []
+        for n in (self.chosen.get(ticker), self.names.get(ticker), self.htx_names.get(ticker)):
+            if n and n not in names:
+                names.append(n)
+        name_ok = lambda t: not names or any(same_name(card_name(t), n) for n in names)
         if not fresh:
             hit = self.cached(ticker)
             if hit:
@@ -279,7 +315,7 @@ class SpreaderChecker:
         try:
             # Сначала инлайн-запрос («@SpreaderApp DGB»): один запрос без переписки — быстрее и почти
             # без риска FloodWait; карточка там та же. Под одним тикером бывает несколько монет —
-            # берём результат, где в карточке именно наш тикер.
+            # берём карточку с нашим названием, иначе — по цене.
             text = note = None
             results, inote = await self.ub.inline(BOT, ticker)
             cards = []
@@ -287,30 +323,56 @@ class SpreaderChecker:
                 t = getattr(getattr(r, "message", None), "message", None) or ""
                 c = parse_card(t, ticker)
                 if c["median"] is not None and not c["mismatch"]:
-                    cards.append(t)
-            if name:
-                text = next((t for t in cards if same_name(card_name(t), name)), None)
-            elif len({_norm(card_name(t)) for t in cards}) == 1:
-                text = cards[0]  # монета под тикером одна — название не нужно
+                    cards.append((card_name(t), t, c["median"]))
+            if names:
+                text = next((t for nm, t, _ in cards if name_ok(t)), None)
+            if text is None and len({_norm(nm) for nm, _, _ in cards}) == 1 and not names:
+                text = cards[0][1]  # монета под тикером одна — название не нужно
+            if text is None and len(cards) >= 1 and ref:
+                hit = by_price(cards, ref) if (names or len(cards) > 1) else None
+                if hit:
+                    self.chosen[ticker], text = hit
             if text is None:
                 # Запасной путь — обычное сообщение боту. Кнопку «Spot» не жмём: таблицу бирж Spreader
                 # присылает в новом формате Telegram, юзербот видит её пустой. Хватает медианы из карточки.
+                seen = []
+
+                def press(msg):
+                    if not seen:
+                        seen.extend(options(msg, ticker))
+                    return pick_button(msg, ticker, names)
+
                 text, note = await self.ub.ask(
-                    BOT, ticker,
-                    lambda t: is_final(t, ticker) and (not name or same_name(card_name(t), name)),
+                    BOT, ticker, lambda t: is_final(t, ticker) and name_ok(t),
                     tag="SPREADER", skip_if=None if fresh else (lambda: self.cached(ticker) is not None),
-                    press=lambda msg: pick_button(msg, ticker, name))
+                    press=press)
                 if text is None and note == userbot.SKIPPED:
                     return self.cached(ticker) or _unknown("проверка в очереди")
+                if text is not None and is_choice(text) and seen and ref:
+                    # Ни одно название не совпало — открываем каждую монету с этим тикером и берём ту,
+                    # чья цена похожа на цену из сигнала.
+                    found = []
+                    for btn_text, nm, _ in seen[:MAX_OPTIONS]:
+                        t2, _n2 = await self.ub.ask(
+                            BOT, ticker, lambda t: is_final(t, ticker), tag="SPREADER",
+                            press=lambda msg, bt=btn_text: next(
+                                (b for tx, _, b in options(msg, ticker) if tx == bt), None))
+                        if t2 and not is_choice(t2):
+                            found.append((nm, t2, parse_card(t2, ticker)["median"]))
+                    hit = by_price(found, ref)
+                    if hit:
+                        self.chosen[ticker], text = hit
+                        print("[SPREADER] %s: под тикером несколько монет, по цене выбрал «%s»" % (ticker, hit[0]),
+                              flush=True)
                 if text is None and inote:
                     note = "%s; инлайн: %s" % (note, inote)
             if text is None:
                 res = _unknown(note)
             elif is_choice(text):
-                res = _unknown("в Spreader несколько монет с тикером %s, нужной (%s) среди них не нашёл"
-                               % (ticker, name or "название на Gate неизвестно"))
-            elif name and card_name(text) and not same_name(card_name(text), name):
-                res = _unknown("ответ про другую монету (%s, а на Gate — %s)" % (card_name(text), name))
+                res = _unknown("в Spreader несколько монет с тикером %s, нужную не нашёл ни по названию (%s), "
+                               "ни по цене" % (ticker, ", ".join(names) or "названия нет"))
+            elif names and card_name(text) and not name_ok(text) and self.chosen.get(ticker) != card_name(text):
+                res = _unknown("ответ про другую монету (%s, а на бирже — %s)" % (card_name(text), ", ".join(names)))
             else:
                 p, c = parse_prices(text, ticker), parse_card(text, ticker)
                 if p["mismatch"] or c["mismatch"]:

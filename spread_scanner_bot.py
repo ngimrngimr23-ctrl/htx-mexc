@@ -205,6 +205,9 @@ UNKNOWN_WITHDRAW_COOLDOWN = 300
 gate_contracts_cache = {"ts": 0.0, "data": {}}
 gate_names = {}  # МОНЕТА → полное название на Gate («ASM» → «Assemble AI»): для выбора монеты в @SpreaderApp
 spreader_checker.names = gate_names
+htx_names = {}  # МОНЕТА → полное название на HTX («DKA» → «DKargo»): запасной вариант для @SpreaderApp
+htx_names_state = {"ts": 0.0}
+spreader_checker.htx_names = htx_names
 GATE_CONTRACTS_TTL = 30 * 60  # 30 мин.: контракты не меняются, но статус депозита/вывода — бывает
 
 debug_stats = {
@@ -1728,7 +1731,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         # продажи больше доли спреда (/arb_markets pct). Иначе задрана одна биржа продажи — сигнал не шлём.
         market_line = ""
         if ub.is_configured():
-            spr = await spreader_checker.check(coin)
+            spr = await spreader_checker.check(coin, ref=qs["bid"])
             if spr["status"] == "ok":
                 ok_m, why_m = spreader.verdict(spr, qs["bid"], sp, None,
                                                float(arbitrage.arb.get("auto_median_share", 50)))
@@ -1787,6 +1790,22 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         if settings["channel_id"]:
             out.append((settings["channel_id"], text, None))
     return out
+
+
+async def _refresh_htx_names(pair_map):
+    """Полные названия монет на HTX (раз в 6 ч): если Gate названия не отдал или оно в @SpreaderApp
+    другое, монету под общим тикером ищем по названию с HTX."""
+    try:
+        data = await _htx_json("https://api.huobi.pro/v1/settings/common/currencys")
+        by_htx = {str(r.get("name", "")).upper(): str(r.get("fn") or "").strip()
+                  for r in data.get("data") or [] if r.get("fn")}
+        htx_names.update(by_htx)
+        for pair, hpair in pair_map.items():  # тот же контракт под другим тикером (MON на Gate — MONAD на HTX)
+            if hpair != pair and by_htx.get(hpair[:-4]):
+                htx_names[pair[:-4]] = by_htx[hpair[:-4]]
+    except Exception as e:
+        htx_names_state["ts"] = time.time() - 6 * 3600 + 600  # не вышло — повторим через 10 мин.
+        print(f"[SPREADER] названия монет HTX не загрузил: {type(e).__name__} {e}", flush=True)
 
 
 def _datalog_pass(pair_map, gate_data, huobi_data, htx_transfer, gate_contracts, extra_data):
@@ -1920,6 +1939,11 @@ async def scanner_task():
             common = set(pair_map) - blacklist
             debug_stats["common_pairs"] = len(common)
             _datalog_pass(pair_map, gate_data, huobi_data, htx_transfer, gate_contracts, extra_data)
+            if time.time() - htx_names_state["ts"] >= 6 * 3600:
+                htx_names_state["ts"] = time.time()
+                t_ = asyncio.create_task(_refresh_htx_names(dict(pair_map)))
+                _background_tasks.add(t_)
+                t_.add_done_callback(_background_tasks.discard)
 
             now = time.time()
 

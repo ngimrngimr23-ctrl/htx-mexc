@@ -5428,7 +5428,7 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
     if net_spread is None or D(str(net_spread)) < need:
         return head + "не беру — чистый спред %s ниже порога %s%% (/arb_auto)" % (
             "неизвестен" if net_spread is None else "%.2f%%" % net_spread, fmt(need))
-    sp = await ctx.spreader.check(coin) if getattr(ctx, "spreader", None) else {"status": "unknown",
+    sp = await ctx.spreader.check(coin, ref=float(gate_bid)) if getattr(ctx, "spreader", None) else {"status": "unknown",
                                                                                "note": "юзербот не настроен"}
     if sp["status"] != "ok":
         return head + "не беру — цены по рынку не получил (%s)" % html.escape(sp.get("note") or "")
@@ -5469,7 +5469,7 @@ async def median_check(coin, opp):
     """Сверка с медианой цены по рынку (@SpreaderApp): медиана не ниже Gate больше доли спреда. (ok, почему нет)."""
     if not getattr(ctx, "spreader", None) or not ctx.spreader.ub.ready:
         return False, "юзербот не подключён — медиану рынка не проверить"
-    sp = await ctx.spreader.check(coin)
+    sp = await ctx.spreader.check(coin, ref=float(opp["gate_bid"]))
     if sp["status"] != "ok":
         return False, "цены по рынку не получил (%s)" % sp.get("note")
     return spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), None,
@@ -5483,7 +5483,7 @@ async def auto_recheck(coin, cfg, opp):
         return False, "нет свежего вердикта «халяль»"
     if not getattr(ctx, "spreader", None):
         return False, "юзербот не настроен — цены по рынку не проверить"
-    sp = await ctx.spreader.check(coin)
+    sp = await ctx.spreader.check(coin, ref=float(opp["gate_bid"]))
     if sp["status"] != "ok":
         return False, "цены по рынку не получил (%s)" % sp.get("note")
     ok, why = spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), arb.get("auto_markets") or None,
