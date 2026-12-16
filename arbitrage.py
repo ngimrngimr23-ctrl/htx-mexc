@@ -3129,6 +3129,12 @@ def _amb_orders():
     return arb.setdefault("ambush", {})
 
 
+def _in_rescue(coin, cfg):
+    """Монету сейчас аварийно продаём на HTX — покупать её заявкой нельзя (выкупим свои же монеты)."""
+    hc = hcoin(coin, cfg)
+    return any(r.get("coin") == hc for r in rescues)
+
+
 async def _amb_res(coin, cfg):
     hit = _amb_elig.get(coin)
     if hit and time.time() - hit[0] < AMB_ELIG_TTL:
@@ -3344,7 +3350,17 @@ async def _amb_sync():
             cash = D(str(r.get("filled-cash-amount", r.get("field-cash-amount")) or 0))
             final = False
         else:
-            st = await htx_order(o["id"])
+            try:
+                st = await htx_order(o["id"])
+            except Exception as e:
+                if not isinstance(e, ExchangeError) or _is_net_error(e):
+                    continue  # нет связи — эту заявку проверим в следующий раз, остальные — сейчас
+                if open_rows is not None and time.time() - o.get("placed", 0) > 60:
+                    # Среди открытых её нет, а HTX её не знает (отменённые без исполнений HTX со временем
+                    # забывает) — заявка закрыта; исполнения, что успели учесть, уже в отложенных.
+                    print(f"[amb] {coin}: HTX не знает заявку {o['id']} ({_err(e)}) — считаю закрытой", flush=True)
+                    _amb_closed(coin, o)
+                continue
             filled, cash = st["filled"], st["cash"]
             final = st["state"] in ("filled", "canceled", "partial-canceled")
         await _amb_account(coin, o, filled, cash)
@@ -3419,7 +3435,7 @@ async def ambush_pass():
     plans, seen = [], set()
     for coin, cfg in list(arb["coins"].items()):
         b = _books.get(coin)
-        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now:
+        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now or _in_rescue(coin, cfg):
             continue
         if not b or now - b["t"] > AMB_BOOK_FRESH:
             continue  # стакан устарел — решать по нему нельзя; стоящую заявку из-за этого не трогаем
@@ -3451,7 +3467,8 @@ async def ambush_pass():
     for coin in list(orders):
         # Снимаем то, что по свежему стакану больше не подходит, и всё по монетам в сделке / на паузе.
         if coin not in chosen and (coin in seen or coin in deals or coin not in arb["coins"]
-                                   or coin_paused(coin) or _gone.get(coin, 0) > now):
+                                   or coin_paused(coin) or _gone.get(coin, 0) > now
+                                   or _in_rescue(coin, arb["coins"][coin])):
             await _amb_cancel(coin, "условия заявки больше не выполняются")
     free = None
     for coin, (cfg, pl) in sorted(chosen.items(), key=lambda x: (x[1][1]["kind"] != "live", -x[1][1]["spread"])):
@@ -3644,22 +3661,11 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     # Комиссия вывода фиксированная: даже если выкупить на весь баланс, заданный %
     # должен остаться ЧИСТЫМИ, после комиссии вывода. Иначе покупать нет смысла.
     fee_usd = res["htx_fee"] * opp["gate_bid"]
-    if _amb_orders() and not check_only:
-        # Живые продавцы — главное: не хватает свободных денег — снимаем заявки (сначала маленькие).
-        try:
-            _, need, _ = plan_buy(opp["asks"], opp["max_price"], D(10) ** 9,
-                                  opp["bids"] if arb.get("book_depth", True) else None, opp["pct"])
-            if cfg.get("probe"):
-                need = min(need, D(str(cfg["probe"])))  # проба купит не больше суммы пробы
-            free0 = (await htx_balance("usdt"))[0] * D("0.995")
-            if free0 < need:
-                await amb_release(need - free0)
-        except Exception as e:
-            print(f"[amb] {coin}: не освободил деньги из заявок: {_err(e)}", flush=True)
     try:
         usdt_free = (await htx_balance("usdt"))[0]
     except Exception:
         usdt_free = D(0)
+    usdt_free += amb_locked_total()  # деньги в наших заявках — тоже наши: понадобятся сделке, снимем
     if ignore_funds:
         usdt_free = max(usdt_free, D(10) ** 6)  # проверка для заявки: деньги могут стоять в наших же заявках
     carry = arb.get("carry", {}).get(coin)
@@ -3693,6 +3699,19 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         return False
     if check_only:
         return True
+    if _amb_orders():
+        # Все проверки пройдены, сделка начнётся: не хватает свободных денег на живых продавцов —
+        # снимаем заявки (сначала маленькие). Раньше проверок не снимаем: сделка могла и не начаться.
+        try:
+            _, need, _ = plan_buy(opp["asks"], opp["max_price"], D(10) ** 9,
+                                  opp["bids"] if arb.get("book_depth", True) else None, opp["pct"])
+            if cfg.get("probe"):
+                need = min(need, D(str(cfg["probe"])))  # проба купит не больше суммы пробы
+            free0 = (await htx_balance("usdt"))[0] * D("0.995")
+            if free0 < need:
+                await amb_release(need - free0)
+        except Exception as e:
+            print(f"[amb] {coin}: не освободил деньги из заявок: {_err(e)}", flush=True)
     d = new_deal(coin, cfg, res)
     if forced:
         # «⚡ Всё равно отработать» — одна сделка с меньшим процентом; комиссия вывода учитывается как обычно.
@@ -3866,19 +3885,37 @@ async def buy_step(d):
     # Дочитываем выкуп, прерванный сбоем, — второй раз не покупаем.
     if d["ioc"]:
         if d["ioc"] == "pending":
+            # Ответ на постановку не дошёл: ищем ордер по нашему client-order-id (и по id повтора).
+            found = None
+            for cid in [x for x in (d.get("ioc_cid"), d.get("ioc_cid2")) if x]:
+                try:
+                    r = await htx_req("GET", "/v1/order/orders/getClientOrder", {"clientOrderId": cid})
+                except Exception as e:
+                    if _is_net_error(e) or not isinstance(e, ExchangeError):
+                        return  # HTX не ответила — попробуем на следующем шаге
+                    r = None
+                if r and r.get("id"):
+                    found = str(r["id"])
+                    break
+            if found:
+                d["ioc"] = found  # дочитаем исполнение ниже, как после обычного сбоя
+            elif d.get("ioc_cid") and time.time() - d.get("ioc_at", 0) < 60:
+                return  # HTX может показать ордер не сразу — подождём до минуты
+            else:
+                d["ioc"] = None
+                d["buying"] = False
+                await notify(f"⚠️ <b>{coin}</b>: сбой в момент отправки ордера на покупку, на HTX ордер не нашёл — "
+                             f"проверь HTX вручную. Дальше бот не покупает.")
+                return
+        if d["ioc"]:
+            st = await htx_wait_final(d["ioc"])
+            _add(d, "unw_qty", st["filled"])
+            _add(d, "unw_cost", st["cash"])
+            _add(d, "bought_qty", st["filled"])
+            _add(d, "bought_cost", st["cash"])
+            if d["probe_left"] is not None:
+                d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
             d["ioc"] = None
-            d["buying"] = False
-            await notify(f"⚠️ <b>{coin}</b>: сбой в момент отправки ордера на покупку — проверь HTX вручную. "
-                         f"Дальше бот не покупает.")
-            return
-        st = await htx_wait_final(d["ioc"])
-        _add(d, "unw_qty", st["filled"])
-        _add(d, "unw_cost", st["cash"])
-        _add(d, "bought_qty", st["filled"])
-        _add(d, "bought_cost", st["cash"])
-        if d["probe_left"] is not None:
-            d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
-        d["ioc"] = None
 
     await _sync_order(d)
 
@@ -3967,11 +4004,17 @@ async def buy_step(d):
         qty = round_down(qty, info["step"])
         if qty > 0 and qty >= info["min_qty"] and qty * price >= info["min_value"]:
             d["ioc"] = "pending"
+            d["ioc_cid"], d["ioc_cid2"], d["ioc_at"] = "ioc" + uuid.uuid4().hex[:20], None, time.time()
             await save()
+            sent = {}
             try:
-                d["ioc"] = await htx_place(hpair, "buy-ioc", qty, price)
-            except ExchangeError:
-                d["ioc"] = None
+                d["ioc"] = await htx_place(hpair, "buy-ioc", qty, price, client_id=d["ioc_cid"], out=sent)
+            except Exception as e:
+                if sent.get("cid") and sent["cid"] != d["ioc_cid"]:
+                    d["ioc_cid2"] = sent["cid"]
+                if isinstance(e, ExchangeError) and not _is_net_error(e):
+                    d["ioc"] = None  # биржа явно отказала — ордера нет
+                await save()
                 raise
             await save()
             st = await htx_wait_final(d["ioc"])
@@ -4258,7 +4301,9 @@ async def check_batches(d):
             continue
         free, frozen = await htx_balance(hcoin(coin, d["cfg"]))
         # Свободно сейчас = новые покупки после вывода + то, что НЕ ушло.
-        stuck = free - _dd(d, "unw_qty")
+        # Отложенные монеты (исполнения заявок после начала сделки) — не эта партия.
+        carry_q = D((arb.get("carry", {}).get(coin) or {}).get("qty") or 0)
+        stuck = free - _dd(d, "unw_qty") - carry_q
         amount = D(b["amount"])
         be = D(b["cost"]) / D(b["qty"]) if D(b["qty"]) > 0 else D(0)
         if stuck >= amount * D("0.05") and stuck * be >= 1:
@@ -6120,9 +6165,21 @@ async def cb_force(callback: types.CallbackQuery):
         return
     cfg["force_until"], cfg["force_pct"] = time.time() + FORCE_SEC, pct
     await save()
-    await callback.answer(f"⚡ {coin}: одна сделка в ближайшие {FORCE_SEC // 60} мин. — покупаю, пока после комиссии "
-                          f"вывода остаётся от {pct:g}% (вместо {cfg['pct']:g}%). Остальные проверки — как обычно.",
-                          show_alert=True)
+    await _alert(callback, f"⚡ {coin}: одна сделка в ближайшие {FORCE_SEC // 60} мин. — покупаю, пока после комиссии "
+                           f"вывода остаётся от {pct:g}% (вместо {cfg['pct']:g}%). Остальные проверки — как обычно.")
+
+
+async def _alert(callback, text):
+    """Всплывающее окно у кнопки: Telegram берёт не больше 200 символов (длиннее — MESSAGE_TOO_LONG,
+    и человек вообще ничего не видит). Длинное — обрезаем, а целиком шлём сообщением в чат."""
+    if len(text) <= 200:
+        await callback.answer(text, show_alert=True)
+        return
+    await callback.answer(text[:197] + "…", show_alert=True)
+    try:
+        await callback.message.answer(html.escape(text))
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("arbgo:"))
@@ -6155,8 +6212,8 @@ async def cb_go(callback: types.CallbackQuery):
             w = why_not.get(coin)
             why = (f"сейчас не покупает: {_html_to_text(w[1])[:120]}" if w and time.time() - w[0] < 600
                    else "покупает, как только спред дойдёт до её процента")
-        await callback.answer(f"{coin} уже в списке автоарбитража (от {cfg0.get('pct', 0):g}%) — бот и так её "
-                              f"торгует; {why}. Поменять %: /arb_pct {coin} …", show_alert=True)
+        await _alert(callback, f"{coin} уже в списке автоарбитража (от {cfg0.get('pct', 0):g}%) — бот и так её "
+                               f"торгует; {why}. Поменять %: /arb_pct {coin} …")
         return
     await callback.answer("⚡ Беру в работу")
     cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,

@@ -10,6 +10,7 @@
 
 import asyncio
 import datetime
+import html
 import json
 import os
 import re
@@ -88,7 +89,7 @@ def _status_text():
         f"В памяти ждут записи: {buf} строк.",
     ]
     if st["last_err"]:
-        lines.append(f"⚠️ Последняя ошибка записи: <code>{st['last_err']}</code>")
+        lines.append(f"⚠️ Последняя ошибка записи: <code>{html.escape(st['last_err'])}</code>")
     if st["dropped"]:
         lines.append(f"Отброшено сверх лимита: {st['dropped']}")
     lines += ["",
@@ -153,7 +154,7 @@ async def _export_job(message, days):
         await message.answer_document(FSInputFile(path, filename=f"arb_data_{days}d_{stamp}.zip"),
                                       caption=f"📊 Данные за {days} дн.: " + ", ".join(counts))
     except Exception as e:
-        await message.answer(f"⚠️ Архив не собрался: <code>{type(e).__name__}: {str(e)[:200]}</code>",
+        await message.answer(f"⚠️ Архив не собрался: <code>{html.escape(type(e).__name__ + ': ' + str(e)[:200])}</code>",
                              parse_mode="HTML")
     finally:
         out.close()
@@ -448,7 +449,7 @@ async def _hist_job(message, days):
                      f"переводов {ntr}, свечей {nk}, сообщений {nc}"
                      + (f"; проблем: {len(problems)} (problems.txt)" if problems else "")))
     except Exception as e:
-        await message.answer(f"⚠️ История не собралась: <code>{type(e).__name__}: {str(e)[:200]}</code>",
+        await message.answer(f"⚠️ История не собралась: <code>{html.escape(type(e).__name__ + ': ' + str(e)[:200])}</code>",
                              parse_mode="HTML")
     finally:
         out.close()
