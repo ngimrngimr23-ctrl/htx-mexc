@@ -221,6 +221,14 @@ def arb_volume_net(asks, bids, trade_fee_pct, withdraw_fee_usd, min_net_pct):
         proceeds += q * b
         rest_a -= q
         rest_b -= q
+        if cost <= 0:  # уровни с нулевым количеством — нечего считать, идём дальше
+            if rest_a <= 1e-12:
+                i += 1
+                rest_a = asks[i][1] if i < len(asks) else 0.0
+            if rest_b <= 1e-12:
+                j += 1
+                rest_b = bids[j][1] if j < len(bids) else 0.0
+            continue
         gross = (proceeds - cost) / cost * 100
         net = gross - trade_fee_pct - (withdraw_fee_usd or 0) / cost * 100
         if best_net is None or net > best_net:

@@ -34,7 +34,8 @@ def _f(x):
 def _book(bids, asks):
     b = sorted(((_f(p), _f(q)) for p, q, *_ in bids or []), key=lambda x: -x[0])
     a = sorted(((_f(p), _f(q)) for p, q, *_ in asks or []), key=lambda x: x[0])
-    return [x for x in b if x[0] > 0], [x for x in a if x[0] > 0]
+    # Уровень с ценой, но без количества (бывает у BingX/DigiFinex) — не уровень.
+    return [x for x in b if x[0] > 0 and x[1] > 0], [x for x in a if x[0] > 0 and x[1] > 0]
 
 
 async def _get(session, url, timeout=TIMEOUT):
