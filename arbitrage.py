@@ -786,25 +786,21 @@ async def gate_total(asset):
 
 
 async def gate_trades(sym, since, until):
-    """Все свои исполнения по паре на Gate за [since, until] (сек.). Gate отдаёт историю
-    окнами не длиннее 30 дней и не больше 100 страниц — берём окнами по 7 дней."""
-    out, seen = [], set()
-    t = since
-    while t < until:
-        end = min(t + 7 * 86400, until)
-        page = 1
+    """Все свои исполнения по паре на Gate за [since, until] (сек.). Gate отдаёт историю окнами не длиннее
+    30 дней и не больше 100 страниц — берём окнами по 7 дней; прошедшие окна — из памяти."""
+    async def fetch(t, end):
+        out, page = [], 1
         while page <= 100:
             rows = await _hist_req(gate_req, "GET", "/spot/my_trades", {
-                "currency_pair": sym, "from": int(t), "to": int(end) + 1, "limit": 1000, "page": page}) or []
-            for r in rows:
-                if r.get("id") not in seen:
-                    seen.add(r.get("id"))
-                    out.append(r)
+                "currency_pair": sym, "from": int(t), "to": int(end), "limit": 1000, "page": page}) or []
+            out += rows
             if len(rows) < 1000:
-                break
+                return out
             page += 1
-        t = end
-    return out
+        return out
+    return await _windowed("gate", sym, since, until, fetch, _GATE_FIELDS,
+                           lambda r: float(r.get("create_time_ms") or 0) / 1000 or float(r.get("create_time") or 0),
+                           lambda r: r.get("id"))
 
 
 async def gate_sold_since(sym, since):
@@ -4651,13 +4647,21 @@ async def _hist_cache_load():
         pass
 
 
+HIST_KEEP = 200 * 86400  # окна старше не нужны ни статистике (40 дн.), ни /arb_data hist (до 180 дн.)
+
+
 async def _hist_cache_save():
     if not ctx.redis or not _hist_loaded["ok"]:
         return
+    old = time.time() - HIST_KEEP
+    for k in [k for k in _hist_cache if k.count("|") == 3 and float(k.rsplit("|", 1)[1]) < old]:
+        _hist_cache.pop(k, None)
+    raw = json.dumps(_hist_cache, separators=(",", ":"))
     try:
-        await ctx.redis("SET", "arb:hist", json.dumps(_hist_cache))
-    except Exception:
-        pass
+        await ctx.redis("SET", "arb:hist", raw)
+    except Exception as e:
+        # Раньше ошибка глоталась молча — и история каждый раз качалась заново, как в первый раз.
+        print(f"[arb] история сделок не сохранилась в Upstash ({len(raw) // 1024} КБ): {_err(e)}", flush=True)
 
 
 # ---------- загрузка истории ----------
@@ -4707,13 +4711,39 @@ async def _htx_window(symbol, t, end):
     return out
 
 
-async def mexc_trades(sym, since, until):
-    """Все исполнения по паре на MEXC за [since, until] (сек.), окнами по 7 дней."""
+WEEK = 7 * 86400
+_GATE_FIELDS = ("id", "create_time", "create_time_ms", "side", "amount", "price", "fee", "fee_currency")
+_MEXC_FIELDS = ("id", "orderId", "time", "qty", "quoteQty", "commission", "commissionAsset", "isBuyer")
+
+
+async def _windowed(prefix, sym, since, until, fetch, fields, ts, uid):
+    """История по паре окнами по 7 дней на общей сетке: прошедшие окна одинаковые от запуска к запуску,
+    поэтому закончившиеся запоминаем (как у HTX) и повторно не качаем. fetch(t, end) — одно окно;
+    ts(r) — время строки в сек., uid(r) — ключ для отсева повторов."""
     out, seen = [], set()
-    t = since
+    t = since - since % WEEK
     while t < until:
-        end = min(t + 7 * 86400, until)
-        start = int(t * 1000)
+        end = t + WEEK
+        key = f"{prefix}|{sym}|{int(t)}|{int(end)}"
+        _hist_progress["done"] += 1
+        rows = _hist_cache.get(key)
+        if rows is None:
+            rows = await fetch(t, end)
+            if end < time.time() - 600:  # окно закончилось — больше не изменится
+                _hist_cache[key] = [{k: r.get(k) for k in fields if k in r} for r in rows]
+        for r in rows:
+            k = uid(r)
+            if k not in seen and since <= ts(r) <= until:
+                seen.add(k)
+                out.append(r)
+        t = end
+    return out
+
+
+async def mexc_trades(sym, since, until):
+    """Все исполнения по паре на MEXC за [since, until] (сек.), окнами по 7 дней (прошедшие — из памяти)."""
+    async def fetch(t, end):
+        out, seen, start = [], set(), int(t * 1000)
         while True:
             rows = await _hist_req(mexc_req, "GET", "/api/v3/myTrades", {"symbol": sym, "startTime": start,
                                                                          "endTime": int(end * 1000), "limit": 100}) or []
@@ -4722,10 +4752,10 @@ async def mexc_trades(sym, since, until):
                 seen.add((r.get("id"), r.get("orderId")))
             out += new
             if len(rows) < 100 or not new:
-                break
+                return out
             start = max(int(r["time"]) for r in rows)  # та же мс могла не влезть — повторы отсеем
-        t = end
-    return out
+    return await _windowed("mexc", sym, since, until, fetch, _MEXC_FIELDS,
+                           lambda r: int(r.get("time") or 0) / 1000, lambda r: (r.get("id"), r.get("orderId")))
 
 
 _HTX_BAD_STATES = {"canceled", "reject", "wallet-reject", "repealed", "failed", "confirm-error", "orphan",
@@ -4872,10 +4902,10 @@ async def track_assets_loop():
         try:
             htx2asset = {cfg["htx_coin"].upper(): c.upper() for c, cfg in arb["coins"].items() if cfg.get("htx_coin")}
             found = {htx2asset.get(a, a) for a in await htx_recent_assets()}
-            known = arb.setdefault("stats_coins", {})
-            new = [a for a in found if a not in known and a not in STABLES]
+            known = arb.setdefault("stats_coins", {})  # монета → когда последний раз видели сделку
+            new = [a for a in found if a not in STABLES and (known.get(a) or 0) < time.time() - 86400]
             for a in new:
-                known[a] = None
+                known[a] = time.time()
             if new:
                 await save()
         except Exception as e:
@@ -5098,25 +5128,30 @@ async def cmd_stats(message: types.Message):
     for c, v in (gb or {}).items():
         c = str(c).upper().split("-")[0]
         balances[c] = balances.get(c, D(0)) + v
+    # Монеты — только те, где за период было движение: список автоарбитража, депозиты/выводы (в каждой
+    # сделке монета уходит с HTX и приходит на Gate) и сделки HTX за 48 ч. Раньше сюда шла каждая монета,
+    # что когда-либо встречалась (и пыль на балансах), — список только рос, и /arb_stats шёл всё дольше.
     known = arb.setdefault("stats_coins", {})
-    for k in [k for k in known if norm(k) != k.upper()]:
-        known.pop(k)  # тикер HTX у монеты с другим тикером на Gate — это та же монета
-    assets = {norm(c) for c in arb["coins"]} | {norm(c) for c in known}
-    assets |= {str(x["asset"]).upper().split("-")[0] for x in (gate_tr or [])} | set(balances) | {norm(c) for c in (recent or set())}
+    for k in [k for k, ts in known.items() if not ts or ts < since_all]:
+        known.pop(k)  # давно без сделок (или запомнено старой версией без времени) — не нужна
+    assets = {norm(c) for c in arb["coins"]} | {norm(c) for c in (recent or set())} | {norm(c) for c in known}
+    assets |= {str(x["asset"]).upper().split("-")[0] for x in (gate_tr or []) + (mexc_tr or [])}
     assets = {a for a in assets if a and a not in STABLES}
     htx_tr = await safe("HTX депозиты/выводы",
                         htx_transfers(since_all, sorted(asset2htx.get(a, a) for a in assets)))
+    # Вывод с HTX без депозита на Gate (монету продали на HTX, вывели в другое место) — тоже движение.
+    assets |= {norm(x["asset"]) for x in (htx_tr or []) if norm(x["asset"]) not in STABLES}
     transfers = []
     for x in (htx_tr or []) + (gate_tr or []) + (mexc_tr or []):
         x["asset"] = norm(x["asset"]) if x["ex"] == "HTX" else str(x["asset"]).upper().split("-")[0]
         transfers.append(x)
     assets |= {x["asset"] for x in transfers if x["asset"] not in STABLES}
     assets = sorted(a for a in assets if a)
-    for a in assets:
-        known.setdefault(a, None)
 
     step = 48 * 3600
-    _hist_progress.update(done=0, total=len(assets) * (int((now - (since_all - since_all % step)) // step) + 1))
+    per = (int((now - (since_all - since_all % step)) // step) + 1) \
+        + (int((now - (since_all - since_all % WEEK)) // WEEK) + 1) * (2 if old_mexc else 1)
+    _hist_progress.update(done=0, total=len(assets) * per)
 
     async def load(asset):
         hc = asset2htx.get(asset, asset)
@@ -5147,7 +5182,7 @@ async def cmd_stats(message: types.Message):
         while True:
             await asyncio.sleep(10)
             txt = (f"⏳ Собираю историю… монет: {len(assets)}, загружено {_hist_progress['done']} из "
-                   f"~{_hist_progress['total']} кусков истории HTX. Прошлые дни запоминаются — повторно быстро.")
+                   f"~{_hist_progress['total']} кусков истории HTX и Gate. Прошлые дни запоминаются — повторно быстро.")
             if txt != last:
                 last = txt
                 try:
@@ -5355,7 +5390,7 @@ async def add_coin(coin, cfg):
     отчёт: пара на HTX, сети, контракт, адресная книга. Общая для /arb_add и
     кнопки «В автоарбитраж» под сигналом сканера."""
     net, pct = cfg["net"], cfg["pct"]
-    arb.setdefault("stats_coins", {}).setdefault(coin, None)
+    arb.setdefault("stats_coins", {})[coin] = time.time()
     text = f"✅ <b>{coin}</b>: от {pct:g}% · {NET_TITLES[net]} · " + \
            (f"проба {cfg['probe']:g}$ → весь баланс" if cfg["probe"] else "сразу весь баланс")
     # Тикер пишется как на Gate (там продаём). Нет пары на Gate — не добавляем.
@@ -5448,7 +5483,7 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
     if not res["htx_withdraw_ok"] or not res["gate_deposit_ok"]:
         return head + "не беру — вывод HTX или депозит Gate в сети %s закрыт" % NET_TITLES[net]
     arb["coins"][coin] = cfg
-    arb.setdefault("stats_coins", {}).setdefault(coin, None)
+    arb.setdefault("stats_coins", {})[coin] = time.time()
     await save()
     return (head + "<b>взял в работу</b> — %s, покупаю при чистом спреде ≥ %s%%%s.\nРынок: %s" % (
         NET_TITLES[net], fmt(need), "" if not arb["dry_run"] else " (🧪 тестовый режим)", html.escape(why)))
