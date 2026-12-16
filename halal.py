@@ -38,9 +38,16 @@ def _mentions(text, ticker):
     return re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(ticker), _clean(text), re.I) is not None
 
 
-def parse_reply(text, ticker):
+def _same(coin, ticker, alt):
+    """Монета в ответе — наша: тикер или (для однобуквенных) полное название, по которому спрашивали."""
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", (x or "").lower())
+    return coin.strip().upper() == ticker.upper() or bool(alt and norm(coin) == norm(alt))
+
+
+def parse_reply(text, ticker, alt=None):
     """Разбор ответа: dict со status (haram/halal/unknown), ruling, link, source, coin, note.
-    mismatch=True — ответ про другую монету (запоздалый ответ на прошлый вопрос)."""
+    mismatch=True — ответ про другую монету (запоздалый ответ на прошлый вопрос).
+    alt — полное название, если спрашивали по нему (однобуквенный тикер бот не понимает)."""
     clean = _clean(text)
     fields = {}
     for line in clean.splitlines():
@@ -53,14 +60,14 @@ def parse_reply(text, ticker):
     res = {"ruling": ruling, "link": link.group(0) if link else "", "source": fields.get(_SOURCE_KEY, ""),
            "coin": coin, "note": ""}
     if not ruling and _NO_RULING.search(clean):
-        if not _mentions(clean, ticker):
+        if not _mentions(clean, ticker) and not (alt and _mentions(clean, alt)):
             res.update(status=UNKNOWN, note="ответ про другую монету", mismatch=True)
         else:
             res.update(status=UNKNOWN, note="фатвы пока нет", no_ruling=True)
     elif not ruling:
         snippet = re.sub(r"\s+", " ", clean).strip()[:120]
         res.update(status=UNKNOWN, note="в ответе нет вердикта: «%s»" % snippet)
-    elif coin and coin.strip().upper() != ticker.upper():
+    elif coin and not _same(coin, ticker, alt):
         res.update(status=UNKNOWN, note="ответ про другую монету (%s)" % coin, mismatch=True)
     elif "غير مباح" in ruling:  # раньше «مباح»: вторая фраза входит в первую
         res["status"] = HARAM
@@ -73,9 +80,9 @@ def parse_reply(text, ticker):
     return res
 
 
-def is_final(text, ticker):
+def is_final(text, ticker, alt=None):
     """Окончательный ответ именно про этот тикер (вердикт или «фатвы нет»)."""
-    r = parse_reply(text, ticker)
+    r = parse_reply(text, ticker, alt)
     return not r.get("mismatch") and (bool(r["ruling"]) or bool(r.get("no_ruling")))
 
 
@@ -87,6 +94,10 @@ class HalalChecker:
     def __init__(self, ub):
         self.ub = ub
         self.cache = {}  # ТИКЕР -> результат parse_reply + ts
+        # Полные названия монет (их заполняет сканер): на однобуквенный тикер («A») халяль-бот не отвечает —
+        # такие спрашиваем по названию («Vaulta»): сначала с Gate, потом с HTX.
+        self.names = {}
+        self.htx_names = {}
 
     def configured(self):
         return self.ub.is_configured()
@@ -122,15 +133,24 @@ class HalalChecker:
             return _unknown("юзербот не подключён")
         if self.ub.cooldown_left():
             return _unknown("Telegram просит подождать ещё %d с" % self.ub.cooldown_left())
+        alt = None
+        if len(ticker) == 1:
+            alt = self.names.get(ticker) or self.htx_names.get(ticker)
+            if not alt:
+                res = dict(_unknown("однобуквенный тикер халяль-бот не понимает, а полного названия нет"), ts=time.time())
+                self.cache[ticker] = res
+                return res
         try:
-            text, note = await self.ub.ask(BOT, ticker, lambda t: is_final(t, ticker), tag="HALAL",
+            text, note = await self.ub.ask(BOT, alt or ticker, lambda t: is_final(t, ticker, alt), tag="HALAL",
                                            skip_if=None if fresh else (lambda: self.cached(ticker) is not None))
             if text is None and note == userbot.SKIPPED:
                 return self.cached(ticker) or _unknown("проверка в очереди")  # пока ждали очереди, уже проверили
             if text is None:
                 res = dict(_unknown(note), transient=True)
             else:
-                res = parse_reply(text, ticker)
+                res = parse_reply(text, ticker, alt)
+                if alt:
+                    res["asked"] = alt  # спрашивали по названию
                 if res.get("mismatch"):
                     res = _unknown("бот ответил про другую монету")
             if res["status"] == UNKNOWN and res.get("note"):

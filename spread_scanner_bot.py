@@ -208,6 +208,7 @@ spreader_checker.names = gate_names
 htx_names = {}  # МОНЕТА → полное название на HTX («DKA» → «DKargo»): запасной вариант для @SpreaderApp
 htx_names_state = {"ts": 0.0}
 spreader_checker.htx_names = htx_names
+halal_checker.names, halal_checker.htx_names = gate_names, htx_names
 GATE_CONTRACTS_TTL = 30 * 60  # 30 мин.: контракты не меняются, но статус депозита/вывода — бывает
 
 debug_stats = {
