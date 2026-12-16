@@ -1733,7 +1733,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         # продажи больше доли спреда (/arb_markets pct). Иначе задрана одна биржа продажи — сигнал не шлём.
         market_line = ""
         if ub.is_configured():
-            spr = await spreader_checker.check(coin, ref=qs["bid"])
+            spr = await spreader_checker.check(coin, ref=qb["ask"])  # цена покупки, а не проверяемая цена продажи
             if spr["status"] == "ok":
                 ok_m, why_m = spreader.verdict(spr, qs["bid"], sp, None,
                                                float(arbitrage.arb.get("auto_median_share", 50)))

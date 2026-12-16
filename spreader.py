@@ -179,17 +179,14 @@ MAX_OPTIONS = 4
 
 
 def by_price(found, ref):
-    """found — [(название, текст карточки, медиана)]. Монета, чья медиана ближе всего к цене из сигнала,
-    если она в пределах PRICE_FIT. Иначе None."""
-    import math
-    best = None
-    for nm, t, med in found:
-        if not med or not ref:
-            continue
-        k = med / float(ref)
-        if PRICE_FIT[0] <= k <= PRICE_FIT[1] and (best is None or abs(math.log(k)) < best[0]):
-            best = (abs(math.log(k)), nm, t)
-    return (best[1], best[2]) if best else None
+    """found — [(название, текст карточки, медиана)]. Монета, чья медиана близка к цене покупки из сигнала
+    (в пределах PRICE_FIT). Если подходят две и больше — не угадываем (None): ошибиться тут значит
+    сверить цену не с той монетой."""
+    fit = [(nm, t) for nm, t, med in found
+           if med and ref and PRICE_FIT[0] <= med / float(ref) <= PRICE_FIT[1]]
+    if len({_norm(nm) for nm, _ in fit}) != 1:
+        return None  # ни одной или две разные монеты — не угадываем (дубли одной карточки — не помеха)
+    return fit[0]
 
 
 def is_final(text, ticker):

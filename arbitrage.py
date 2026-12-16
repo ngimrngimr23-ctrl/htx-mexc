@@ -534,7 +534,10 @@ def band_cap(hpair):
     return None
 
 
-async def htx_place(sym, order_type, amount, price=None):
+async def htx_place(sym, order_type, amount, price=None, client_id=None, out=None):
+    """out (dict) — сюда пишутся цена и client-order-id, с которыми ордер реально ушёл
+    (после прижатия к потолку HTX они другие)."""
+    out = {} if out is None else out
     body = {
         "account-id": str(await htx_account_id()),
         "symbol": sym.lower(),
@@ -542,8 +545,11 @@ async def htx_place(sym, order_type, amount, price=None):
         "amount": dstr(amount),
         "source": "spot-api",
     }
+    if client_id:
+        body["client-order-id"] = client_id  # по нему найдём ордер, если ответ на постановку не дошёл
     if price is not None:
         body["price"] = dstr(price)
+    out["price"], out["cid"] = (D(price) if price is not None else None), client_id
     try:
         return str(await htx_req("POST", "/v1/order/orders/place", body=body))
     except ExchangeError as e:
@@ -559,6 +565,10 @@ async def htx_place(sym, order_type, amount, price=None):
         if (m.group(1) == "higher" and limit >= D(price)) or (m.group(1) == "lower" and limit <= D(price)):
             raise
         body["price"] = dstr(limit)
+        out["price"] = limit
+        if client_id:
+            # Новый id: отклонённый ордер мог «занять» прежний client-order-id.
+            out["cid"] = body["client-order-id"] = client_id[:40] + "r"
         return str(await htx_req("POST", "/v1/order/orders/place", body=body))
 
 
@@ -3024,7 +3034,8 @@ async def engine_loop():
                             await note_once(f"res:{coin}", f"⚠️ <b>{coin}</b>: не удалось найти монету на HTX: "
                                                            f"{html.escape(_err(e))}", every=DAILY)
                 for c in list(arb.get("carry", {})):
-                    if c in arb["coins"] and c not in deals and not coin_paused(c):
+                    # По монете стоит заявка — купленное копим до её конца (или до вывода при спреде ≥ 7%).
+                    if c in arb["coins"] and c not in deals and not coin_paused(c) and c not in _amb_orders():
                         await flush_carry(c, arb["coins"][c])
                 for c in arb["coins"]:
                     if coin_paused(c):
@@ -3093,16 +3104,23 @@ async def engine_loop():
 # HTX не даёт купить дороже потолка (последняя цена + ~15%). Когда разрыв бид/аск большой, продавцы
 # выше потолка и ордер «купить сразу» исполняется на 0. Тогда ставим свою заявку на покупку первыми
 # среди покупателей — по самой высокой цене, при которой до Gate остаётся процент монеты (с комиссией
-# вывода) и HTX её примет. Купленное уходит в отложенные (carry): дальше обычный вывод и продажа.
+# вывода) и HTX её примет. Купленное уходит в отложенные (carry) и выводится, когда заявка закончилась
+# (или сразу, если спред купленного ≥ amb_fast_wd_pct) — дальше обычные вывод и продажа.
 #   * «пустые» монеты (разрыв бид/аск ≥ live_gap_pct) — заявки по amb_small_usd, до amb_small_max;
 #   * «живые» — на сумму, которую Gate купит с процентом монеты, до amb_live_max;
+#   * пока идёт покупка в сделке, новых заявок не ставим: деньги её;
 #   * деньги из заявок снимаем, только когда их не хватает живым продавцам или живой заявке,
 #     по которой идут исполнения (сначала маленькие, потом живые с меньшим спредом).
+# Учёт надёжный: у заявки свой client-order-id ещё до отправки (ответ HTX мог не дойти), а из учёта
+# она уходит, только когда HTX подтвердила, что заявка закрыта.
 
 AMB_ELIG_TTL = 600      # проверки монеты (сети, MEXC, медиана…) для заявки — раз в 10 мин.
+AMB_NEW_CHECKS = 2      # новых таких проверок за проход — не больше (они долгие, а стаканы стареют)
 AMB_REPRICE_SEC = 5     # поднимать цену заявки не чаще (снижать — сразу)
 AMB_SYNC_SEC = 3        # как часто смотреть исполнения заявок
 AMB_ACTIVE_SEC = 600    # живая заявка «исполняется», если исполнения были за это время
+AMB_BOOK_FRESH = 5      # стакан старше — заявку не ставим и не переставляем (и не снимаем из-за этого)
+AMB_PENDING_SEC = 60    # заявку, которую HTX так и не показала, через столько перестаём ждать
 _amb_elig = {}          # монета → (когда, можно ли, res монеты)
 _amb_state = {"sync": 0.0, "boot": False}
 
@@ -3116,6 +3134,11 @@ async def _amb_res(coin, cfg):
     if hit and time.time() - hit[0] < AMB_ELIG_TTL:
         return hit[2]
     return None
+
+
+def _amb_checked(coin):
+    hit = _amb_elig.get(coin)
+    return bool(hit and time.time() - hit[0] < AMB_ELIG_TTL)
 
 
 async def _amb_eligible(coin, cfg, plan, gbids):
@@ -3140,9 +3163,28 @@ def _gate_absorb_usd(gbids, price, pct):
     return sum((q for p, q in gbids if p >= lim), D(0)) * price
 
 
+def _without_my_bid(coin, hbids):
+    """Стакан покупателей HTX без нашей заявки: иначе «лучший покупатель» — мы сами."""
+    o = _amb_orders().get(coin)
+    if not o or o.get("pending"):
+        return hbids
+    # Вычитаем весь объём заявки, а не остаток: стакан снят раньше, чем мы узнали о свежих исполнениях,
+    # и «лишний» кусок на нашей цене — это ещё мы, а не чужой покупатель.
+    mp, mine = D(o["price"]), D(o["qty"])
+    out = []
+    for p, q in hbids:
+        if p == mp:
+            q = q - mine
+            if q <= 0:
+                continue
+        out.append((p, q))
+    return out
+
+
 async def _amb_plan(coin, cfg, b):
     """Где и на сколько ставить заявку по монете. None — не ставить."""
-    hasks, hbids, gbids, hpair = b["hasks"], b["hbids"], b["gbids"], b["hpair"]
+    hasks, gbids, hpair = b["hasks"], b["gbids"], b["hpair"]
+    hbids = _without_my_bid(coin, b["hbids"])
     if not hasks or not gbids:
         return None
     info = await htx_symbol(hpair)
@@ -3175,11 +3217,16 @@ async def _amb_plan(coin, cfg, b):
     if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
         return None
     return {"kind": "live" if live else "small", "price": price, "qty": qty, "usd": qty * price,
-            "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap)}
+            "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
+            "info": info, "fee_known": wd_fee is not None}
 
 
 def _amb_locked(o):
     return max(D(o["qty"]) - D(o["filled"]), D(0)) * D(o["price"])
+
+
+def amb_locked_total():
+    return sum((_amb_locked(o) for o in _amb_orders().values()), D(0))
 
 
 async def _amb_account(coin, o, filled, cash):
@@ -3190,7 +3237,7 @@ async def _amb_account(coin, o, filled, cash):
     o["filled"], o["cash"] = str(filled), str(cash)
     o["last_fill"] = time.time()
     if o.get("kind") == "live":
-        _amb_mark_active(coin)  # по живой монете идут исполнения — ей деньги в первую очередь
+        arb.setdefault("amb_active", {})[coin] = time.time()  # по живой монете идут исполнения — ей деньги первой
     c = arb.setdefault("carry", {}).setdefault(coin, {"qty": "0", "cost": "0"})
     c["qty"], c["cost"] = str(D(c["qty"]) + dq), str(D(c["cost"]) + dc)
     gb = (_books.get(coin) or {}).get("gbids")
@@ -3203,28 +3250,62 @@ async def _amb_account(coin, o, filled, cash):
         o["fast_wd"] = True  # спред большой — выводим сразу, не дожидаясь конца заявки
 
 
+def _amb_closed(coin, o):
+    """Заявка закрыта на HTX: убираем из учёта; купленное по ней — выводить при первой возможности."""
+    _amb_orders().pop(coin, None)
+    if D(o["filled"]) > 0:
+        _carry_tried[coin] = 0
+
+
 async def _amb_cancel(coin, why=""):
-    """Снимает заявку и учитывает, что по ней успело купиться."""
+    """Снимает заявку. Возвращает освобождённые $, только если HTX подтвердила закрытие; иначе заявка
+    остаётся в учёте (cancel_at) — её исполнения посчитаются, снятие повторится."""
     o = _amb_orders().get(coin)
     if not o:
         return D(0)
+    if o.get("pending"):
+        await _amb_resolve_pending(coin, o)
+        o = _amb_orders().get(coin)
+        if not o or o.get("pending"):
+            return D(0)
+    o["cancel_at"] = time.time()
+    o["cancel_why"] = why[:80]
     await htx_cancel(o["id"])
     try:
         st = await htx_wait_final(o["id"], timeout=6)
-        await _amb_account(coin, o, st["filled"], st["cash"])
     except Exception as e:
         print(f"[amb] {coin}: итог снятой заявки не узнал: {_err(e)}", flush=True)
+        return D(0)
+    await _amb_account(coin, o, st["filled"], st["cash"])
+    if st["state"] not in ("filled", "canceled", "partial-canceled"):
+        return D(0)  # HTX ещё не закрыла — следим дальше, снятие повторит синхронизация
     freed = _amb_locked(o)
-    _amb_orders().pop(coin, None)
-    if o.get("last_fill") or o.get("fast_wd"):
-        _carry_tried[coin] = 0  # купленное по заявке — выводим при первой возможности
+    _amb_closed(coin, o)
     _dl_add("fill", lambda: {"c": coin, "ev": "amb_cancel", "kind": o["kind"], "why": why[:80]})
     return freed
 
 
+async def _amb_resolve_pending(coin, o):
+    """Ответ HTX на постановку не дошёл: ищем заявку по нашему client-order-id."""
+    for cid in [o["cid"]] + ([o["cid2"]] if o.get("cid2") else []):
+        try:
+            r = await htx_req("GET", "/v1/order/orders/getClientOrder", {"clientOrderId": cid})
+        except Exception as e:
+            if _is_net_error(e) or not isinstance(e, ExchangeError):
+                return  # HTX не ответила — ничего не знаем, ждём дальше
+            r = None
+        if r and r.get("id"):
+            o["id"], o["pending"] = str(r["id"]), False
+            if r.get("price"):
+                o["price"] = str(D(str(r["price"])))
+            return
+    if time.time() - o["placed"] > AMB_PENDING_SEC:
+        _amb_orders().pop(coin, None)  # HTX её так и не показала — значит, не поставилась
+
+
 async def amb_release(need, keep=None):
     """Освобождает деньги из заявок, пока не наберётся need $: сначала маленькие, потом живые
-    с меньшим спредом. Возвращает, сколько освободили."""
+    с меньшим спредом. Считаются только подтверждённо закрытые. Возвращает, сколько освободили."""
     orders = _amb_orders()
     order = sorted((c for c in orders if c != keep),
                    key=lambda c: (orders[c]["kind"] == "live", orders[c].get("spread", 0)))
@@ -3244,6 +3325,9 @@ async def _amb_sync():
     if not orders or time.time() - _amb_state["sync"] < AMB_SYNC_SEC:
         return
     _amb_state["sync"] = time.time()
+    for coin, o in list(orders.items()):
+        if o.get("pending"):
+            await _amb_resolve_pending(coin, o)
     open_rows = None
     try:
         rows = await htx_req("GET", "/v1/order/openOrders", {
@@ -3251,8 +3335,9 @@ async def _amb_sync():
         open_rows = {str(r.get("id")): r for r in rows}
     except ExchangeError:
         open_rows = None
-    changed = False
     for coin, o in list(orders.items()):
+        if o.get("pending"):
+            continue
         if open_rows is not None and o["id"] in open_rows:
             r = open_rows[o["id"]]
             filled = D(str(r.get("filled-amount", r.get("field-amount")) or 0))
@@ -3262,18 +3347,54 @@ async def _amb_sync():
             st = await htx_order(o["id"])
             filled, cash = st["filled"], st["cash"]
             final = st["state"] in ("filled", "canceled", "partial-canceled")
-        before = o["filled"]
         await _amb_account(coin, o, filled, cash)
-        changed |= o["filled"] != before
         if final:
-            orders.pop(coin, None)
-            _carry_tried[coin] = 0
-            changed = True
+            _amb_closed(coin, o)
+        elif o.get("cancel_at") and time.time() - o["cancel_at"] > 10:
+            await _amb_cancel(coin, o.get("cancel_why") or "повтор снятия")  # прошлое снятие не подтвердилось
         elif o.get("fast_wd"):
             await _amb_cancel(coin, f"спред ≥ {arb.get('amb_fast_wd_pct', 7)}% — вывожу купленное сразу")
-            changed = True
-    if changed:
-        await save()
+    await save()
+
+
+async def _amb_place(coin, pl):
+    """Ставит заявку. Сначала запись с нашим client-order-id — ответ HTX может не дойти."""
+    cid = "amb" + uuid.uuid4().hex[:20]
+    now = time.time()
+    orders = _amb_orders()
+    orders[coin] = {"id": None, "cid": cid, "pending": True, "price": str(pl["price"]), "qty": str(pl["qty"]),
+                    "filled": "0", "cash": "0", "kind": pl["kind"], "spread": pl["spread"], "placed": now,
+                    "hpair": pl["hpair"]}
+    await save()
+    sent = {}
+    try:
+        oid = await htx_place(pl["hpair"], "buy-limit", pl["qty"], pl["price"], client_id=cid, out=sent)
+    except Exception as e:
+        o = orders.get(coin)
+        mine = o is not None and o.get("cid") == cid
+        if mine and sent.get("cid") and sent["cid"] != cid:
+            o["cid2"] = sent["cid"]  # был повтор по потолку HTX — ищем и по второму id
+        if isinstance(e, ExchangeError) and not _is_net_error(e):
+            if mine:
+                orders.pop(coin, None)  # биржа явно отказала — заявки нет
+            _amb_elig.pop(coin, None)
+            print(f"[amb] {coin}: заявку не поставил: {_err(e)}", flush=True)
+            return False
+        # Обрыв/таймаут/5xx: заявка могла встать — запись остаётся «pending», синхронизация найдёт её по cid.
+        print(f"[amb] {coin}: ответ на постановку заявки не пришёл ({_err(e)}) — проверю по client-order-id", flush=True)
+        return None
+    o = orders.get(coin)
+    if o is None or o.get("cid") != cid:
+        # Пока ждали ответ, запись сняли/заменили (деньги понадобились сделке) — ордер на бирже есть: снимаем.
+        print(f"[amb] {coin}: заявку {oid} убрали из учёта во время постановки — снимаю", flush=True)
+        await htx_cancel(oid)
+        return False
+    o["id"], o["pending"] = str(oid), False
+    if sent.get("price") is not None:
+        o["price"] = str(sent["price"])  # HTX могла прижать цену к своему потолку
+    _dl_add("fill", lambda: {"c": coin, "ev": "amb_place", "kind": pl["kind"], "price": float(D(o["price"])),
+                             "usd": float(pl["usd"]), "spread": pl["spread"], "gap": pl["gap"]})
+    return True
 
 
 async def ambush_pass():
@@ -3293,12 +3414,18 @@ async def ambush_pass():
             await save()
         return
     await _amb_sync()
+    buying = any(d.get("buying") for d in deals.values())  # идёт покупка в сделке — деньги её
     now = time.time()
-    plans = []
+    plans, seen = [], set()
     for coin, cfg in list(arb["coins"].items()):
         b = _books.get(coin)
-        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now or not b or now - b["t"] > 5:
+        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now:
             continue
+        if not b or now - b["t"] > AMB_BOOK_FRESH:
+            continue  # стакан устарел — решать по нему нельзя; стоящую заявку из-за этого не трогаем
+        if coin not in orders and _carry_tried.get(coin, 1) == 0 and coin in arb.get("carry", {}):
+            continue  # купленное прошлой заявкой сначала выводим (иначе вывод не начнётся), потом новая заявка
+        seen.add(coin)
         try:
             pl = await _amb_plan(coin, cfg, b)
         except Exception:
@@ -3306,37 +3433,57 @@ async def ambush_pass():
         if pl:
             plans.append((coin, cfg, pl))
     pick = lambda kind, n: sorted((x for x in plans if x[2]["kind"] == kind), key=lambda x: -x[2]["spread"])[:n]
-    chosen = {}
+    chosen, new_checks = {}, 0
     for coin, cfg, pl in pick("live", int(arb.get("amb_live_max", 4))) + pick("small", int(arb.get("amb_small_max", 6))):
-        fresh = await _amb_res(coin, cfg) is None
+        if not _amb_checked(coin):
+            if new_checks >= AMB_NEW_CHECKS:
+                if coin in orders and pl["price"] >= D(orders[coin]["price"]):
+                    seen.discard(coin)  # проверим на следующем проходе — пока не трогаем (ниже — снимаем сразу)
+                continue
+            new_checks += 1
         if not await _amb_eligible(coin, cfg, pl, _books[coin]["gbids"]):
             continue
-        if fresh:  # цену считали без комиссии вывода (её узнали только сейчас) — пересчитываем
+        if not pl["fee_known"]:  # цену считали без комиссии вывода (её узнали только сейчас) — пересчитываем
             pl = await _amb_plan(coin, cfg, _books[coin])
             if not pl:
                 continue
         chosen[coin] = (cfg, pl)
-    changed = False
     for coin in list(orders):
-        if coin not in chosen:
+        # Снимаем то, что по свежему стакану больше не подходит, и всё по монетам в сделке / на паузе.
+        if coin not in chosen and (coin in seen or coin in deals or coin not in arb["coins"]
+                                   or coin_paused(coin) or _gone.get(coin, 0) > now):
             await _amb_cancel(coin, "условия заявки больше не выполняются")
-            changed = True
     free = None
     for coin, (cfg, pl) in sorted(chosen.items(), key=lambda x: (x[1][1]["kind"] != "live", -x[1][1]["spread"])):
+        if time.time() - _books[coin]["t"] > AMB_BOOK_FRESH:
+            continue  # пока шли проверки, стакан устарел
         o = orders.get(coin)
+        active = pl["kind"] == "live" and now - (arb.setdefault("amb_active", {}).get(coin) or 0) < AMB_ACTIVE_SEC
         if o:
+            if o.get("pending") or o.get("cancel_at"):
+                continue
             cur = D(o["price"])
-            if pl["price"] < cur or (pl["price"] > cur and now - o["placed"] >= AMB_REPRICE_SEC):
-                await _amb_cancel(coin, "переставляю по новой цене")
-                changed = True
+            if pl["price"] < cur:
+                await _amb_cancel(coin, "Gate подешевел — переставляю ниже")  # процент по старой цене не держится
+                if buying:
+                    continue
+            elif buying:
+                continue
+            elif pl["price"] > cur and now - o["placed"] >= AMB_REPRICE_SEC:
+                await _amb_cancel(coin, "переставляю выше")
+            elif active and _amb_locked(o) < pl["usd"] * D("0.8"):
+                await _amb_cancel(coin, "по живой монете идут исполнения — ставлю на большую сумму")
             else:
                 continue
+            if coin in orders:
+                continue  # снятие ещё не подтвердилось — поставим, когда закроется
+        elif buying:
+            continue
         if free is None:
             free = (await htx_balance("usdt"))[0] * D("0.995")
         need = pl["usd"]
-        info = await htx_symbol(pl["hpair"])
+        info = pl["info"]
         if free < need:
-            active = pl["kind"] == "live" and now - (arb.setdefault("amb_active", {}).get(coin) or 0) < AMB_ACTIVE_SEC
             if active:
                 free += await amb_release(need - free, keep=coin)
             if free < need:
@@ -3348,29 +3495,9 @@ async def ambush_pass():
                     continue
                 pl = dict(pl, qty=qty, usd=qty * pl["price"])
                 need = pl["usd"]
-        try:
-            oid = await htx_place(pl["hpair"], "buy-limit", pl["qty"], pl["price"])
-        except ExchangeError as e:
-            _amb_elig.pop(coin, None)
-            print(f"[amb] {coin}: заявку не поставил: {_err(e)}", flush=True)
-            continue
-        price = pl["price"]
-        cap = exact_cap(pl["hpair"])
-        if cap is not None and cap < price:
-            price = round_down(cap, info["tick"])  # HTX прижал цену к своему потолку
-        orders[coin] = {"id": oid, "price": str(price), "qty": str(pl["qty"]), "filled": "0", "cash": "0",
-                        "kind": pl["kind"], "spread": pl["spread"], "placed": now, "hpair": pl["hpair"]}
-        free -= need
-        changed = True
-        _dl_add("fill", lambda: {"c": coin, "ev": "amb_place", "kind": pl["kind"], "price": float(price),
-                                 "usd": float(pl["usd"]), "spread": pl["spread"], "gap": pl["gap"]})
-    if changed:
-        await save()
-
-
-def _amb_mark_active(coin):
-    arb.setdefault("amb_active", {})[coin] = time.time()
-
+        if await _amb_place(coin, pl) is not False:
+            free -= need  # поставлена или, может быть, поставлена (ответ не дошёл) — деньги считаем занятыми
+    await save()
 
 def should_preempt(buyer, opp):
     """Отдать деньги другой монете: покупатель сейчас ничего не выкупает (ждёт
@@ -3522,6 +3649,8 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         try:
             _, need, _ = plan_buy(opp["asks"], opp["max_price"], D(10) ** 9,
                                   opp["bids"] if arb.get("book_depth", True) else None, opp["pct"])
+            if cfg.get("probe"):
+                need = min(need, D(str(cfg["probe"])))  # проба купит не больше суммы пробы
             free0 = (await htx_balance("usdt"))[0] * D("0.995")
             if free0 < need:
                 await amb_release(need - free0)
@@ -3760,7 +3889,8 @@ async def buy_step(d):
     free_usdt, _ = await htx_balance("usdt")
     o = d["order"]
     locked = (D(o["amount"]) - D(o["filled"])) * D(o["price"]) if o else D(0)
-    budget = (free_usdt + locked) * D("0.995")
+    # Деньги в наших заявках (ambush) — тоже бюджет сделки: появятся продавцы — заявки снимем.
+    budget = (free_usdt + locked + amb_locked_total()) * D("0.995")
     if d["probe_left"] is not None:
         budget = min(budget, D(d["probe_left"]))
 
@@ -3797,6 +3927,8 @@ async def buy_step(d):
         await _cancel_order(d)
         if _amb_orders():
             _, need, _ = plan_buy(hasks, max_price, D(10) ** 9, gbids if arb.get("book_depth", True) else None, pct)
+            if d["probe_left"] is not None:
+                need = min(need, D(d["probe_left"]))  # проба купит не больше остатка пробы
             free0, _ = await htx_balance("usdt")
             if free0 * D("0.995") < need:
                 await amb_release(need - free0 * D("0.995"))
@@ -5824,7 +5956,7 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
     if net_spread is None or D(str(net_spread)) < need:
         return head + "не беру — чистый спред %s ниже порога %s%% (/arb_auto)" % (
             "неизвестен" if net_spread is None else "%.2f%%" % net_spread, fmt(need))
-    sp = await ctx.spreader.check(coin, ref=float(gate_bid)) if getattr(ctx, "spreader", None) else {"status": "unknown",
+    sp = await ctx.spreader.check(coin, ref=float(htx_ask)) if getattr(ctx, "spreader", None) else {"status": "unknown",
                                                                                "note": "юзербот не настроен"}
     if sp["status"] != "ok":
         return head + "не беру — цены по рынку не получил (%s)" % html.escape(sp.get("note") or "")
@@ -5861,11 +5993,18 @@ def auto_cleanup():
     return gone
 
 
+def _buy_ref(opp):
+    """Цена покупки на HTX для выбора монеты в Spreader: лучший продавец, иначе Gate минус спред."""
+    if opp.get("asks"):
+        return float(opp["asks"][0][0])
+    return float(opp["gate_bid"]) / (1 + float(opp.get("spread") or 0) / 100)
+
+
 async def median_check(coin, opp):
     """Сверка с медианой цены по рынку (@SpreaderApp): медиана не ниже Gate больше доли спреда. (ok, почему нет)."""
     if not getattr(ctx, "spreader", None) or not ctx.spreader.ub.ready:
         return False, "юзербот не подключён — медиану рынка не проверить"
-    sp = await ctx.spreader.check(coin, ref=float(opp["gate_bid"]))
+    sp = await ctx.spreader.check(coin, ref=_buy_ref(opp))  # цена покупки на HTX, не проверяемая Gate
     if sp["status"] != "ok":
         return False, "цены по рынку не получил (%s)" % sp.get("note")
     return spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), None,
@@ -5879,7 +6018,7 @@ async def auto_recheck(coin, cfg, opp):
         return False, "нет свежего вердикта «халяль»"
     if not getattr(ctx, "spreader", None):
         return False, "юзербот не настроен — цены по рынку не проверить"
-    sp = await ctx.spreader.check(coin, ref=float(opp["gate_bid"]))
+    sp = await ctx.spreader.check(coin, ref=_buy_ref(opp))  # цена покупки на HTX, не проверяемая Gate
     if sp["status"] != "ok":
         return False, "цены по рынку не получил (%s)" % sp.get("note")
     ok, why = spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), arb.get("auto_markets") or None,
