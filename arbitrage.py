@@ -312,6 +312,17 @@ def D(x):
     return Decimal(str(x))
 
 
+def clamp_qty(info, qty, price, side="buy"):
+    """Количество под лимиты HTX на один ордер: не больше max монет и max суммы (остальное — следующим ордером)."""
+    mq = info.get("max_buy_qty" if side == "buy" else "max_sell_qty")
+    if mq:
+        qty = min(qty, mq)
+    mv = info.get("max_value")
+    if mv and price and price > 0:
+        qty = min(qty, mv / D(str(price)))
+    return round_down(qty, info["step"])
+
+
 def step_of(decimals):
     return Decimal(1).scaleb(-int(decimals))
 
@@ -453,6 +464,10 @@ async def htx_symbol(sym):
                 "step": step_of(row["ap"]),
                 "min_value": D(row.get("minov") or 1),
                 "min_qty": D(row.get("lominoa") or row.get("minoa") or 0),
+                # Больше этого HTX не примет в одном лимитном ордере (MOVR: 606 шт., «order-limitorder-amount-max-error»).
+                "max_buy_qty": D(str(row.get("lomaxba") or row.get("lomaxoa") or row.get("maxoa") or 0)) or None,
+                "max_sell_qty": D(str(row.get("lomaxsa") or row.get("lomaxoa") or row.get("maxoa") or 0)) or None,
+                "max_value": D(str(row.get("maxov") or 0)) or None,
             }
     except Exception:
         info = None
@@ -466,6 +481,9 @@ async def htx_symbol(sym):
             "step": step_of(row["amount-precision"]),
             "min_value": D(row.get("min-order-value") or 1),
             "min_qty": D(row.get("limit-order-min-order-amt") or row.get("min-order-amt") or 0),
+            "max_buy_qty": D(str(row.get("limit-order-max-buy-amt") or row.get("limit-order-max-order-amt") or 0)) or None,
+            "max_sell_qty": D(str(row.get("limit-order-max-sell-amt") or row.get("limit-order-max-order-amt") or 0)) or None,
+            "max_value": D(str(row.get("max-order-value") or 0)) or None,
         }
     _htx_sym_cache[sym] = info
     return info
@@ -2895,7 +2913,7 @@ class _WhyNot(dict):
 
 
 why_not = _WhyNot()
-_INFO_KEYS = ("addr1", "carrymsg", "dealerr", "auth")  # это не отказ по монете, а пояснение
+_INFO_KEYS = ("addr1", "carrymsg", "dealerr", "auth", "forceok", "forceerr")  # это не отказ по монете, а пояснение
 
 
 def _html_to_text(t):
@@ -3262,7 +3280,7 @@ async def _amb_plan(coin, cfg, b):
                                            info["min_value"], need_q, D(carry["qty"]) if carry else D(0))
         if tradable:
             return None
-    qty = round_down(usd / price, step)
+    qty = clamp_qty(info, round_down(usd / price, step), price)  # больше лимита HTX на ордер не поставить
     if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
         return None
     return {"kind": "live" if live else "small", "price": price, "qty": qty, "usd": qty * price,
@@ -3457,6 +3475,9 @@ async def _amb_place(coin, pl):
                 orders.pop(coin, None)  # биржа явно отказала — заявки нет
             _amb_elig.pop(coin, None)
             print(f"[amb] {coin}: заявку не поставил: {_err(e)}", flush=True)
+            if _forced(arb["coins"].get(coin)):
+                await note_once(f"forceerr:{coin}", f"⚠️ <b>{coin}</b> ⚡: HTX не принял заявку на покупку — "
+                                                    f"<code>{html.escape(_err(e))}</code>", every=600)
             return False
         # Обрыв/таймаут/5xx: заявка могла встать — запись остаётся «pending», синхронизация найдёт её по cid.
         print(f"[amb] {coin}: ответ на постановку заявки не пришёл ({_err(e)}) — проверю по client-order-id", flush=True)
@@ -3470,6 +3491,10 @@ async def _amb_place(coin, pl):
     o["id"], o["pending"] = str(oid), False
     if sent.get("price") is not None:
         o["price"] = str(sent["price"])  # HTX могла прижать цену к своему потолку
+    if _forced(arb["coins"].get(coin)):
+        await note_once(f"forceok:{coin}", f"⚡ <b>{coin}</b>: заявка на покупку на HTX — {fmt(D(o['qty']))} шт. по "
+                                           f"{fmt(D(o['price']))} (~{fmt(D(o['qty']) * D(o['price']))}$), первой в "
+                                           f"покупателях. Купленное выведу и продам на Gate.", every=600)
     _dl_add("fill", lambda: {"c": coin, "ev": "amb_place", "kind": pl["kind"], "price": float(D(o["price"])),
                              "usd": float(pl["usd"]), "spread": pl["spread"], "gap": pl["gap"]})
     return True
@@ -4168,7 +4193,7 @@ async def buy_step(d):
             await _idle(d, "продавцов по цене, выгодной с учётом комиссии вывода, нет")
             return
         price = min(cap, round_up(last, tick)) if (last is not None and arb.get("book_depth", True)) else cap
-        qty = round_down(qty, info["step"])
+        qty = clamp_qty(info, round_down(qty, info["step"]), price)  # лимит HTX на ордер; остальное — следующим
         if qty > 0 and qty >= info["min_qty"] and qty * price >= info["min_value"]:
             d["ioc"] = "pending"
             d["ioc_cid"], d["ioc_cid2"], d["ioc_at"] = "ioc" + uuid.uuid4().hex[:20], None, time.time()
@@ -4205,7 +4230,12 @@ async def buy_step(d):
                                             for p_ in datalog.DEPTH_LEVELS],
                                      "gd": [round(datalog.depth_usd(gbids, gbids[0][0], p_, "bid"), 2)
                                             for p_ in datalog.DEPTH_LEVELS]})
-            d["idle_since"] = None
+            if st["filled"] > 0:
+                d["idle_since"] = None
+            else:
+                # Ордер исполнился на 0 (продавцы ушли / потолок HTX) — это не покупка: таймер «нет продавцов»
+                # не сбрасываем, иначе сделка «покупает» бесконечно и держит все остальные монеты и заявки.
+                await _idle(d, "ордер «купить сразу» исполняется на 0")
             return
 
     # 2) Продавцов по цене с нужным % нет — ничего в стакан не ставим, ждём их.
@@ -4878,6 +4908,7 @@ async def run_rescue(r):
                 if qty <= 0 or qty * price < info["min_value"]:
                     await notify(f"✅ <b>{mcoin}</b>: на HTX больше нечего продавать.")
                     return
+                qty = clamp_qty(info, qty, price, side="sell")  # лимит HTX на ордер; остаток — следующим
                 r["order_id"] = await htx_place(sym, "sell-limit", qty, price)
                 r["price"] = str(price)
                 await save()
