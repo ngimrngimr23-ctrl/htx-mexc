@@ -119,6 +119,12 @@ NET_ALIASES = {
     "trx": {"TRX", "TRON", "TRC20"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
+# Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
+# EVM-интерфейс её не видит, перевод — в родном формате Theta (комиссия 0.3 TFUEL).
+THETA_TOKEN = "theta:THETA"
+THETA_CHAIN_ID = 361
+THETA_RPC = os.environ.get("THETA_RPC", "https://theta-bridge-rpc.thetatoken.org/rpc")
+THETA_FEE_WEI = 3 * 10 ** 17  # 0.3 TFUEL — комиссия перевода в сети Theta
 
 
 def register_net(name, rpc_url, native, aliases):
@@ -2079,6 +2085,91 @@ async def aptos_send_usdt(to, amount):
     raise ExchangeError(f"Aptos: транзакция {txh} не подтвердилась за 2 минуты")
 
 
+def is_theta_net(net):
+    return (arb.get("networks", {}).get(net) or {}).get("chain_id") == THETA_CHAIN_ID
+
+
+def theta_native(net, coin):
+    """THETA в сети Theta — родная монета (не EVM-токен)."""
+    return is_theta_net(net) and str(coin).upper() == "THETA"
+
+
+async def theta_rpc(method, params):
+    body = {"jsonrpc": "2.0", "method": method, "params": [params], "id": 1}
+    async with http().post(THETA_RPC, json=body, timeout=aiohttp.ClientTimeout(total=20)) as r:
+        data = await r.json(content_type=None)
+    if data.get("error"):
+        raise ExchangeError(f"Theta {method}: {data['error'].get('message') or data['error']}")
+    return data.get("result") or {}
+
+
+async def theta_account(address):
+    """(theta_wei, tfuel_wei, sequence) аккаунта в сети Theta; аккаунта ещё нет — нули."""
+    try:
+        r = await theta_rpc("theta.GetAccount", {"address": address})
+    except ExchangeError as e:
+        if "not found" in str(e).lower():
+            return 0, 0, 0
+        raise
+    c = r.get("coins") or {}
+    return int(c.get("thetawei") or 0), int(c.get("tfuelwei") or 0), int(r.get("sequence") or 0)
+
+
+def _theta_send_tx(sender, to, theta_wei, sequence, sig):
+    """Тело SendTx Theta (RLP): [комиссия, [вход], [выход]]; монеты — [THETA wei, TFUEL wei]."""
+    return [[0, THETA_FEE_WEI],
+            [[bytes.fromhex(sender[2:]), [theta_wei, THETA_FEE_WEI], sequence, sig]],
+            [[bytes.fromhex(to[2:]), [theta_wei, 0]]]]
+
+
+def theta_sign_send(acct, to, theta_wei, sequence, chain="mainnet"):
+    """Подписанный перевод THETA (hex для theta.BroadcastRawTransaction) и его хэш.
+    Подписывается «пустая» Ethereum-транзакция, у которой в поле данных — сама транзакция Theta
+    (так Theta совместима с кошельками Ethereum): keccak(rlp([0,0,0,0x00…,0, sign_bytes])), подпись r|s|v, v=0/1.
+    Формат сверен с настоящим переводом THETA с кошелька бота (тот же хэш и адрес из подписи)."""
+    import rlp
+    from eth_utils import keccak
+    from eth_keys import keys as eth_keys
+    sender = acct.address.lower()
+    sign_bytes = rlp.encode(chain.encode()) + rlp.encode(2) + rlp.encode(
+        _theta_send_tx(sender, to.lower(), theta_wei, sequence, b""))
+    h = keccak(rlp.encode([0, 0, 0, b"\x00" * 20, 0, sign_bytes]))
+    sig = eth_keys.PrivateKey(bytes(acct.key)).sign_msg_hash(h)
+    sig_b = sig.r.to_bytes(32, "big") + sig.s.to_bytes(32, "big") + bytes([sig.v])
+    raw = rlp.encode(2) + rlp.encode(_theta_send_tx(sender, to.lower(), theta_wei, sequence, sig_b))
+    return raw.hex(), "0x" + keccak(raw).hex()
+
+
+_theta_lock = asyncio.Lock()
+
+
+async def theta_send_all(net, to):
+    """Пересылает всю THETA с кошелька бота на to. Комиссия — 0.3 TFUEL с того же кошелька.
+    Возвращает (tx_hash, отправлено THETA wei)."""
+    from eth_utils import is_address
+    if not is_address(to):
+        raise ExchangeError(f"Theta: адрес получателя не похож на адрес Theta: {to}")
+    acct = evm_account(net)
+    async with _theta_lock:
+        theta_wei, tfuel_wei, seq = await theta_account(acct.address)
+        if theta_wei <= 0:
+            raise ExchangeError("Theta: на кошельке нет THETA для пересылки")
+        if tfuel_wei < THETA_FEE_WEI:
+            raise ExchangeError(f"Theta: на кошельке {acct.address} нет 0.3 TFUEL на комиссию перевода — пополни TFUEL")
+        raw, tx_hash = theta_sign_send(acct, to, theta_wei, seq + 1)
+        await theta_rpc("theta.BroadcastRawTransactionAsync", {"tx_bytes": raw})
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            await asyncio.sleep(4)
+            try:
+                st = await theta_rpc("theta.GetTransaction", {"hash": tx_hash})
+            except ExchangeError:
+                continue
+            if st.get("status") == "finalized":
+                return tx_hash, theta_wei
+        raise ExchangeError(f"Theta: перевод {tx_hash} не подтвердился за 5 мин — проверь в эксплорере")
+
+
 def wallet_address(net):
     if net == "sol":
         return sol_keys()[2]
@@ -2092,6 +2183,8 @@ def wallet_address(net):
 
 
 async def wallet_balance(net, token):
+    if token == THETA_TOKEN:
+        return (await theta_account(evm_account(net).address))[0]
     if net == "sol":
         return await sol_balance(token)
     if net == "trx":
@@ -2104,6 +2197,8 @@ async def wallet_balance(net, token):
 
 
 async def wallet_decimals(net, token):
+    if token == THETA_TOKEN:
+        return 18
     if net == "sol":
         return await sol_decimals(token)
     if net == "trx":
@@ -2116,6 +2211,8 @@ async def wallet_decimals(net, token):
 
 
 async def wallet_send_all(net, token, to, memo=None):
+    if token == THETA_TOKEN:
+        return await theta_send_all(net, to)
     if net == "sol":
         return await sol_send_all(token, to)
     if net == "trx":
@@ -2470,7 +2567,7 @@ async def resolve_coin(coin, cfg):
     mx = mx[0]
 
     token = None
-    if coin.upper() != NATIVE_COIN[net]:
+    if coin.upper() != NATIVE_COIN[net] and not theta_native(net, coin):
         token = mx["contract"]
         if not token:
             raise ExchangeError(f"Gate не отдал контракт {coin} в сети {NET_TITLES[net]}")
@@ -2550,6 +2647,8 @@ async def resolve_coin(coin, cfg):
         contract_status = "native"
         if net == "sui":
             token = SUI_NATIVE_TYPE
+        elif theta_native(net, coin):
+            token = THETA_TOKEN  # родная THETA сети Theta: баланс и перевод — через ноду Theta
 
     return {
         "htx_ticker": hc,
@@ -3841,6 +3940,17 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                             f"{address_book_hint(res['htx_ticker'], res['htx_chain'], addr)}\n"
                                             f"Проверить: /arb_htx {res['htx_ticker']} (раздел 4)",
                             every=DAILY)
+            return False
+    if not arb["dry_run"] and res.get("token") == THETA_TOKEN:
+        # Купленное нужно будет переслать с кошелька на Gate — без TFUEL на комиссию монеты застрянут.
+        try:
+            tfuel = (await theta_account(wallet_address(cfg["net"])))[1]
+        except Exception:
+            tfuel = None
+        if tfuel is not None and tfuel < THETA_FEE_WEI * 2:
+            await note_once(f"thetagas:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но на кошельке бота "
+                                                f"<code>{wallet_address(cfg['net'])}</code> в сети Theta меньше 0.6 TFUEL — "
+                                                f"нечем заплатить за пересылку на Gate. Пополни TFUEL.", every=DAILY)
             return False
     if not arb["dry_run"] and not contract_confirmed(cfg, res):
         await note_once(f"unconf:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но контракт не сверен.\n"
