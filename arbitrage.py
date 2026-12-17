@@ -1655,7 +1655,7 @@ SOLANA_PRIVATE_KEY = os.environ.get("SOLANA_PRIVATE_KEY")
 SOL_SYSTEM = "11111111111111111111111111111111"
 SOL_TOKEN = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 SOL_TOKEN22 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
-SOL_ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWrXEJz1n4vcpVmS"
+SOL_ATA = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
 SOL_FEE_RESERVE = 3_000_000  # лампорты, оставляем на кошельке SOL под комиссии/ренту
 
 
@@ -1844,9 +1844,20 @@ async def sol_send_all(mint, to):
             (prog, [(src, False, True), (mint, False, False), (dest, False, True), (addr, True, False)],
              bytes([12]) + amount.to_bytes(8, "little") + bytes([dec])),
         ]
-    tx = sol_build_tx(addr, ix, bh, sol_sign)
-    sig = await sol_rpc("sendTransaction", [base64.b64encode(tx).decode(),
-                                            {"encoding": "base64", "preflightCommitment": "confirmed"}])
+    for attempt in range(4):
+        tx = sol_build_tx(addr, ix, bh, sol_sign)
+        try:
+            sig = await sol_rpc("sendTransaction", [base64.b64encode(tx).decode(),
+                                                    {"encoding": "base64", "preflightCommitment": "confirmed"}])
+            break
+        except ExchangeError as e:
+            # Публичная нода иногда ещё не знает только что выданный blockhash (балансировщик
+            # отдаёт запросы разным узлам). Транзакция отвергнута на симуляции — ничего не ушло,
+            # безопасно повторить со свежим blockhash.
+            if "BlockhashNotFound" not in str(e) or attempt == 3:
+                raise
+            await asyncio.sleep(2)
+            bh = (await sol_rpc("getLatestBlockhash", [{"commitment": "confirmed"}]))["value"]["blockhash"]
     deadline = time.time() + 120
     while time.time() < deadline:
         await asyncio.sleep(3)
