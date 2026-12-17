@@ -3141,21 +3141,33 @@ def _in_rescue(coin, cfg):
     return any(r.get("coin") == hc for r in rescues)
 
 
+def _forced(cfg):
+    """Идёт окно «⚡ Всё равно отработать» по монете."""
+    return bool(cfg) and (cfg.get("force_until") or 0) > time.time() and bool(cfg.get("force_pct"))
+
+
+def _elig_key(coin, cfg):
+    # В окне ⚡ проверки другие (процент с кнопки, без сверки с медианой) — и кэш свой.
+    return coin + "!f" if _forced(cfg) else coin
+
+
 async def _amb_res(coin, cfg):
-    hit = _amb_elig.get(coin)
-    if hit and time.time() - hit[0] < AMB_ELIG_TTL:
-        return hit[2]
+    for k in (_elig_key(coin, cfg), coin, coin + "!f"):
+        hit = _amb_elig.get(k)
+        if hit and time.time() - hit[0] < AMB_ELIG_TTL and hit[2]:
+            return hit[2]
     return None
 
 
-def _amb_checked(coin):
-    hit = _amb_elig.get(coin)
+def _amb_checked(coin, cfg=None):
+    hit = _amb_elig.get(_elig_key(coin, cfg))
     return bool(hit and time.time() - hit[0] < AMB_ELIG_TTL)
 
 
 async def _amb_eligible(coin, cfg, plan, gbids):
     """Те же проверки, что перед покупкой (сети, вывод/депозит, адрес, контракт, MEXC, медиана), раз в 10 мин."""
-    hit = _amb_elig.get(coin)
+    key = _elig_key(coin, cfg)
+    hit = _amb_elig.get(key)
     if hit and time.time() - hit[0] < AMB_ELIG_TTL:
         return hit[1]
     opp = {"gate_bid": plan["gate_bid"], "max_price": plan["price"], "asks": [(plan["price"], D(10) ** 9)],
@@ -3165,7 +3177,7 @@ async def _amb_eligible(coin, cfg, plan, gbids):
         res = await resolve_coin(coin, cfg) if ok else None
     except Exception:
         ok, res = False, None
-    _amb_elig[coin] = (time.time(), bool(ok), res)
+    _amb_elig[key] = (time.time(), bool(ok), res)
     return bool(ok)
 
 
@@ -3211,10 +3223,16 @@ async def _amb_plan(coin, cfg, b):
     wd_fee = res["htx_fee"] if res else None
     cap = band_cap(hpair)
     usd = D(str(arb.get("amb_small_usd", 45)))
+    ref = gate_bid
+    if _forced(cfg):
+        # ⚡: процент с кнопки считается до MEXC (там дешевле, чем на Gate) — цену заявки берём от MEXC.
+        mb = _mexc_bid(coin, gate_bid)
+        if mb is not None:
+            ref = min(gate_bid, mb)
     price = None
     for _ in range(3):  # цена зависит от суммы (комиссия вывода), сумма у живых — от цены
         extra = fee_extra_pct(wd_fee, gate_bid, usd) if wd_fee is not None else D(0)
-        price = round_down(gate_bid / (1 + (pct + extra) / 100), tick)
+        price = round_down(ref / (1 + (pct + extra) / 100), tick)
         if cap is not None:
             price = min(price, round_down(cap, tick))
         if price <= 0:
@@ -3239,6 +3257,18 @@ async def _amb_plan(coin, cfg, b):
     return {"kind": "live" if live else "small", "price": price, "qty": qty, "usd": qty * price,
             "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
             "info": info, "fee_known": wd_fee is not None}
+
+
+def _mexc_bid(coin, gate_bid):
+    """Лучший покупатель на MEXC из свежей сверки (≤ 5 с), если стакан там живой и монета та же."""
+    hit = _mexc_xcheck.get(coin)
+    if not hit or time.time() - hit[0] > 5 or not hit[1] or not hit[2]:
+        return None
+    mb, ma = hit[1], hit[2]
+    mid = (mb + ma) / 2
+    if (ma - mb) / mid > D("0.05") or not (D("0.67") < D(str(gate_bid)) / mid < D("1.5")):
+        return None
+    return mb
 
 
 def _outbid(coin, cur):
@@ -3437,7 +3467,9 @@ async def _amb_place(coin, pl):
 async def ambush_pass():
     """Раз за проход движка: учесть исполнения, решить, где стоять, переставить/снять/поставить."""
     orders = _amb_orders()
-    on = arb["enabled"] and arb.get("ambush_on") and not arb["dry_run"] and store["loaded"]
+    forced = {c for c, cfg in arb["coins"].items() if _forced(cfg)}  # ⚡ — заявки и при выключенных заявках
+    amb_on = bool(arb.get("ambush_on"))
+    on = arb["enabled"] and (amb_on or forced) and not arb["dry_run"] and store["loaded"]
     if not _amb_state["boot"] and store["loaded"]:
         # После перезапуска заявки могли простоять без присмотра — снимаем и ставим заново по свежим ценам.
         _amb_state["boot"] = True
@@ -3462,6 +3494,15 @@ async def ambush_pass():
             continue  # стакан устарел — решать по нему нельзя; стоящую заявку из-за этого не трогаем
         if coin not in orders and _carry_tried.get(coin, 1) == 0 and coin in arb.get("carry", {}):
             continue  # купленное прошлой заявкой сначала выводим (иначе вывод не начнётся), потом новая заявка
+        if not amb_on and coin not in forced:
+            continue
+        if coin in forced:
+            # Освежаем цену MEXC (кэш 5 с) — от неё считается цена заявки ⚡.
+            try:
+                await mexc_cross_check(coin, b["gbids"][0][0], b["hasks"][0][0] if b["hasks"] else b["gbids"][0][0],
+                                       coin_pct(cfg))
+            except Exception:
+                pass
         seen.add(coin)
         try:
             pl = await _amb_plan(coin, cfg, b)
@@ -3477,8 +3518,10 @@ async def ambush_pass():
         rest = sorted((x for x in plans if x[2]["kind"] == kind and x[0] not in orders), key=lambda x: -x[2]["spread"])
         return (mine + rest)[:n]
     chosen, new_checks = {}, 0
-    for coin, cfg, pl in pick("live", int(arb.get("amb_live_max", 4))) + pick("small", int(arb.get("amb_small_max", 6))):
-        if not _amb_checked(coin):
+    first = [x for x in plans if x[0] in forced]  # ⚡ — вне лимитов и первыми
+    plans = [x for x in plans if x[0] not in forced]
+    for coin, cfg, pl in first + pick("live", int(arb.get("amb_live_max", 4))) + pick("small", int(arb.get("amb_small_max", 6))):
+        if not _amb_checked(coin, cfg):
             if new_checks >= AMB_NEW_CHECKS:
                 if coin in orders and pl["price"] >= D(orders[coin]["price"]):
                     seen.discard(coin)  # проверим на следующем проходе — пока не трогаем (ниже — снимаем сразу)
@@ -3495,14 +3538,17 @@ async def ambush_pass():
         # Снимаем то, что по свежему стакану больше не подходит, и всё по монетам в сделке / на паузе.
         if coin not in chosen and (coin in seen or coin in deals or coin not in arb["coins"]
                                    or coin_paused(coin) or _gone.get(coin, 0) > now
+                                   or (not amb_on and coin not in forced)
                                    or _in_rescue(coin, arb["coins"][coin])):
             await _amb_cancel(coin, "условия заявки больше не выполняются")
     free = None
-    for coin, (cfg, pl) in sorted(chosen.items(), key=lambda x: (x[1][1]["kind"] != "live", -x[1][1]["spread"])):
+    for coin, (cfg, pl) in sorted(chosen.items(), key=lambda x: (x[0] not in forced, x[1][1]["kind"] != "live",
+                                                                 -x[1][1]["spread"])):
         if time.time() - _books[coin]["t"] > AMB_BOOK_FRESH:
             continue  # пока шли проверки, стакан устарел
         o = orders.get(coin)
-        active = pl["kind"] == "live" and now - (arb.setdefault("amb_active", {}).get(coin) or 0) < AMB_ACTIVE_SEC
+        active = coin in forced or (pl["kind"] == "live"
+                                    and now - (arb.setdefault("amb_active", {}).get(coin) or 0) < AMB_ACTIVE_SEC)
         if o:
             if o.get("pending") or o.get("cancel_at"):
                 continue
@@ -3709,12 +3755,13 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=every,
                         kb=kb)
         return False
+    forced_now = _forced(cfg)  # ⚡ нажата: «дорого только на Gate» ты видел и принял — сверку с медианой не делаем
     if cfg.get("auto"):
-        ok, why = await auto_recheck(coin, cfg, opp)
+        ok, why = await auto_recheck(coin, cfg, opp, market=not forced_now)
         if not ok:
             why_not[coin] = (time.time(), f"автоарбитраж: {why}")
             return False
-    elif getattr(ctx, "spreader", None) and ctx.spreader.ub.is_configured():
+    elif not forced_now and getattr(ctx, "spreader", None) and ctx.spreader.ub.is_configured():
         # Сверка с медианой цены по рынку — у всех монет (если юзербот настроен): Gate не задрана в одиночку.
         ok, why = await median_check(coin, opp)
         if not ok:
@@ -6151,11 +6198,14 @@ async def median_check(coin, opp):
                             float(arb.get("auto_median_share", 50)))
 
 
-async def auto_recheck(coin, cfg, opp):
-    """Перед покупкой монеты из автоарбитража: всё ещё халяль и рынок подтверждает цену. (ok, почему нет)."""
+async def auto_recheck(coin, cfg, opp, market=True):
+    """Перед покупкой монеты из автоарбитража: всё ещё халяль и рынок подтверждает цену. (ok, почему нет).
+    market=False — только халяль (окно ⚡)."""
     hv = ctx.halal.cached(coin) if getattr(ctx, "halal", None) else None
     if not hv or hv.get("status") != "halal":
         return False, "нет свежего вердикта «халяль»"
+    if not market:
+        return True, ""
     if not getattr(ctx, "spreader", None):
         return False, "юзербот не настроен — цены по рынку не проверить"
     sp = await ctx.spreader.check(coin, ref=_buy_ref(opp))  # цена покупки на HTX, не проверяемая Gate
@@ -6260,8 +6310,9 @@ async def cb_force(callback: types.CallbackQuery):
         return
     cfg["force_until"], cfg["force_pct"] = time.time() + FORCE_SEC, pct
     await save()
-    await _alert(callback, f"⚡ {coin}: одна сделка в ближайшие {FORCE_SEC // 60} мин. — покупаю, пока после комиссии "
-                           f"вывода остаётся от {pct:g}% (вместо {cfg['pct']:g}%). Остальные проверки — как обычно.")
+    await _alert(callback, f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю от {pct:g}% после комиссии вывода (вместо "
+                           f"{cfg['pct']:g}%): продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. "
+                           f"Сверку с медианой рынка пропускаю.")
 
 
 async def _alert(callback, text):
