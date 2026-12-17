@@ -78,6 +78,7 @@ RPC_URLS = {
     "eth": os.environ.get("ETH_RPC_URL") or "https://ethereum-rpc.publicnode.com",
     "bsc": os.environ.get("BSC_RPC_URL") or "https://bsc-dataseed.bnbchain.org",
     "monad": os.environ.get("MONAD_RPC_URL") or "https://rpc.monad.xyz",
+    "base": os.environ.get("BASE_RPC_URL") or "https://mainnet.base.org",
     "sui": os.environ.get("SUI_RPC_URL") or "https://fullnode.mainnet.sui.io:443",
     "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
     "egld": os.environ.get("EGLD_GATEWAY_URL") or "https://gateway.multiversx.com",
@@ -94,6 +95,7 @@ RPC_SPARES = {
     "eth": ["https://eth.drpc.org", "https://eth-mainnet.public.blastapi.io", "https://ethereum-rpc.publicnode.com"],
     "bsc": ["https://bsc-dataseed1.defibit.io", "https://bsc.drpc.org", "https://bsc-rpc.publicnode.com",
             "https://bsc-dataseed.bnbchain.org"],
+    "base": ["https://base-rpc.publicnode.com", "https://base.drpc.org", "https://mainnet.base.org"],
     "sol": ["https://api.mainnet.solana.com", "https://solana-rpc.publicnode.com",
             "https://api.mainnet-beta.solana.com"],
 }
@@ -107,18 +109,19 @@ RPC_SPARES_BY_CHAIN = {
 # Ответы ноды, после которых стоит спросить запасную: лимит запросов или «эта нода такое не отдаёт».
 _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal token|archive|api key|"
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
-NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
+NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "base": "Base", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
               "ultima": "Ultima"}
-NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
+NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "base": "ETH", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
                "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima")
+BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
     "eth": {"ERC20", "ETH", "ETHEREUM"},
     "bsc": {"BEP20", "BSC", "BNB SMART CHAIN", "BNBSMARTCHAIN", "BSC20"},
     "monad": {"MONAD", "MON"},
+    "base": {"BASE"},
     "sui": {"SUI"},
     "atom": {"ATOM", "COSMOS", "COSMOSHUB"},
     "sol": {"SOL", "SOLANA", "SPL"},
@@ -143,7 +146,14 @@ def register_net(name, rpc_url, native, aliases):
     RPC_URLS[name] = rpc_url
     NET_TITLES[name] = name.upper()
     NATIVE_COIN[name] = native.upper()
-    NET_ALIASES[name] = {a.upper() for a in aliases} | {name.upper()}
+    NET_ALIASES[name] = _own_aliases(name, aliases)
+
+
+def _own_aliases(name, aliases):
+    """Названия своей сети без слов, которые принадлежат встроенным сетям: у Arbitrum, Scroll, Taiko, Base
+    в реестре «сеть» и «газ» = ETH — с ними Ethereum (ERC20) на биржах считался бы этой же сетью."""
+    taken = set().union(*(NET_ALIASES[b] for b in BUILTIN_NETS if b != name and b in NET_ALIASES))
+    return {a.upper() for a in aliases if a and a.upper() not in taken} | {name.upper()}
 
 
 def unregister_net(name):
@@ -5643,7 +5653,7 @@ async def run_rescue(r):
 # Каждую ноду проверяем: отвечает ли, та ли сеть (chain id), высота блока, пинг.
 
 CHAINLIST_URL = "https://chainid.network/chains.json"
-EVM_CHAIN_IDS = {"eth": 1, "bsc": 56, "monad": 143}
+EVM_CHAIN_IDS = {"eth": 1, "bsc": 56, "monad": 143, "base": 8453}
 _chainlist = {"ts": 0.0, "data": []}
 
 
@@ -5789,7 +5799,9 @@ async def discover_network(query, coin=None):
     name = re.sub(r"[^a-z0-9]", "", str(chain.get("name", q)).lower()) if picked else q
     if name in NET_TITLES:
         name = re.sub(r"[^a-z0-9_]", "", str(chain.get("shortName", name)).lower())
-    aliases = sorted({a.upper() for a in (q, chain.get("chain"), chain.get("shortName"), native) if a})
+    if name in BUILTIN_NETS:
+        raise ExchangeError(f"сеть {NET_TITLES[name]} уже встроена в бота — добавлять не нужно")
+    aliases = sorted(_own_aliases(name, [q, chain.get("chain"), chain.get("shortName"), native]))
     RPC_URLS[name] = good[0]["url"]
     # Сверка с биржей: та ли это сеть, где живёт монета.
     if coin:
