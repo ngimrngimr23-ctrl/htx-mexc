@@ -3523,7 +3523,8 @@ def should_preempt(buyer, opp):
 
 
 _mexc_xcheck = {}
-_mexc_spread = {}  # монета → последний спред HTX ask → MEXC bid, %  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
+_mexc_spread = {}
+FORCE_NOTE_MIN_PCT = D("0.5")  # отказ из-за MEXC с чистым спредом от стольких % — шлём с паузой сигналов, не раз в сутки  # монета → последний спред HTX ask → MEXC bid, %  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
 
 
 async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
@@ -3619,17 +3620,22 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     ok, why = await mexc_cross_check(coin, opp["gate_bid"], opp["asks"][0][0], coin_pct(cfg))
     if not ok:
         # Кнопка: одна сделка при проценте, который есть до MEXC, за вычетом комиссии вывода (чистыми).
-        kb = None
+        kb, every = None, DAILY
         try:
             to_mexc = _mexc_spread.get(coin)
             if to_mexc is not None:
                 free = (await htx_balance("usdt"))[0] + amb_locked_total()
                 carry = arb.get("carry", {}).get(coin)
                 have = free * D("0.995") + (D(carry["cost"]) if carry else 0)
-                kb = _force_kb(coin, to_mexc - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have))
+                net = to_mexc - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
+                kb = _force_kb(coin, net)
+                if net >= FORCE_NOTE_MIN_PCT:
+                    # Реальный спред (до MEXC, чистыми) есть, хоть и ниже порога монеты, — шлём как обычные
+                    # сигналы (пауза /cd), а не раз в сутки: кнопкой можно отработать.
+                    every = ctx.signal_cooldown() if getattr(ctx, "signal_cooldown", None) else 600
         except Exception:
             kb = None
-        await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=DAILY,
+        await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=every,
                         kb=kb)
         return False
     if cfg.get("auto"):

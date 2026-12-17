@@ -2417,6 +2417,7 @@ async def main():
         settings["chat_id"] = chat_id
         schedule_save()
 
+    arbitrage.ctx.signal_cooldown = lambda: max(60, int(settings["cooldown_min"]) * 60)  # пауза /cd для повторов
     arbitrage.setup(
         bot,
         session_getter=lambda: http_session,
