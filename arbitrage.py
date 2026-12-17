@@ -80,6 +80,7 @@ RPC_URLS = {
     "monad": os.environ.get("MONAD_RPC_URL") or "https://rpc.monad.xyz",
     "sui": os.environ.get("SUI_RPC_URL") or "https://fullnode.mainnet.sui.io:443",
     "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
+    "egld": os.environ.get("EGLD_GATEWAY_URL") or "https://gateway.multiversx.com",
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
@@ -105,10 +106,10 @@ RPC_SPARES_BY_CHAIN = {
 _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal token|archive|api key|"
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
-              "sol": "Solana", "trx": "Tron", "waves": "Waves"}
+              "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves")
+               "waves": "WAVES", "egld": "EGLD"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves", "egld")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -120,6 +121,7 @@ NET_ALIASES = {
     "sol": {"SOL", "SOLANA", "SPL"},
     "trx": {"TRX", "TRON", "TRC20"},
     "waves": {"WAVES"},
+    "egld": {"EGLD", "MULTIVERSX", "ELROND"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -2288,7 +2290,103 @@ async def waves_send_all(to):
         raise ExchangeError(f"Waves: перевод {tx_id} не подтвердился за 5 мин — проверь в wavesexplorer.com")
 
 
+# ---------- MultiversX (EGLD) ----------
+# Ключ ed25519 (не EVM): EGLD_PRIVATE_KEY (hex, 32 байта или 64 — секрет+публичный), а если не задан —
+# детерминированно из EVM-ключа бота (sha256 с меткой), так кошелёк всегда восстановим из того же ключа.
+# Адрес erd1… = bech32 публичного ключа. Перевод: JSON с полями строго в порядке nonce, value, receiver,
+# sender, gasPrice, gasLimit, chainID, version (options = 0 не пишется), подпись ed25519 этих байт.
+# Сверено: подпись настоящего перевода EGLD проверяется ровно по этим байтам; шлюз mainnet принимает
+# подпись бота (отказ только «insufficient funds» у пустого кошелька, испорченная — «invalid signature»).
+EGLD_PRIVATE_KEY = os.environ.get("EGLD_PRIVATE_KEY", "")
+EGLD_GAS_LIMIT = 50000
+_egld_keys = None
+
+
+def egld_keys():
+    """(приватный ключ ed25519, публичный ключ bytes, адрес erd1…)."""
+    global _egld_keys
+    if _egld_keys is None:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives import serialization
+        raw = EGLD_PRIVATE_KEY.strip()
+        if raw:
+            b = bytes.fromhex(raw[2:] if raw.startswith("0x") else raw)
+            seed = b[:32]
+        else:
+            evm = (EVM_PRIVATE_KEY or "").strip()
+            if not evm:
+                raise ExchangeError("не задан EVM_PRIVATE_KEY (или EGLD_PRIVATE_KEY) для MultiversX")
+            seed = hashlib.sha256(b"htx-mexc egld v1:" + bytes.fromhex(evm[2:] if evm.startswith("0x") else evm)).digest()
+        priv = Ed25519PrivateKey.from_private_bytes(seed)
+        pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        _egld_keys = (priv, pub, _bech32_encode("erd", pub))
+    return _egld_keys
+
+
+def egld_check_address(addr):
+    try:
+        hrp, data = bech32_decode(str(addr).strip())
+    except (ValueError, IndexError):
+        hrp, data = "", b""
+    if hrp != "erd" or len(data) != 32:
+        raise ExchangeError(f"MultiversX: это не адрес erd1…: {addr}")
+    return str(addr).strip().lower()
+
+
+async def egld_gw(path, body=None):
+    url = RPC_URLS["egld"] + path
+    kw = {"headers": HTX_HEADERS, "timeout": TIMEOUT}
+    async with (http().post(url, json=body, **kw) if body is not None else http().get(url, **kw)) as r:
+        data = await r.json(content_type=None)
+    if not isinstance(data, dict) or data.get("error"):
+        raise ExchangeError(f"MultiversX {path}: {(data or {}).get('error') if isinstance(data, dict) else data}")
+    return data.get("data") or {}
+
+
+async def egld_account(addr):
+    """(баланс в 10^-18 EGLD, nonce)."""
+    a = (await egld_gw(f"/address/{addr}")).get("account") or {}
+    return int(a.get("balance") or 0), int(a.get("nonce") or 0)
+
+
+_egld_lock = asyncio.Lock()
+
+
+async def egld_send_all(to):
+    """Пересылает весь EGLD кошелька бота на to (за вычетом комиссии сети). (хэш, отправлено)."""
+    to = egld_check_address(to)
+    priv, _, me = egld_keys()
+    async with _egld_lock:
+        cfg = (await egld_gw("/network/config")).get("config") or {}
+        gas_price = int(cfg.get("erd_min_gas_price") or 10 ** 9)
+        chain = str(cfg.get("erd_chain_id") or "1")
+        bal, nonce = await egld_account(me)
+        amount = bal - EGLD_GAS_LIMIT * gas_price
+        if amount <= 0:
+            raise ExchangeError(f"MultiversX: на кошельке {me} нет EGLD для пересылки")
+        tx = {"nonce": nonce, "value": str(amount), "receiver": to, "sender": me, "gasPrice": gas_price,
+              "gasLimit": EGLD_GAS_LIMIT, "chainID": chain, "version": 2}
+        tx["signature"] = priv.sign(json.dumps(tx, separators=(",", ":")).encode()).hex()
+        tx_hash = (await egld_gw("/transaction/send", tx)).get("txHash")
+        if not tx_hash:
+            raise ExchangeError("MultiversX: шлюз не вернул хэш перевода")
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            await asyncio.sleep(6)
+            try:
+                st = (await egld_gw(f"/transaction/{tx_hash}/status")).get("status")
+            except ExchangeError:
+                continue
+            if st == "success":
+                return tx_hash, amount
+            if st in ("fail", "invalid"):
+                raise ExchangeError(f"MultiversX: перевод {tx_hash} не прошёл ({st})")
+        raise ExchangeError(f"MultiversX: перевод {tx_hash} не подтвердился за 5 мин — проверь в explorer.multiversx.com")
+
+
 def wallet_address(net):
+    if net == "egld":
+        return egld_keys()[2]
     if net == "waves":
         return eth_to_waves(evm_account("waves").address)
     if net == "sol":
@@ -2307,6 +2405,8 @@ async def wallet_balance(net, token):
         return (await theta_account(evm_account(net).address))[0]
     if net == "waves":
         return await waves_balance(wallet_address("waves"))
+    if net == "egld":
+        return (await egld_account(wallet_address("egld")))[0]
     if net == "sol":
         return await sol_balance(token)
     if net == "trx":
@@ -2323,6 +2423,8 @@ async def wallet_decimals(net, token):
         return 18
     if net == "waves":
         return 8
+    if net == "egld":
+        return 18
     if net == "sol":
         return await sol_decimals(token)
     if net == "trx":
@@ -2341,6 +2443,10 @@ async def wallet_send_all(net, token, to, memo=None):
         if memo:
             raise ExchangeError("Waves: Gate требует memo — эта сеть в боте memo не передаёт")
         return await waves_send_all(to)
+    if net == "egld":
+        if memo:
+            raise ExchangeError("MultiversX: Gate требует memo — эта сеть в боте memo не передаёт")
+        return await egld_send_all(to)
     if net == "sol":
         return await sol_send_all(token, to)
     if net == "trx":
@@ -5462,6 +5568,7 @@ def _keys_text():
             f"👛 Solana: {_safe_addr('sol')}\n"
             f"👛 Tron: {_safe_addr('trx')}\n"
             f"👛 Waves (тот же EVM-ключ, адрес 3P…): {_safe_addr('waves')}\n"
+            f"👛 MultiversX (EGLD): {_safe_addr('egld')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
