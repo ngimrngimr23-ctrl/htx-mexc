@@ -4888,6 +4888,10 @@ async def discover_network(query, coin=None):
         raise ExchangeError(f"сеть «{q}» не нашлась в реестре EVM-сетей")
     cid = chain.get("chainId")
     native = str((chain.get("nativeCurrency") or {}).get("symbol") or "").upper()
+    if not evm_rpc_candidates(chain):
+        raise ExchangeError(f"сеть {chain.get('name')} в реестре есть, но публичных нод у неё там нет ни одной — "
+                            f"подключиться не к чему. Если знаешь адрес EVM-ноды: "
+                            f"/arb_net add {q} https://адрес-ноды {str((chain.get('nativeCurrency') or {}).get('symbol') or '').upper()}")
     probes = await asyncio.gather(*[probe_evm(u, cid) for u in evm_rpc_candidates(chain)[:12]])
     good = [p for p in probes if p["ok"]]
     top = max((p["block"] for p in good), default=0)
