@@ -209,7 +209,8 @@ arb = {
     "amb_small_usd": 45.0,
     "amb_small_max": 6,
     "amb_live_max": 4,
-    "amb_live_usd": 200.0,  # «живая» заявка (и ⚡) — не больше стольких $ (/arb_set liveusd 200)
+    "amb_live_usd": 200.0,
+    "mexc_check": False,    # сверка с MEXC перед покупкой — выключена, хватает медианы рынка (/arb_set mexc on|off)  # «живая» заявка (и ⚡) — не больше стольких $ (/arb_set liveusd 200)
     "live_gap_pct": 15.0,
     "band_pct": 15.0,
     "amb_fast_wd_pct": 7.0,
@@ -3089,7 +3090,10 @@ async def engine_loop():
                         continue
                     _chk_fail.pop(coin, None)
                     if opp:
+                        _opp_since.setdefault(coin, now)  # с какого момента спред держится непрерывно
                         found.append((opp["spread"], coin, cfg, opp))
+                    else:
+                        _opp_since.pop(coin, None)
                 # Первой — монета, где больше всего можно заработать в $ (сколько купить в пределах процента,
                 # не больше денег, × спред), а не с самым большим %: 7% на 0.47$ — это 3 цента.
                 try:
@@ -3688,10 +3692,21 @@ def _sellers_tradable(asks, ref_bid, base_pct, gbids, cap, min_value, need_qty, 
     return (cost > 0 and cost >= min_value and have_q + qty * D("0.997") >= need_qty), qty, cost
 
 
+_opp_since = {}  # монета → с какого момента у неё непрерывно есть спред (для «держится N сек», как /ss у сигналов)
+
+
+def _stable_enough(coin):
+    """Спред держится не меньше /ss секунд — как у сигналов сканера (иначе — мелькнул и пропал, не пишем)."""
+    need = ctx.signal_stable() if getattr(ctx, "signal_stable", None) else 0
+    return need <= 0 or time.time() - _opp_since.get(coin, time.time()) >= need
+
+
 async def _refusal_note(key, coin, opp, res, ref, text):
     """Отказ «дорого только на Gate» с реальным спредом к рынку (ref — цена MEXC / медиана): кнопка
     «⚡ Всё равно отработать» на этот спред за вычетом комиссии вывода. Реальный спред чистыми от 0.5% —
     сообщение как обычный сигнал (пауза /cd), меньше — раз в сутки."""
+    if not _stable_enough(coin):
+        return  # спред держится меньше /ss секунд — такой сигнал сканер тоже не прислал бы
     kb, every = None, DAILY
     try:
         ask = D(str(opp["asks"][0][0]))
@@ -3835,7 +3850,7 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     # ⚡ нажата: реальный спред (к медиане / MEXC) ты видел в сообщении и согласился — сверки с рынком
     # больше не делаем, покупаем. Сверка — только до сообщения.
     forced_now = _forced(cfg)
-    if not forced_now:
+    if not forced_now and arb.get("mexc_check"):  # сверка с MEXC выключена: хватает медианы рынка (/arb_set mexc on)
         ok, why = await mexc_cross_check(coin, opp["gate_bid"], opp["asks"][0][0], coin_pct(cfg))
         if not ok:
             mb = _mexc_bid(coin, opp["gate_bid"])
@@ -6968,6 +6983,11 @@ async def cmd_set(message: types.Message, command: CommandObject):
                 return
         await save()
         await message.answer(_sweep_text(), parse_mode="HTML")
+        return
+    if len(args) == 2 and args[0].lower() == "mexc" and args[1].lower() in ("on", "off"):
+        arb["mexc_check"] = args[1].lower() == "on"
+        await save()
+        await message.answer(f"✅ Сверка с MEXC перед покупкой: {'включена' if arb['mexc_check'] else 'выключена (только медиана рынка)'}")
         return
     if len(args) == 2 and args[0].lower() == "depth" and args[1].lower() in ("on", "off"):
         arb["book_depth"] = args[1].lower() == "on"

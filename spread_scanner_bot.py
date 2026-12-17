@@ -2418,6 +2418,7 @@ async def main():
         schedule_save()
 
     arbitrage.ctx.signal_cooldown = lambda: max(60, int(settings["cooldown_min"]) * 60)  # пауза /cd для повторов
+    arbitrage.ctx.signal_stable = lambda: float(settings["spread_stable_sec"] or 0)  # /ss: спред держится N сек
     arbitrage.setup(
         bot,
         session_getter=lambda: http_session,
