@@ -3276,8 +3276,10 @@ async def _amb_plan(coin, cfg, b):
         # возьмёт, поэтому ставим заявку: она заберёт пылинку и встанет первой в покупателях на нормальную сумму.
         need_q = (D(res.get("htx_min_withdraw") or 0) + D(res.get("htx_fee") or 0)) if res else D(0)
         carry = arb.get("carry", {}).get(coin)
-        tradable, _, _ = _sellers_tradable(hasks, gate_bid / (1 + pct / 100), gbids, pct, exact_cap(hpair),
-                                           info["min_value"], need_q, D(carry["qty"]) if carry else D(0))
+        tradable, _, _ = _sellers_tradable(hasks, gate_bid * _ref_ratio(cfg), pct, gbids, exact_cap(hpair),
+                                           info["min_value"], need_q, D(carry["qty"]) if carry else D(0),
+                                           fee=wd_fee, carry_cost=D(carry["cost"]) if carry else D(0),
+                                           bank=await _bank())
         if tradable:
             return None
     qty = clamp_qty(info, round_down(usd / price, step), price)  # больше лимита HTX на ордер не поставить
@@ -3661,13 +3663,26 @@ async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
     return True, None
 
 
-def _sellers_tradable(asks, max_price, gbids, pct, cap, min_value, need_qty, have_q=D(0)):
-    """Хватает ли продавцов HTX в пределах цены на настоящую покупку: не меньше минимальной суммы ордера
-    HTX и не меньше одного вывода (минимум + комиссия). Общая проверка для сделки и заявки: что сделка
-    считает «мало продавцов», то заявка считает «продавцов нет» — и ставится."""
+def _sellers_tradable(asks, ref_bid, base_pct, gbids, cap, min_value, need_qty, have_q=D(0),
+                      fee=None, carry_cost=D(0), bank=D(10) ** 9):
+    """Хватает ли продавцов HTX на настоящую покупку — РОВНО по правилам покупки в сделке (buy_step):
+    цена с процентом монеты И комиссией вывода, размазанной на реальную покупку (+ отложенное), не больше
+    денег; не меньше минимальной суммы ордера HTX и одного вывода (минимум + комиссия). Общая проверка для
+    старта сделки и для заявки: что сделка считает «мало продавцов», то заявка — «продавцов нет» и ставится.
+    Иначе сделка стартует, минуту ничего не находит, тихо кончается и стартует снова (PRO, DKA)."""
     if cap is not None:
         asks = [(p_, q_) for p_, q_ in asks if p_ <= cap]  # выше потолка HTX купить не даст
-    qty, cost, _ = plan_buy(asks, max_price, D(10) ** 9, gbids if arb.get("book_depth", True) else None, pct)
+    cap_pct, qty, cost = D(base_pct), D(0), D(0)
+    for _ in range(5):
+        maxp = ref_bid / (1 + cap_pct / 100)
+        qty, cost, _ = plan_buy(asks, maxp, bank, gbids if arb.get("book_depth", True) else None, cap_pct)
+        need_pct = D(base_pct) + (fee_extra_pct(D(fee), gbids[0][0], carry_cost + cost)
+                                  if fee and carry_cost + cost > 0 else D(0))
+        if need_pct <= cap_pct + D("0.0001"):
+            break
+        cap_pct = need_pct
+    else:
+        qty, cost = D(0), D(0)
     return (cost > 0 and cost >= min_value and have_q + qty * D("0.997") >= need_qty), qty, cost
 
 
@@ -3715,6 +3730,20 @@ def _profit_est(opp, bank):
         return D(0)
 
 
+_bank_cache = {"t": 0.0, "v": D(0)}
+
+
+async def _bank():
+    """Деньги на покупку: свободные USDT на HTX + стоящие в наших заявках (кэш 10 с)."""
+    if time.time() - _bank_cache["t"] > 10:
+        try:
+            _bank_cache["v"] = ((await htx_balance("usdt"))[0] + amb_locked_total()) * D("0.995")
+            _bank_cache["t"] = time.time()
+        except Exception:
+            return _bank_cache["v"] or D(10) ** 9
+    return _bank_cache["v"]
+
+
 async def _sellers_enough(coin, cfg, opp, res):
     """Продавцов в пределах процента хватает хотя бы на один вывод с HTX (минимум вывода + комиссия) —
     то же условие, что у покупки в сделке. Иначе сделка начнётся, минуту прождёт и кончится ни с чем,
@@ -3726,8 +3755,13 @@ async def _sellers_enough(coin, cfg, opp, res):
         min_value = (await htx_symbol(hsym(coin, cfg)))["min_value"]  # меньше HTX ордер не примет
     except Exception:
         min_value = D(0)
-    ok, qty, cost = _sellers_tradable(opp["asks"], opp["max_price"], opp["bids"], opp["pct"],
-                                      exact_cap(hsym(coin, cfg)), min_value, need, have_q)
+    bank = await _bank()
+    if cfg.get("probe"):
+        bank = min(bank, D(str(cfg["probe"])))  # проба купит не больше суммы пробы
+    ok, qty, cost = _sellers_tradable(opp["asks"], D(str(opp["gate_bid"])) * _ref_ratio(cfg), coin_pct(cfg),
+                                      opp["bids"], exact_cap(hsym(coin, cfg)), min_value, need, have_q,
+                                      fee=res.get("htx_fee"), carry_cost=D(carry["cost"]) if carry else D(0),
+                                      bank=bank)
     if ok:
         return True
     why_not[coin] = (time.time(), f"продавцов по нужной цене мало: {fmt(qty)} шт. на {fmt(cost)}$, а вывести с HTX "
@@ -4352,6 +4386,8 @@ async def _take_carry(d):
 async def _stop_buying(d, why):
     await _cancel_order(d)
     d["buying"] = False
+    if _dd(d, "bought_qty") <= 0:
+        why_not[d["coin"]] = (time.time(), f"сделка закончилась без покупки: {why}")  # видно в /arb
     if _dd(d, "unw_qty") > 0:
         try:
             await _absorb_htx_rest(d)
