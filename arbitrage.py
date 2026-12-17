@@ -209,6 +209,7 @@ arb = {
     "amb_small_usd": 45.0,
     "amb_small_max": 6,
     "amb_live_max": 4,
+    "amb_live_usd": 200.0,  # «живая» заявка (и ⚡) — не больше стольких $ (/arb_set liveusd 200)
     "live_gap_pct": 15.0,
     "band_pct": 15.0,
     "amb_fast_wd_pct": 7.0,
@@ -3267,7 +3268,8 @@ async def _amb_plan(coin, cfg, b):
         if price <= 0:
             return None
         if live:
-            usd = _gate_absorb_usd(gbids, price, pct)
+            # Сколько Gate купит с процентом, но не больше потолка живой заявки (по умолчанию 200$).
+            usd = min(_gate_absorb_usd(gbids, price, pct), D(str(arb.get("amb_live_usd", 200))))
     if price <= best_bid:
         return None  # первыми среди покупателей не встать — не ставим
     if best_ask <= price and (cap is None or best_ask <= cap):
@@ -6946,7 +6948,7 @@ async def cmd_set(message: types.Message, command: CommandObject):
             "small": ("amb_small_usd", float), "smallmax": ("amb_small_max", int),
             "livemax": ("amb_live_max", int), "livegap": ("live_gap_pct", float),
             "band": ("band_pct", float), "fastwd": ("amb_fast_wd_pct", float),
-            "forcemin": ("force_note_min_pct", float)}
+            "forcemin": ("force_note_min_pct", float), "liveusd": ("amb_live_usd", float)}
     args = (command.args or "").split()
     if len(args) in (1, 2) and args[0].lower() == "ambush":
         if len(args) == 2 and args[1].lower() in ("on", "off"):
@@ -6990,7 +6992,8 @@ def _amb_text():
     lines = [f"🎣 <b>Заявки первыми среди покупателей: {'включены' if arb.get('ambush_on') else 'выключены'}</b>",
              f"«Пустые» монеты (разрыв бид/аск на HTX ≥ {arb.get('live_gap_pct', 15):g}%): по "
              f"{arb.get('amb_small_usd', 45):g}$, до {arb.get('amb_small_max', 6)} штук · "
-             f"«живые»: на сумму, которую Gate купит с процентом, до {arb.get('amb_live_max', 4)}.",
+             f"«живые»: на сумму, которую Gate купит с процентом, но не больше {arb.get('amb_live_usd', 200):g}$, "
+             f"до {arb.get('amb_live_max', 4)}.",
              f"Потолок HTX: из её отказа, иначе последняя цена + {arb.get('band_pct', 15):g}%. "
              f"Спред купленного от {arb.get('amb_fast_wd_pct', 7):g}% — вывод сразу."]
     if arb["dry_run"]:
@@ -7002,7 +7005,8 @@ def _amb_text():
     if not o:
         lines.append("Сейчас заявок нет.")
     lines.append("\n<code>/arb_set ambush on|off</code> · <code>small 45</code> · <code>smallmax 6</code> · "
-                 "<code>livemax 4</code> · <code>livegap 15</code> · <code>band 15</code> · <code>fastwd 7</code>")
+                 "<code>livemax 4</code> · <code>liveusd 200</code> · <code>livegap 15</code> · <code>band 15</code> · "
+                 "<code>fastwd 7</code>")
     return "\n".join(lines)
 
 

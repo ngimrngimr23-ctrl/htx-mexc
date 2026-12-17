@@ -122,7 +122,7 @@ def section(key, nets=""):
             "<code>depth on</code> — покупать на HTX не больше, чем Gate сейчас купит с твоим %\n"
             "<code>ambush on|off</code> — заявки первыми среди покупателей на HTX там, где сразу купить нельзя "
             "(«пустые» монеты — по <code>small 45</code>$, до <code>smallmax 6</code>; «живые» — по стакану Gate, "
-            "до <code>livemax 4</code>; граница <code>livegap 15</code>%; вывод сразу при спреде от <code>fastwd 7</code>%)\n"
+            "не больше <code>liveusd 200</code>$, до <code>livemax 4</code>; граница <code>livegap 15</code>%; вывод сразу при спреде от <code>fastwd 7</code>%)\n"
             "<code>check 60</code> · <code>poll 1</code> — проверка вывода через N сек · частота проверки спреда\n"
             "<code>forcemin 0.9</code> — «дорого только на Gate» с кнопкой ⚡: при реальном спреде (после комиссии вывода) "
             "от 0.9% — сообщение как сигнал, ниже — раз в сутки\n\n"
