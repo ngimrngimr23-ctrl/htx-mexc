@@ -2798,7 +2798,7 @@ async def check_opportunity(coin, cfg):
     _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
     _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
     gate_bid = gbids[0][0]
-    max_price = gate_bid / (1 + coin_pct(cfg) / 100)
+    max_price = gate_bid * _ref_ratio(cfg) / (1 + coin_pct(cfg) / 100)
     cap = exact_cap(hpair)  # только точный: по оценке не отсекаем — вдруг потолок выше
     if cap is not None and hasks[0][0] > cap:
         # HTX не даст купить у этих продавцов (потолок цены) — ордер «купить сразу» уйдёт впустую.
@@ -3146,6 +3146,16 @@ def _forced(cfg):
     return bool(cfg) and (cfg.get("force_until") or 0) > time.time() and bool(cfg.get("force_pct"))
 
 
+def _ref_ratio(cfg):
+    """Во сколько цена рынка (MEXC / медиана) ниже Gate — для ⚡ и сделки, начатой по ⚡. 1 — по Gate."""
+    r = cfg.get("deal_ratio") or (cfg.get("force_ratio") if _forced(cfg) else None)
+    try:
+        r = D(str(r)) if r else D(1)
+    except Exception:
+        r = D(1)
+    return r if D("0.5") < r <= 1 else D(1)
+
+
 def _elig_key(coin, cfg):
     # В окне ⚡ проверки другие (процент с кнопки, без сверки с медианой) — и кэш свой.
     return coin + "!f" if _forced(cfg) else coin
@@ -3225,10 +3235,8 @@ async def _amb_plan(coin, cfg, b):
     usd = D(str(arb.get("amb_small_usd", 45)))
     ref = gate_bid
     if _forced(cfg):
-        # ⚡: процент с кнопки считается до MEXC (там дешевле, чем на Gate) — цену заявки берём от MEXC.
-        mb = _mexc_bid(coin, gate_bid)
-        if mb is not None:
-            ref = min(gate_bid, mb)
+        # ⚡: процент с кнопки считается от цены рынка (MEXC / медиана на момент сообщения), а не от Gate.
+        ref = gate_bid * _ref_ratio(cfg)
     price = None
     for _ in range(3):  # цена зависит от суммы (комиссия вывода), сумма у живых — от цены
         extra = fee_extra_pct(wd_fee, gate_bid, usd) if wd_fee is not None else D(0)
@@ -3496,13 +3504,6 @@ async def ambush_pass():
             continue  # купленное прошлой заявкой сначала выводим (иначе вывод не начнётся), потом новая заявка
         if not amb_on and coin not in forced:
             continue
-        if coin in forced:
-            # Освежаем цену MEXC (кэш 5 с) — от неё считается цена заявки ⚡.
-            try:
-                await mexc_cross_check(coin, b["gbids"][0][0], b["hasks"][0][0] if b["hasks"] else b["gbids"][0][0],
-                                       coin_pct(cfg))
-            except Exception:
-                pass
         seen.add(coin)
         try:
             pl = await _amb_plan(coin, cfg, b)
@@ -3642,6 +3643,39 @@ def _sellers_tradable(asks, max_price, gbids, pct, cap, min_value, need_qty, hav
     return (cost > 0 and cost >= min_value and have_q + qty * D("0.997") >= need_qty), qty, cost
 
 
+async def _refusal_note(key, coin, opp, res, ref, text):
+    """Отказ «дорого только на Gate» с реальным спредом к рынку (ref — цена MEXC / медиана): кнопка
+    «⚡ Всё равно отработать» на этот спред за вычетом комиссии вывода. Реальный спред чистыми от 0.5% —
+    сообщение как обычный сигнал (пауза /cd), меньше — раз в сутки."""
+    kb, every = None, DAILY
+    try:
+        ask = D(str(opp["asks"][0][0]))
+        if ref and ask > 0:
+            real = (D(str(ref)) - ask) / ask * 100
+            free = (await htx_balance("usdt"))[0] + amb_locked_total()
+            carry = arb.get("carry", {}).get(coin)
+            have = free * D("0.995") + (D(carry["cost"]) if carry else 0)
+            net = real - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
+            ratio = min(D(str(ref)) / D(str(opp["gate_bid"])), D(1))
+            kb = _force_kb(coin, net, ratio)
+            if net >= FORCE_NOTE_MIN_PCT:
+                every = ctx.signal_cooldown() if getattr(ctx, "signal_cooldown", None) else 600
+    except Exception:
+        kb = None
+    await note_once(key, text, every=every, kb=kb)
+
+
+async def _median_note(coin, opp, res, why):
+    """Отказ по медиане рынка: пишем реальный спред HTX → медиана и даём кнопку."""
+    hit = _market_ref.get(coin)
+    ref = hit[1] if hit and time.time() - hit[0] < 120 else None
+    ask = D(str(opp["asks"][0][0]))
+    real = f"реальный спред к медиане рынка {((D(str(ref)) - ask) / ask * 100):.2f}% (медиана {fmt(D(str(ref)))}, " \
+           f"на HTX продают по {fmt(ask)})" if ref else "медиану рынка не разобрал"
+    await _refusal_note(f"median:{coin}", coin, opp, res, ref,
+                        f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {real} — {html.escape(why)}.")
+
+
 def _profit_est(opp, bank):
     """Сколько $ можно заработать на возможности сейчас: объём у продавцов в пределах процента
     (с учётом стакана Gate), не больше денег, × спред."""
@@ -3734,40 +3768,29 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                           f"{contract_line(coin, cfg, res)}", every=DAILY)
         return False
 
-    ok, why = await mexc_cross_check(coin, opp["gate_bid"], opp["asks"][0][0], coin_pct(cfg))
-    if not ok:
-        # Кнопка: одна сделка при проценте, который есть до MEXC, за вычетом комиссии вывода (чистыми).
-        kb, every = None, DAILY
-        try:
-            to_mexc = _mexc_spread.get(coin)
-            if to_mexc is not None:
-                free = (await htx_balance("usdt"))[0] + amb_locked_total()
-                carry = arb.get("carry", {}).get(coin)
-                have = free * D("0.995") + (D(carry["cost"]) if carry else 0)
-                net = to_mexc - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
-                kb = _force_kb(coin, net)
-                if net >= FORCE_NOTE_MIN_PCT:
-                    # Реальный спред (до MEXC, чистыми) есть, хоть и ниже порога монеты, — шлём как обычные
-                    # сигналы (пауза /cd), а не раз в сутки: кнопкой можно отработать.
-                    every = ctx.signal_cooldown() if getattr(ctx, "signal_cooldown", None) else 600
-        except Exception:
-            kb = None
-        await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=every,
-                        kb=kb)
-        return False
-    forced_now = _forced(cfg)  # ⚡ нажата: «дорого только на Gate» ты видел и принял — сверку с медианой не делаем
+    # ⚡ нажата: реальный спред (к медиане / MEXC) ты видел в сообщении и согласился — сверки с рынком
+    # больше не делаем, покупаем. Сверка — только до сообщения.
+    forced_now = _forced(cfg)
+    if not forced_now:
+        ok, why = await mexc_cross_check(coin, opp["gate_bid"], opp["asks"][0][0], coin_pct(cfg))
+        if not ok:
+            mb = _mexc_bid(coin, opp["gate_bid"])
+            await _refusal_note(f"gatehi:{coin}", coin, opp, res, mb,
+                                f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.")
+            return False
     if cfg.get("auto"):
         ok, why = await auto_recheck(coin, cfg, opp, market=not forced_now)
         if not ok:
             why_not[coin] = (time.time(), f"автоарбитраж: {why}")
+            if why.startswith("рынок:"):
+                await _median_note(coin, opp, res, why[len("рынок: "):])
             return False
     elif not forced_now and getattr(ctx, "spreader", None) and ctx.spreader.ub.is_configured():
         # Сверка с медианой цены по рынку — у всех монет (если юзербот настроен): Gate не задрана в одиночку.
         ok, why = await median_check(coin, opp)
         if not ok:
             why_not[coin] = (time.time(), f"медиана рынка: {why}")
-            await note_once(f"median:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {html.escape(why)}.",
-                            every=DAILY)
+            await _median_note(coin, opp, res, why)
             return False
 
     if arb["dry_run"] and check_only:
@@ -3854,9 +3877,12 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     if forced:
         # «⚡ Всё равно отработать» — одна сделка с меньшим процентом; комиссия вывода учитывается как обычно.
         d["cfg"]["pct"] = float(pct_eff)
+        if cfg.get("force_ratio"):
+            d["cfg"]["deal_ratio"] = cfg["force_ratio"]  # процент сделки — от цены рынка, как на кнопке
     for c_ in (cfg, d["cfg"]):
         c_.pop("force_until", None)
         c_.pop("force_pct", None)
+        c_.pop("force_ratio", None)
     d["wd_fee"] = str(res["htx_fee"])
     d["wd_min"] = str(res["htx_min_withdraw"])
     await _take_carry(d)
@@ -4074,7 +4100,7 @@ async def buy_step(d):
     pct = D(cfg["pct"])
     if d.get("wd_fee") is not None:
         pct += fee_extra_pct(D(d["wd_fee"]), gbids[0][0], _dd(d, "unw_cost") + budget)
-    max_price = round_down(gbids[0][0] / (1 + pct / 100), tick)
+    max_price = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + pct / 100), tick)
 
     # Партия набралась и вывод окупается — выводим, покупка продолжается.
     if _worth_withdrawing(d, gbids[0][0]):
@@ -4118,7 +4144,7 @@ async def buy_step(d):
         wd_fee = D(d["wd_fee"]) if d.get("wd_fee") is not None else None
         cap_pct = base_pct
         for _ in range(5):
-            cap = round_down(gbids[0][0] / (1 + cap_pct / 100), tick)
+            cap = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + cap_pct / 100), tick)
             if arb.get("book_depth", True):
                 qty, cost, last = plan_buy(hasks, cap, budget, gbids, cap_pct)
             else:
@@ -6187,6 +6213,22 @@ def _buy_ref(opp):
     return float(opp["gate_bid"]) / (1 + float(opp.get("spread") or 0) / 100)
 
 
+_market_ref = {}  # монета → (когда, цена рынка: медиана Spreader или медиана цен по биржам)
+
+
+def _remember_market(coin, sp):
+    try:
+        if sp.get("median"):
+            _market_ref[coin] = (time.time(), D(str(sp["median"])))
+            return
+        px = sorted(r["price"] for r in sp.get("rows") or []
+                    if r.get("ex") not in ("gate", "htx") and r.get("quote") in spreader.USD_QUOTES and r.get("price"))
+        if px:
+            _market_ref[coin] = (time.time(), D(str(px[len(px) // 2])))
+    except Exception:
+        pass
+
+
 async def median_check(coin, opp):
     """Сверка с медианой цены по рынку (@SpreaderApp): медиана не ниже Gate больше доли спреда. (ok, почему нет)."""
     if not getattr(ctx, "spreader", None) or not ctx.spreader.ub.ready:
@@ -6194,6 +6236,7 @@ async def median_check(coin, opp):
     sp = await ctx.spreader.check(coin, ref=_buy_ref(opp))  # цена покупки на HTX, не проверяемая Gate
     if sp["status"] != "ok":
         return False, "цены по рынку не получил (%s)" % sp.get("note")
+    _remember_market(coin, sp)
     return spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), None,
                             float(arb.get("auto_median_share", 50)))
 
@@ -6211,6 +6254,7 @@ async def auto_recheck(coin, cfg, opp, market=True):
     sp = await ctx.spreader.check(coin, ref=_buy_ref(opp))  # цена покупки на HTX, не проверяемая Gate
     if sp["status"] != "ok":
         return False, "цены по рынку не получил (%s)" % sp.get("note")
+    _remember_market(coin, sp)
     ok, why = spreader.verdict(sp, float(opp["gate_bid"]), float(opp["spread"]), arb.get("auto_markets") or None,
                                float(arb.get("auto_median_share", 50)))
     return ok, ("" if ok else "рынок: " + why)
@@ -6280,13 +6324,16 @@ def coin_pct(cfg):
     return D(str(cfg["pct"]))
 
 
-def _force_kb(coin, net_now):
-    """Кнопка под отказом «комиссия вывода съест…»: одна сделка при чистом спреде, который есть сейчас."""
+def _force_kb(coin, net_now, ratio=None):
+    """Кнопка «⚡ Всё равно отработать»: одна сделка при чистом спреде, который есть сейчас. ratio — цена рынка
+    (MEXC / медиана) к Gate: процент с кнопки считается от неё, а не от задранной Gate."""
     net = D(net_now).quantize(D("0.01"), rounding=ROUND_DOWN)
     if net <= 0:
         return None
+    data = f"arbforce:{coin}:{net}" + (f":{D(ratio).quantize(D('0.00001'), rounding=ROUND_DOWN)}"
+                                        if ratio is not None and D(ratio) < 1 else "")
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text=f"⚡ Всё равно отработать (от {fmt(net)}% с учётом комиссии)", callback_data=f"arbforce:{coin}:{net}")]])
+        text=f"⚡ Всё равно отработать (от {fmt(net)}% с учётом комиссии)", callback_data=data[:64])]])
 
 
 @router.callback_query(F.data.startswith("arbforce:"))
@@ -6297,9 +6344,10 @@ async def cb_force(callback: types.CallbackQuery):
         await callback.answer("Нет доступа")
         return
     try:
-        _, coin, pct = callback.data.split(":")
-        pct = float(pct)
-        if pct <= 0:
+        parts = callback.data.split(":")
+        coin, pct = parts[1], float(parts[2])
+        ratio = float(parts[3]) if len(parts) > 3 else None
+        if pct <= 0 or (ratio is not None and not 0.5 < ratio <= 1):
             raise ValueError
     except ValueError:
         await callback.answer("Не разобрал кнопку")
@@ -6309,10 +6357,14 @@ async def cb_force(callback: types.CallbackQuery):
         await callback.answer(f"{coin} уже нет в списке автоарбитража", show_alert=True)
         return
     cfg["force_until"], cfg["force_pct"] = time.time() + FORCE_SEC, pct
+    if ratio is not None:
+        cfg["force_ratio"] = ratio
+    else:
+        cfg.pop("force_ratio", None)
     await save()
     await _alert(callback, f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю от {pct:g}% после комиссии вывода (вместо "
                            f"{cfg['pct']:g}%): продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. "
-                           f"Сверку с медианой рынка пропускаю.")
+                           f"Сверки с рынком больше не делаю.")
 
 
 async def _alert(callback, text):
