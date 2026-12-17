@@ -81,6 +81,7 @@ RPC_URLS = {
     "sui": os.environ.get("SUI_RPC_URL") or "https://fullnode.mainnet.sui.io:443",
     "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
     "egld": os.environ.get("EGLD_GATEWAY_URL") or "https://gateway.multiversx.com",
+    "xec": os.environ.get("XEC_CHRONIK_URL") or "https://chronik.e.cash",
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
@@ -106,10 +107,10 @@ RPC_SPARES_BY_CHAIN = {
 _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal token|archive|api key|"
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
-              "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX"}
+              "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves", "egld")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves", "egld", "xec")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -122,6 +123,7 @@ NET_ALIASES = {
     "trx": {"TRX", "TRON", "TRC20"},
     "waves": {"WAVES"},
     "egld": {"EGLD", "MULTIVERSX", "ELROND"},
+    "xec": {"XEC", "ECASH"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -2384,7 +2386,202 @@ async def egld_send_all(to):
         raise ExchangeError(f"MultiversX: перевод {tx_hash} не подтвердился за 5 мин — проверь в explorer.multiversx.com")
 
 
+# ---------- eCash (XEC) ----------
+# Модель как у Bitcoin: на адресе «монетки» (UTXO), перевод собирается из них. Ключ — EVM-ключ бота
+# (та же кривая secp256k1), адрес ecash:q… = cashaddr от hash160 сжатого публичного ключа (P2PKH).
+# Подпись — ECDSA (low-S, DER) по правилам eCash: sighash 0x41 (ALL|FORKID), дайджест BIP143.
+# Сверено на настоящей транзакции eCash: наши сериализация (тот же txid) и дайджест — подписи входов сходятся.
+# Монетки и отправка — индексатор Chronik (официальный, им пользуется кошелёк Cashtab), ответы protobuf.
+# 1 XEC = 100 сатоши.
+XEC_FEE_PER_BYTE = 2   # минимум сети 1 сат/байт — берём с запасом (перевод стоит доли цента)
+XEC_DUST = 546
+_SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+
+
+def _cashaddr_polymod(values):
+    c = 1
+    for d in values:
+        c0 = c >> 35
+        c = ((c & 0x07ffffffff) << 5) ^ d
+        for i, g in enumerate((0x98f2bc8e61, 0x79b76d99e2, 0xf33e5fb3c4, 0xae2eabe2a8, 0x1e4f43e470)):
+            if (c0 >> i) & 1:
+                c ^= g
+    return c ^ 1
+
+
+def cashaddr_encode(prefix, ver, h):
+    acc = bits = 0
+    data = []
+    for b in bytes([ver]) + h:
+        acc = (acc << 8) | b
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data.append((acc >> bits) & 31)
+    if bits:
+        data.append((acc << (5 - bits)) & 31)
+    pm = _cashaddr_polymod([ord(c) & 31 for c in prefix] + [0] + data + [0] * 8)
+    return prefix + ":" + "".join(_BECH32[x] for x in data + [(pm >> 5 * (7 - i)) & 31 for i in range(8)])
+
+
+def xec_script_for(addr):
+    """ecash:q…/p… → скрипт выхода (P2PKH / P2SH). Неверная контрольная сумма или чужая сеть — ошибка."""
+    a = str(addr).strip().lower()
+    prefix, _, rest = a.rpartition(":")
+    prefix = prefix or "ecash"
+    try:
+        data = [_BECH32.index(c) for c in rest]
+    except ValueError:
+        data = []
+    if prefix != "ecash" or len(data) < 9 or _cashaddr_polymod([ord(c) & 31 for c in prefix] + [0] + data) != 0:
+        raise ExchangeError(f"eCash: это не адрес ecash:…: {addr}")
+    acc = bits = 0
+    raw = []
+    for v in data[:-8]:
+        acc = (acc << 5) | v
+        bits += 5
+        while bits >= 8:
+            bits -= 8
+            raw.append((acc >> bits) & 0xff)
+    ver, h = raw[0], bytes(raw[1:21])
+    if len(raw) < 21 or len(h) != 20:
+        raise ExchangeError(f"eCash: неверная длина адреса: {addr}")
+    if ver == 0:
+        return b"\x76\xa9\x14" + h + b"\x88\xac"
+    if ver == 8:
+        return b"\xa9\x14" + h + b"\x87"
+    raise ExchangeError(f"eCash: неизвестный тип адреса ({ver}): {addr}")
+
+
+def xec_keys():
+    """(приватный ключ eth_keys, сжатый публичный ключ, hash160, адрес ecash:q…)."""
+    from eth_keys import keys as eth_keys
+    pk = eth_keys.PrivateKey(bytes(evm_account("xec").key))
+    pub = pk.public_key.to_compressed_bytes()
+    h = _ripemd160(hashlib.sha256(pub).digest())
+    return pk, pub, h, cashaddr_encode("ecash", 0, h)
+
+
+def _pb_fields(b):
+    """Простейший разбор protobuf: [(номер поля, значение)] — int или bytes."""
+    i, out = 0, []
+    while i < len(b):
+        key, i = _pb_read_varint(b, i)
+        f, t = key >> 3, key & 7
+        if t == 0:
+            v, i = _pb_read_varint(b, i)
+        elif t == 2:
+            ln, i = _pb_read_varint(b, i)
+            v, i = b[i:i + ln], i + ln
+        elif t == 1:
+            v, i = b[i:i + 8], i + 8
+        elif t == 5:
+            v, i = b[i:i + 4], i + 4
+        else:
+            raise ExchangeError("eCash: не разобрал ответ Chronik")
+        out.append((f, v))
+    return out
+
+
+def _pb_read_varint(b, i):
+    x = shift = 0
+    while True:
+        c = b[i]
+        i += 1
+        x |= (c & 0x7f) << shift
+        shift += 7
+        if c < 0x80:
+            return x, i
+
+
+async def xec_chronik(path, body=None):
+    url = RPC_URLS["xec"] + path
+    kw = {"headers": HTX_HEADERS, "timeout": TIMEOUT}
+    if body is not None:
+        kw["headers"] = dict(HTX_HEADERS, **{"Content-Type": "application/x-protobuf"})
+    async with (http().post(url, data=body, **kw) if body is not None else http().get(url, **kw)) as r:
+        data = await r.read()
+        if r.status >= 400:
+            msg = next((v.decode(errors="replace") for f, v in _pb_fields(data) if f == 2 and isinstance(v, bytes)), "")
+            raise ExchangeError(f"eCash Chronik {path.split('/')[1]}: HTTP {r.status} {msg or data[:120]!r}")
+    return data
+
+
+async def xec_utxos():
+    """Монетки кошелька бота без токенов: [(txid в порядке байтов транзакции, номер выхода, сатоши)]."""
+    h = xec_keys()[2]
+    out = []
+    for f, u in _pb_fields(await xec_chronik(f"/script/p2pkh/{h.hex()}/utxos")):
+        if f != 2:
+            continue
+        fields = dict(_pb_fields(u))
+        if 6 in fields:  # на монетке токен — плоский перевод его сжёг бы; не трогаем
+            continue
+        op = dict(_pb_fields(fields.get(1, b"")))
+        txid, idx, sats = op.get(1, b""), int(op.get(2, 0)), int(fields.get(5, 0))
+        if len(txid) == 32 and sats > 0:
+            out.append((txid, idx, sats))
+    return out
+
+
+def _varint(n):
+    import struct
+    return bytes([n]) if n < 0xfd else (b"\xfd" + struct.pack("<H", n) if n <= 0xffff else b"\xfe" + struct.pack("<I", n))
+
+
+def xec_build_tx(pk, pub, utxos, out_script, amount):
+    """Подписанная транзакция: все монетки → один выход. (raw bytes, txid для показа)."""
+    import struct
+    dsha = lambda b: hashlib.sha256(hashlib.sha256(b).digest()).digest()
+    my_script = b"\x76\xa9\x14" + _ripemd160(hashlib.sha256(pub).digest()) + b"\x88\xac"
+    ver, lock, seq = struct.pack("<I", 2), struct.pack("<I", 0), b"\xff\xff\xff\xff"
+    outs = struct.pack("<q", amount) + _varint(len(out_script)) + out_script
+    prevs = [txid + struct.pack("<I", idx) for txid, idx, _ in utxos]
+    hp, hs, ho = dsha(b"".join(prevs)), dsha(seq * len(utxos)), dsha(outs)
+    ins = []
+    for (txid, idx, sats), prev in zip(utxos, prevs):
+        pre = (ver + hp + hs + prev + _varint(len(my_script)) + my_script + struct.pack("<q", sats) + seq + ho + lock
+               + struct.pack("<I", 0x41))
+        sig = pk.sign_msg_hash(dsha(pre))
+        r, s_ = sig.r, sig.s
+        if s_ > _SECP_N // 2:
+            s_ = _SECP_N - s_  # low-S — иначе узел отклонит подпись
+        def der_int(x):
+            b = x.to_bytes((x.bit_length() + 7) // 8 or 1, "big")
+            return b"\x00" + b if b[0] & 0x80 else b
+        rb, sb = der_int(r), der_int(s_)
+        der = b"\x30" + bytes([4 + len(rb) + len(sb)]) + b"\x02" + bytes([len(rb)]) + rb + b"\x02" + bytes([len(sb)]) + sb
+        sig_push = der + b"\x41"
+        script_sig = bytes([len(sig_push)]) + sig_push + bytes([len(pub)]) + pub
+        ins.append(prev + _varint(len(script_sig)) + script_sig + seq)
+    raw = ver + _varint(len(ins)) + b"".join(ins) + b"\x01" + outs + lock
+    return raw, dsha(raw)[::-1].hex()
+
+
+_xec_lock = asyncio.Lock()
+
+
+async def xec_send_all(to):
+    """Пересылает все XEC кошелька бота на адрес to. (txid, отправлено сатоши)."""
+    out_script = xec_script_for(to)
+    pk, pub, _, me = xec_keys()
+    async with _xec_lock:
+        utxos = await xec_utxos()
+        total = sum(u[2] for u in utxos)
+        size = 10 + 148 * len(utxos) + 34
+        fee = size * XEC_FEE_PER_BYTE
+        amount = total - fee
+        if not utxos or amount < XEC_DUST:
+            raise ExchangeError(f"eCash: на кошельке {me} нет XEC для пересылки")
+        raw, txid = xec_build_tx(pk, pub, utxos, out_script, amount)
+        body = b"\x0a" + _pb_varint(len(raw)) + raw  # BroadcastTxRequest{raw_tx = 1}
+        await xec_chronik("/broadcast-tx", body)
+        return txid, amount
+
+
 def wallet_address(net):
+    if net == "xec":
+        return xec_keys()[3]
     if net == "egld":
         return egld_keys()[2]
     if net == "waves":
@@ -2407,6 +2604,8 @@ async def wallet_balance(net, token):
         return await waves_balance(wallet_address("waves"))
     if net == "egld":
         return (await egld_account(wallet_address("egld")))[0]
+    if net == "xec":
+        return sum(u[2] for u in await xec_utxos())
     if net == "sol":
         return await sol_balance(token)
     if net == "trx":
@@ -2425,6 +2624,8 @@ async def wallet_decimals(net, token):
         return 8
     if net == "egld":
         return 18
+    if net == "xec":
+        return 2  # 1 XEC = 100 сатоши
     if net == "sol":
         return await sol_decimals(token)
     if net == "trx":
@@ -2447,6 +2648,10 @@ async def wallet_send_all(net, token, to, memo=None):
         if memo:
             raise ExchangeError("MultiversX: Gate требует memo — эта сеть в боте memo не передаёт")
         return await egld_send_all(to)
+    if net == "xec":
+        if memo:
+            raise ExchangeError("eCash: Gate требует memo — эта сеть в боте memo не передаёт")
+        return await xec_send_all(to)
     if net == "sol":
         return await sol_send_all(token, to)
     if net == "trx":
@@ -5569,6 +5774,7 @@ def _keys_text():
             f"👛 Tron: {_safe_addr('trx')}\n"
             f"👛 Waves (тот же EVM-ключ, адрес 3P…): {_safe_addr('waves')}\n"
             f"👛 MultiversX (EGLD): {_safe_addr('egld')}\n"
+            f"👛 eCash (XEC, тот же EVM-ключ): {_safe_addr('xec')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -7640,7 +7846,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6, "waves": 8}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
