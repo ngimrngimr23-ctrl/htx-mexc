@@ -213,6 +213,9 @@ arb = {
     "band_pct": 15.0,
     "amb_fast_wd_pct": 7.0,
     "ambush": {},
+    # Отказ «дорого только на Gate» с кнопкой ⚡: реальный спред чистыми от стольких % — сообщение как
+    # сигнал (пауза /cd), ниже — раз в сутки. /arb_set forcemin 0.9
+    "force_note_min_pct": 0.9,
     # Биржи для сверки цены (/arb_markets): ключи вроде binance, okx; пусто — весь рынок.
     "auto_markets": [],
     # Насколько медиана по рынку может быть ниже Gate — в % ОТ СПРЕДА HTX→Gate (/arb_markets pct 50).
@@ -3597,9 +3600,9 @@ def should_preempt(buyer, opp):
     return not buyer.get("ioc") and opp["mode"] == "taker"
 
 
-_mexc_xcheck = {}
-_mexc_spread = {}
-FORCE_NOTE_MIN_PCT = D("0.5")  # отказ из-за MEXC с чистым спредом от стольких % — шлём с паузой сигналов, не раз в сутки  # монета → последний спред HTX ask → MEXC bid, %  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
+_mexc_xcheck = {}  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
+_mexc_spread = {}  # монета → последний спред HTX ask → MEXC bid, %
+FORCE_NOTE_MIN_PCT = D("0.9")  # по умолчанию для arb["force_note_min_pct"] (/arb_set forcemin)
 
 
 async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
@@ -3658,7 +3661,7 @@ async def _refusal_note(key, coin, opp, res, ref, text):
             net = real - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
             ratio = min(D(str(ref)) / D(str(opp["gate_bid"])), D(1))
             kb = _force_kb(coin, net, ratio)
-            if net >= FORCE_NOTE_MIN_PCT:
+            if net >= D(str(arb.get("force_note_min_pct", FORCE_NOTE_MIN_PCT))):
                 every = ctx.signal_cooldown() if getattr(ctx, "signal_cooldown", None) else 600
     except Exception:
         kb = None
@@ -6875,7 +6878,8 @@ async def cmd_set(message: types.Message, command: CommandObject):
             "batch": ("batch_usd", float), "topup": ("topup_usd", float),
             "small": ("amb_small_usd", float), "smallmax": ("amb_small_max", int),
             "livemax": ("amb_live_max", int), "livegap": ("live_gap_pct", float),
-            "band": ("band_pct", float), "fastwd": ("amb_fast_wd_pct", float)}
+            "band": ("band_pct", float), "fastwd": ("amb_fast_wd_pct", float),
+            "forcemin": ("force_note_min_pct", float)}
     args = (command.args or "").split()
     if len(args) in (1, 2) and args[0].lower() == "ambush":
         if len(args) == 2 and args[1].lower() in ("on", "off"):
