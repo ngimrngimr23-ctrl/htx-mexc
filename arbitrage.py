@@ -3068,7 +3068,13 @@ async def engine_loop():
                     _chk_fail.pop(coin, None)
                     if opp:
                         found.append((opp["spread"], coin, cfg, opp))
-                found.sort(key=lambda x: x[0], reverse=True)
+                # Первой — монета, где больше всего можно заработать в $ (сколько купить в пределах процента,
+                # не больше денег, × спред), а не с самым большим %: 7% на 0.47$ — это 3 цента.
+                try:
+                    bank = (await htx_balance("usdt"))[0] + amb_locked_total()
+                except Exception:
+                    bank = D(10) ** 9
+                found.sort(key=lambda x: _profit_est(x[3], bank), reverse=True)
                 buyer = next((d for d in deals.values() if d.get("buying")), None)
                 if buyer is None:
                     for _, coin, cfg, opp in found:
@@ -3218,13 +3224,28 @@ async def _amb_plan(coin, cfg, b):
     if price <= best_bid:
         return None  # первыми среди покупателей не встать — не ставим
     if best_ask <= price and (cap is None or best_ask <= cap):
-        return None  # продавцы по нужной цене есть и HTX даёт у них купить — это «купить сразу», не заявка
+        # Продавцы по нужной цене есть и HTX даёт у них купить — это «купить сразу» (сделка), не заявка.
+        # Но если их мало (пылинка на 0.47$, меньше минимума ордера HTX или одного вывода) — сделка их не
+        # возьмёт, поэтому ставим заявку: она заберёт пылинку и встанет первой в покупателях на нормальную сумму.
+        need_q = (D(res.get("htx_min_withdraw") or 0) + D(res.get("htx_fee") or 0)) if res else D(0)
+        carry = arb.get("carry", {}).get(coin)
+        tradable, _, _ = _sellers_tradable(hasks, gate_bid / (1 + pct / 100), gbids, pct, exact_cap(hpair),
+                                           info["min_value"], need_q, D(carry["qty"]) if carry else D(0))
+        if tradable:
+            return None
     qty = round_down(usd / price, step)
     if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
         return None
     return {"kind": "live" if live else "small", "price": price, "qty": qty, "usd": qty * price,
             "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
             "info": info, "fee_known": wd_fee is not None}
+
+
+def _outbid(coin, cur):
+    """Кто-то другой стоит в покупателях по нашей цене или выше."""
+    b = _books.get(coin) or {}
+    other = _without_my_bid(coin, b.get("hbids") or [])
+    return bool(other) and other[0][0] >= cur
 
 
 def _amb_locked(o):
@@ -3448,7 +3469,13 @@ async def ambush_pass():
             continue
         if pl:
             plans.append((coin, cfg, pl))
-    pick = lambda kind, n: sorted((x for x in plans if x[2]["kind"] == kind), key=lambda x: -x[2]["spread"])[:n]
+    def pick(kind, n):
+        # Стоящая заявка держит своё место, пока её условия выполняются: иначе монеты с почти равным спредом
+        # каждую секунду менялись местами, и заявки снимались/ставились заново (жили ~3 с, в очереди не стояли).
+        # Новые монеты занимают только свободные места.
+        mine = sorted((x for x in plans if x[2]["kind"] == kind and x[0] in orders), key=lambda x: -x[2]["spread"])
+        rest = sorted((x for x in plans if x[2]["kind"] == kind and x[0] not in orders), key=lambda x: -x[2]["spread"])
+        return (mine + rest)[:n]
     chosen, new_checks = {}, 0
     for coin, cfg, pl in pick("live", int(arb.get("amb_live_max", 4))) + pick("small", int(arb.get("amb_small_max", 6))):
         if not _amb_checked(coin):
@@ -3486,8 +3513,9 @@ async def ambush_pass():
                     continue
             elif buying:
                 continue
-            elif pl["price"] > cur and now - o["placed"] >= AMB_REPRICE_SEC:
-                await _amb_cancel(coin, "переставляю выше")
+            elif pl["price"] > cur and now - o["placed"] >= AMB_REPRICE_SEC and _outbid(coin, cur):
+                # Выше — только если нас перебили: пока мы первые среди покупателей, дороже платить незачем.
+                await _amb_cancel(coin, "перебили — переставляю выше")
             elif active and _amb_locked(o) < pl["usd"] * D("0.8"):
                 await _amb_cancel(coin, "по живой монете идут исполнения — ставлю на большую сумму")
             else:
@@ -3558,6 +3586,47 @@ async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
     return True, None
 
 
+def _sellers_tradable(asks, max_price, gbids, pct, cap, min_value, need_qty, have_q=D(0)):
+    """Хватает ли продавцов HTX в пределах цены на настоящую покупку: не меньше минимальной суммы ордера
+    HTX и не меньше одного вывода (минимум + комиссия). Общая проверка для сделки и заявки: что сделка
+    считает «мало продавцов», то заявка считает «продавцов нет» — и ставится."""
+    if cap is not None:
+        asks = [(p_, q_) for p_, q_ in asks if p_ <= cap]  # выше потолка HTX купить не даст
+    qty, cost, _ = plan_buy(asks, max_price, D(10) ** 9, gbids if arb.get("book_depth", True) else None, pct)
+    return (cost > 0 and cost >= min_value and have_q + qty * D("0.997") >= need_qty), qty, cost
+
+
+def _profit_est(opp, bank):
+    """Сколько $ можно заработать на возможности сейчас: объём у продавцов в пределах процента
+    (с учётом стакана Gate), не больше денег, × спред."""
+    try:
+        _, cost, _ = plan_buy(opp["asks"], opp["max_price"], D(bank),
+                              opp["bids"] if arb.get("book_depth", True) else None, opp["pct"])
+        return cost * D(str(opp["spread"])) / 100
+    except Exception:
+        return D(0)
+
+
+async def _sellers_enough(coin, cfg, opp, res):
+    """Продавцов в пределах процента хватает хотя бы на один вывод с HTX (минимум вывода + комиссия) —
+    то же условие, что у покупки в сделке. Иначе сделка начнётся, минуту прождёт и кончится ни с чем,
+    а пока она «покупает», другие монеты и заявки ждут (так было с PRO: продавец на 2.5 шт. по 0.186)."""
+    carry = arb.get("carry", {}).get(coin)
+    have_q = D(carry["qty"]) if carry else D(0)
+    need = D(res.get("htx_min_withdraw") or 0) + D(res.get("htx_fee") or 0)
+    try:
+        min_value = (await htx_symbol(hsym(coin, cfg)))["min_value"]  # меньше HTX ордер не примет
+    except Exception:
+        min_value = D(0)
+    ok, qty, cost = _sellers_tradable(opp["asks"], opp["max_price"], opp["bids"], opp["pct"],
+                                      exact_cap(hsym(coin, cfg)), min_value, need, have_q)
+    if ok:
+        return True
+    why_not[coin] = (time.time(), f"продавцов по нужной цене мало: {fmt(qty)} шт. на {fmt(cost)}$, а вывести с HTX "
+                                  f"можно от {fmt(need)} шт. (минимум + комиссия) — не начинаю")
+    return False
+
+
 async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     try:
         res = await resolve_coin(coin, cfg)
@@ -3586,6 +3655,8 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         await save()
         await notify(f"🔎 <b>{coin}</b>: на HTX это <b>{res['htx_ticker']}</b>, пара "
                      f"<code>{res['htx_pair']}</code> — пересчитаю спред по ней.")
+        return False
+    if opp.get("mode") == "taker" and not await _sellers_enough(coin, cfg, opp, res):
         return False
     if not res["htx_withdraw_ok"]:
         st = res.get("htx_withdraw_status")
