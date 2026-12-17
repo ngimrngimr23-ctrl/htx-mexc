@@ -3522,7 +3522,8 @@ def should_preempt(buyer, opp):
     return not buyer.get("ioc") and opp["mode"] == "taker"
 
 
-_mexc_xcheck = {}  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
+_mexc_xcheck = {}
+_mexc_spread = {}  # монета → последний спред HTX ask → MEXC bid, %  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
 
 
 async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
@@ -3549,6 +3550,7 @@ async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
         return True, None  # на MEXC пустой стакан или под тем же тикером другая монета — не показатель
     # Спред HTX→MEXC по тем же исполнимым ценам, что и HTX→Gate: покупка по ask HTX, продажа по bid.
     to_mexc = (mb - htx_ask) / htx_ask * 100
+    _mexc_spread[coin] = to_mexc  # для кнопки «⚡ Всё равно отработать» под отказом
     if to_mexc < D(str(pct)):
         return False, (f"на HTX продают по {fmt(htx_ask)}, на MEXC покупают по {fmt(mb)}: спред HTX→MEXC "
                        f"{to_mexc:.2f}% меньше заданных {fmt(D(str(pct)))}% — дорого только на Gate, не покупаю")
@@ -3616,7 +3618,19 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
 
     ok, why = await mexc_cross_check(coin, opp["gate_bid"], opp["asks"][0][0], coin_pct(cfg))
     if not ok:
-        await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=DAILY)
+        # Кнопка: одна сделка при проценте, который есть до MEXC, за вычетом комиссии вывода (чистыми).
+        kb = None
+        try:
+            to_mexc = _mexc_spread.get(coin)
+            if to_mexc is not None:
+                free = (await htx_balance("usdt"))[0] + amb_locked_total()
+                carry = arb.get("carry", {}).get(coin)
+                have = free * D("0.995") + (D(carry["cost"]) if carry else 0)
+                kb = _force_kb(coin, to_mexc - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have))
+        except Exception:
+            kb = None
+        await note_once(f"gatehi:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но {why}.", every=DAILY,
+                        kb=kb)
         return False
     if cfg.get("auto"):
         ok, why = await auto_recheck(coin, cfg, opp)
