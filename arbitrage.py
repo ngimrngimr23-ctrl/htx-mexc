@@ -4412,13 +4412,13 @@ async def _stop_buying(d, why):
                 await save()
                 return  # в этой сделке ничего не куплено — старый остаток просто лёг обратно, молча
             fee = D(d.get("wd_fee") or 0) * mbid
-            why_not = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
-                       f"комиссия вывода ~{fmt(fee)}$ — больше {FEE_SANE_PCT}% от суммы")
+            why_kept = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
+                        f"комиссия вывода ~{fmt(fee)}$ — больше {FEE_SANE_PCT}% от суммы")
             # Не чаще раза в час на монету: мелкие докупки повторяются часто, а
             # отложенное видно в /arb (📦).
             await note_once(f"carrymsg:{d['coin']}",
                             f"ℹ️ <b>{d['coin']}</b>: покупка закончена ({why}). {fmt(unw_q)} шт. на {fmt(unw_c)}$ "
-                            f"не вывожу: {why_not}. Лежат на HTX, следующая сделка по {d['coin']} докупит "
+                            f"не вывожу: {why_kept}. Лежат на HTX, следующая сделка по {d['coin']} докупит "
                             f"и выведет всё одной партией. (Дальше по {d['coin']} об этом — не чаще раза в час, "
                             f"отложенное видно в /arb.)", every=3600)
             await save()
