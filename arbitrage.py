@@ -82,6 +82,7 @@ RPC_URLS = {
     "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
     "egld": os.environ.get("EGLD_GATEWAY_URL") or "https://gateway.multiversx.com",
     "xec": os.environ.get("XEC_CHRONIK_URL") or "https://chronik.e.cash",
+    "ultima": (os.environ.get("ULTIMA_NODE_URL") or "https://public.ultimachain.network").rstrip("/"),
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
@@ -107,10 +108,11 @@ RPC_SPARES_BY_CHAIN = {
 _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal token|archive|api key|"
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
-              "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash"}
+              "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
+              "ultima": "Ultima"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD", "xec": "XEC"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves", "egld", "xec")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -124,6 +126,7 @@ NET_ALIASES = {
     "waves": {"WAVES"},
     "egld": {"EGLD", "MULTIVERSX", "ELROND"},
     "xec": {"XEC", "ECASH"},
+    "ultima": {"ULTIMA"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -1954,6 +1957,93 @@ async def tron_send_all(token, to):
     raise ExchangeError(f"Tron: транзакция {txid} не подтвердилась за 2 минуты")
 
 
+# ---------- Ultima (ULTIMA) ----------
+# Сеть Ultima — форк Tron (обозреватель ultimachain.info работает на «UltimaWeb» = TronWeb 6.0.4): API ноды
+# /wallet/… как у Tron, подпись txID тем же ключом. Отличие — префикс адреса 0x44 (адреса U…), монета ULTIMA,
+# 6 знаков. Сверено на настоящих переводах ULTIMA: txID = sha256(raw_data), из подписи восстанавливается
+# адрес отправителя 0x44+keccak(pub)[-20:]; нода признаёт наш U-адрес. Транзакцию собирает нода — перед
+# подписью проверяем, что собрано ровно то: перевод с нашего адреса на нужный, на нужную сумму.
+ULTIMA_TX_BYTES = 300   # с запасом: перевод ~270 байт «трафика» (данные + подпись)
+
+
+def ultima_address():
+    from eth_utils import keccak
+    return _b58check(b"\x44" + keccak(tron_keys()[0].public_key.to_bytes())[-20:])
+
+
+def ultima_hex(addr):
+    """U… → 21 байт (0x44 + 20); неверная контрольная сумма или чужая сеть — ошибка."""
+    try:
+        raw = b58decode(str(addr).strip())
+    except Exception:
+        raw = b""
+    if len(raw) != 25 or raw[0] != 0x44 or hashlib.sha256(hashlib.sha256(raw[:21]).digest()).digest()[:4] != raw[21:]:
+        raise ExchangeError(f"Ultima: это не адрес сети Ultima: {addr}")
+    return raw[:21]
+
+
+async def ultima_post(path, body):
+    async with http().post(RPC_URLS["ultima"] + path, json=body, headers=HTX_HEADERS, timeout=TIMEOUT) as r:
+        data = await r.json(content_type=None)
+    if isinstance(data, dict) and data.get("Error"):
+        raise ExchangeError(f"Ultima {path}: {data['Error']}")
+    return data
+
+
+async def ultima_balance():
+    acc = await ultima_post("/wallet/getaccount", {"address": ultima_address(), "visible": True})
+    return int(acc.get("balance") or 0)
+
+
+async def _ultima_fee_reserve(addr):
+    """Сколько оставить на комиссию: 0, если хватает бесплатного/своего трафика, иначе байты × цена байта."""
+    net = await ultima_post("/wallet/getaccountnet", {"address": addr, "visible": True})
+    free = (int(net.get("freeNetLimit") or 0) - int(net.get("freeNetUsed") or 0)
+            + int(net.get("NetLimit") or 0) - int(net.get("NetUsed") or 0))
+    if free >= ULTIMA_TX_BYTES:
+        return 0
+    params = await ultima_post("/wallet/getchainparameters", {})
+    fee = next((int(p.get("value") or 0) for p in params.get("chainParameter") or [] if p.get("key") == "getTransactionFee"), 10)
+    return ULTIMA_TX_BYTES * max(fee, 1) + 1000  # + немного на создание аккаунта получателя, если его нет
+
+
+_ultima_lock = asyncio.Lock()
+
+
+async def ultima_send_all(to):
+    """Пересылает все ULTIMA кошелька бота на to. (txID, отправлено в 10^-6 ULTIMA)."""
+    to_hex = ultima_hex(to)
+    me = ultima_address()
+    async with _ultima_lock:
+        bal = await ultima_balance()
+        amount = bal - await _ultima_fee_reserve(me)
+        if amount <= 0:
+            raise ExchangeError(f"Ultima: на кошельке {me} нет ULTIMA для пересылки")
+        tx = await ultima_post("/wallet/createtransaction",
+                               {"owner_address": me, "to_address": to, "amount": amount, "visible": True})
+        raw_hex = tx.get("raw_data_hex") or ""
+        v = (((tx.get("raw_data") or {}).get("contract") or [{}])[0].get("parameter") or {}).get("value") or {}
+        raw = bytes.fromhex(raw_hex) if raw_hex else b""
+        # Проверяем, что нода собрала ровно наш перевод, прежде чем подписывать.
+        if (not tx.get("txID") or hashlib.sha256(raw).hexdigest() != tx["txID"]
+                or v.get("owner_address") != me or v.get("to_address") != str(to).strip() or int(v.get("amount") or 0) != amount
+                or ultima_hex(me) not in raw or to_hex not in raw or b"protocol.TransferContract" not in raw
+                or _pb_varint(amount) not in raw):
+            raise ExchangeError(f"Ultima: нода собрала не тот перевод — не подписываю: {str(tx)[:200]}")
+        tx["signature"] = [tron_sign(tx["txID"])]
+        res = await ultima_post("/wallet/broadcasttransaction", tx)
+        if not res.get("result"):
+            raise ExchangeError(f"Ultima: перевод отклонён: {str(res)[:200]}")
+        txid = tx["txID"]
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            await asyncio.sleep(4)
+            info = await ultima_post("/wallet/gettransactioninfobyid", {"value": txid})
+            if info.get("id"):
+                return txid, amount
+        raise ExchangeError(f"Ultima: перевод {txid} не подтвердился за 3 мин — проверь в ultimachain.info")
+
+
 # ================= APTOS (только пополнение HTX в USDT) =================
 # Перевод USDt (fungible asset) — вызов 0x1::primary_fungible_store::transfer; транзакцию
 # собираем в BCS сами и подписываем ed25519, отправляем через REST ноды.
@@ -2580,6 +2670,8 @@ async def xec_send_all(to):
 
 
 def wallet_address(net):
+    if net == "ultima":
+        return ultima_address()
     if net == "xec":
         return xec_keys()[3]
     if net == "egld":
@@ -2606,6 +2698,8 @@ async def wallet_balance(net, token):
         return (await egld_account(wallet_address("egld")))[0]
     if net == "xec":
         return sum(u[2] for u in await xec_utxos())
+    if net == "ultima":
+        return await ultima_balance()
     if net == "sol":
         return await sol_balance(token)
     if net == "trx":
@@ -2626,6 +2720,8 @@ async def wallet_decimals(net, token):
         return 18
     if net == "xec":
         return 2  # 1 XEC = 100 сатоши
+    if net == "ultima":
+        return 6
     if net == "sol":
         return await sol_decimals(token)
     if net == "trx":
@@ -2652,6 +2748,10 @@ async def wallet_send_all(net, token, to, memo=None):
         if memo:
             raise ExchangeError("eCash: Gate требует memo — эта сеть в боте memo не передаёт")
         return await xec_send_all(to)
+    if net == "ultima":
+        if memo:
+            raise ExchangeError("Ultima: Gate требует memo — эта сеть в боте memo не передаёт")
+        return await ultima_send_all(to)
     if net == "sol":
         return await sol_send_all(token, to)
     if net == "trx":
@@ -5775,6 +5875,7 @@ def _keys_text():
             f"👛 Waves (тот же EVM-ключ, адрес 3P…): {_safe_addr('waves')}\n"
             f"👛 MultiversX (EGLD): {_safe_addr('egld')}\n"
             f"👛 eCash (XEC, тот же EVM-ключ): {_safe_addr('xec')}\n"
+            f"👛 Ultima (ULTIMA, тот же EVM-ключ): {_safe_addr('ultima')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -7846,7 +7947,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
