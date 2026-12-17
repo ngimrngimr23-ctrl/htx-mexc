@@ -79,6 +79,7 @@ RPC_URLS = {
     "bsc": os.environ.get("BSC_RPC_URL") or "https://bsc-dataseed.bnbchain.org",
     "monad": os.environ.get("MONAD_RPC_URL") or "https://rpc.monad.xyz",
     "sui": os.environ.get("SUI_RPC_URL") or "https://fullnode.mainnet.sui.io:443",
+    "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
@@ -104,9 +105,10 @@ RPC_SPARES_BY_CHAIN = {
 _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal token|archive|api key|"
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "sui": "Sui", "atom": "Cosmos Hub",
-              "sol": "Solana", "trx": "Tron"}
-NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx")
+              "sol": "Solana", "trx": "Tron", "waves": "Waves"}
+NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
+               "waves": "WAVES"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "sui", "atom", "sol", "trx", "waves")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -117,6 +119,7 @@ NET_ALIASES = {
     "atom": {"ATOM", "COSMOS", "COSMOSHUB"},
     "sol": {"SOL", "SOLANA", "SPL"},
     "trx": {"TRX", "TRON", "TRC20"},
+    "waves": {"WAVES"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -2170,7 +2173,124 @@ async def theta_send_all(net, to):
         raise ExchangeError(f"Theta: перевод {tx_hash} не подтвердился за 5 мин — проверь в эксплорере")
 
 
+# ---------- Waves ----------
+# Кошелёк бота в Waves — его EVM-ключ: адрес 3P… — те же 20 байт, что 0x… (Waves поддерживает
+# кошельки MetaMask). Принимаем WAVES с HTX на 3P…, пересылаем на Gate «Ethereum-подобной» транзакцией
+# через шлюз ноды (/eth). Всё сверено с нодой mainnet: chain id 87; сумма value = вейвлеты × 10^10;
+# gasPrice строго 10 gwei; gasLimit = комиссия в вейвлетах (0.001 WAVES = 100000); nonce = время в мс;
+# id транзакции = base58(keccak(raw)); адрес отправителя нода выводит из подписи — совпадает с нашим 3P.
+WAVES_CHAIN = 87
+WAVES_GAS_PRICE = 10 ** 10
+WAVES_SCALE = 10 ** 10          # value в шлюзе = вейвлеты × 10^10
+WAVES_FEE = 100000              # 0.001 WAVES — минимальная комиссия перевода
+_B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+
+def _b58e(b):
+    n, out = int.from_bytes(b, "big"), ""
+    while n:
+        n, r = divmod(n, 58)
+        out = _B58[r] + out
+    return "1" * (len(b) - len(b.lstrip(b"\0"))) + out
+
+
+def _b58d(s):
+    n = 0
+    for c in s:
+        n = n * 58 + _B58.index(c)
+    b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+    return b"\0" * (len(s) - len(s.lstrip("1"))) + b
+
+
+def _waves_checksum(b):
+    from eth_utils import keccak
+    return keccak(hashlib.blake2b(b, digest_size=32).digest())[:4]
+
+
+def eth_to_waves(addr):
+    """0x… → 3P… (тот же аккаунт в Waves)."""
+    body = bytes([1, WAVES_CHAIN]) + bytes.fromhex(addr[2:].lower())
+    return _b58e(body + _waves_checksum(body))
+
+
+def waves_to_eth(addr):
+    """3P… → 0x…; адрес чужой сети или с неверной контрольной суммой — ошибка."""
+    try:
+        raw = _b58d(str(addr).strip())
+    except ValueError:
+        raw = b""
+    if len(raw) != 26 or raw[0] != 1 or raw[1] != WAVES_CHAIN or _waves_checksum(raw[:22]) != raw[22:]:
+        raise ExchangeError(f"Waves: это не адрес основной сети Waves: {addr}")
+    return "0x" + raw[2:22].hex()
+
+
+async def waves_get(path):
+    # Нода отвечает 403 на клиентов, которые представляются Python — ходим как браузер.
+    async with http().get(RPC_URLS["waves"] + path, headers=HTX_HEADERS, timeout=TIMEOUT) as r:
+        if r.status == 404:
+            return None
+        data = await r.json(content_type=None)
+    if isinstance(data, dict) and data.get("error") and r.status >= 400:
+        raise ExchangeError(f"Waves {path}: {data.get('message') or data.get('error')}")
+    return data
+
+
+async def waves_eth(method, params):
+    body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+    async with http().post(RPC_URLS["waves"] + "/eth", json=body, headers=HTX_HEADERS, timeout=TIMEOUT) as r:
+        data = await r.json(content_type=None)
+    res = data.get("result") if isinstance(data, dict) else None
+    if isinstance(data, dict) and data.get("error"):
+        raise ExchangeError(f"Waves {method}: {data['error'].get('message') or data['error']}")
+    if isinstance(res, dict) and res.get("error"):
+        raise ExchangeError(f"Waves {method}: {res.get('message') or res.get('error')}")
+    return res
+
+
+async def waves_balance(address):
+    """Доступные WAVES (вейвлеты) на адресе 3P…."""
+    d = await waves_get(f"/addresses/balance/details/{address}")
+    return int((d or {}).get("available") or 0)
+
+
+_waves_lock = asyncio.Lock()
+
+
+async def waves_send_all(to):
+    """Пересылает все доступные WAVES кошелька бота на 3P-адрес to (комиссия 0.001 WAVES из них же).
+    Возвращает (id транзакции, отправлено вейвлетов)."""
+    from eth_utils import keccak, to_checksum_address
+    to_eth = to_checksum_address(waves_to_eth(to))  # заодно проверка адреса Gate (сеть W, контрольная сумма)
+    acct = evm_account("waves")
+    me = eth_to_waves(acct.address)
+    async with _waves_lock:
+        avail = await waves_balance(me)
+        amount = avail - WAVES_FEE
+        if amount <= 0:
+            raise ExchangeError(f"Waves: на кошельке {me} нет WAVES для пересылки (доступно {avail / 1e8:g})")
+        tx = {"to": to_eth, "value": amount * WAVES_SCALE, "gas": WAVES_FEE, "gasPrice": WAVES_GAS_PRICE,
+              "nonce": int(time.time() * 1000), "chainId": WAVES_CHAIN, "data": b""}
+        signed = acct.sign_transaction(tx)
+        raw = bytes(getattr(signed, "raw_transaction", None) or getattr(signed, "rawTransaction"))
+        tx_id = _b58e(keccak(raw))
+        await waves_eth("eth_sendRawTransaction", ["0x" + raw.hex()])
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            await asyncio.sleep(4)
+            try:
+                info = await waves_get(f"/transactions/info/{tx_id}")
+            except ExchangeError:
+                continue
+            if info and info.get("height"):
+                if info.get("applicationStatus") not in (None, "succeeded"):
+                    raise ExchangeError(f"Waves: перевод {tx_id} не прошёл ({info.get('applicationStatus')})")
+                return tx_id, amount
+        raise ExchangeError(f"Waves: перевод {tx_id} не подтвердился за 5 мин — проверь в wavesexplorer.com")
+
+
 def wallet_address(net):
+    if net == "waves":
+        return eth_to_waves(evm_account("waves").address)
     if net == "sol":
         return sol_keys()[2]
     if net == "trx":
@@ -2185,6 +2305,8 @@ def wallet_address(net):
 async def wallet_balance(net, token):
     if token == THETA_TOKEN:
         return (await theta_account(evm_account(net).address))[0]
+    if net == "waves":
+        return await waves_balance(wallet_address("waves"))
     if net == "sol":
         return await sol_balance(token)
     if net == "trx":
@@ -2199,6 +2321,8 @@ async def wallet_balance(net, token):
 async def wallet_decimals(net, token):
     if token == THETA_TOKEN:
         return 18
+    if net == "waves":
+        return 8
     if net == "sol":
         return await sol_decimals(token)
     if net == "trx":
@@ -2213,6 +2337,10 @@ async def wallet_decimals(net, token):
 async def wallet_send_all(net, token, to, memo=None):
     if token == THETA_TOKEN:
         return await theta_send_all(net, to)
+    if net == "waves":
+        if memo:
+            raise ExchangeError("Waves: Gate требует memo — эта сеть в боте memo не передаёт")
+        return await waves_send_all(to)
     if net == "sol":
         return await sol_send_all(token, to)
     if net == "trx":
@@ -5333,6 +5461,7 @@ def _keys_text():
             f"👛 Cosmos Hub: {cosmos}\n"
             f"👛 Solana: {_safe_addr('sol')}\n"
             f"👛 Tron: {_safe_addr('trx')}\n"
+            f"👛 Waves (тот же EVM-ключ, адрес 3P…): {_safe_addr('waves')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -7404,7 +7533,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6, "waves": 8}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
