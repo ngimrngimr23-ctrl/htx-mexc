@@ -1674,8 +1674,31 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     if not cands:
         return []
     cands.sort(reverse=True)
+    names_ = {"htx": "HTX", "gate": "Gate", **exchanges.TITLES}
+    log = {}  # (pair, b, sl) → запись для данных (/arb_data): связка доп. бирж и чем кончилась
+
+    def _log(pair, b, sl, sp, out, **kw):
+        qb, qs = data[b][pair], data[sl][pair]
+        log[(pair, b, sl)] = dict({"c": pair[:-4], "hc": None, "dir": f"{names_[b]}>{names_[sl]}", "sp": round(sp, 3),
+                                   "bp": qb["ask"], "spp": qs["bid"], "thr": thr, "usd": None, "avg": None, "net": None,
+                                   "fee": None, "route": None, "ca": None, "wu": None, "hv": round(qb["vol"]),
+                                   "gv": round(qs["vol"]), "first": None, "out": out, "auto": None}, **kw)
+    for sp, pair, b, sl, _ in cands[MULTI_MAX_CANDIDATES:]:
+        _log(pair, b, sl, sp, "top")  # не вошла в число связок, по которым за проход грузим стаканы
     cands = cands[:MULTI_MAX_CANDIDATES]
     debug_stats["multi_candidates"] = len(cands)
+    try:
+        return await _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, gate_contracts, now)
+    finally:
+        try:
+            for row in log.values():
+                datalog.log.add("sig", row)
+        except Exception as e:
+            print(f"[datalog] сигналы доп. бирж: {type(e).__name__} {e}", flush=True)
+
+
+async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, gate_contracts, now):
+    """Стаканы, сети, чистый спред, халяль, медиана и текст сигнала по связкам с доп. биржами."""
 
     dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
     bxn = await exchanges.nets_bingx(http_session) if "bingx" in data else {}
@@ -1706,28 +1729,40 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         qb, qs = data[b][pair], data[sl][pair]
         bbook, sbook = (None, None) if isinstance(res, Exception) else res
         if not bbook or not sbook:
+            _log(pair, b, sl, sp, "book")
             continue
         route = sq.find_route_any(nets(b, coin), nets(sl, coin))
+        _log(pair, b, sl, sp, "?", route=route.get("state"), ca=route.get("contract"))
         if settings["check_contracts"] and route["contract"] == "mismatch":
+            log[(pair, b, sl)]["out"] = "contract"
             continue
         if settings["require_transferable"] and route["state"] == "closed":
+            log[(pair, b, sl)]["out"] = "closed"
             continue
         fee = (route.get("best") or {}).get("fee")
         fee_usd = fee * qb["ask"] if fee is not None else None
         trade_fees = fees[b] + fees[sl]
         r = sq.arb_volume_net(bbook[1], sbook[0], trade_fees, fee_usd or 0.0, thr)
+        row = log[(pair, b, sl)]
+        row["fee"] = round(fee_usd, 3) if fee_usd is not None else None
         if r["cost"] is None:
+            row["out"] = "net"
             continue
         tradable, gross, net = r["cost"], r["gross"], r["net"]
+        row.update(usd=round(tradable, 2), avg=round(gross, 3), net=round(net, 3))
         if settings["min_turnover_usd"] > 0 and tradable < settings["min_turnover_usd"]:
+            row["out"] = "mt"
             continue
         if settings["min_profit_usd"] > 0 and tradable * net / 100 < settings["min_profit_usd"]:
+            row["out"] = "mp"
             continue
         send, halal_line, _ = await halal_gate(coin, pair)
         if send is None:
+            row["out"] = "halal_later"
             continue
         alert_memory[f"{pair}|{b}>{sl}"] = {"time": prev["time"] if prev else now, "last_msg": now, "spread": sp}
         if not send:
+            row["out"] = "halal"
             continue
         # Сверка с медианой цены по рынку (@SpreaderApp), как в автоарбитраже: медиана не ниже цены
         # продажи больше доли спреда (/arb_markets pct). Иначе задрана одна биржа продажи — сигнал не шлём.
@@ -1739,11 +1774,13 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
                                                float(arbitrage.arb.get("auto_median_share", 50)))
                 if not ok_m:
                     debug_stats["multi_median_blocked"] = debug_stats.get("multi_median_blocked", 0) + 1
+                    row["out"] = "median"
                     continue
                 market_line = "📊 Рынок: " + html.escape(why_m.replace("к Gate", f"к {names[sl]}"))
             else:
                 market_line = f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
         debug_stats["multi_alerts"] += 1
+        row["out"] = "sent"
         B, S = names[b], names[sl]
         best = route.get("best")
         if route["state"] == "open" and best:
