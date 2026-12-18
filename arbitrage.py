@@ -6547,6 +6547,87 @@ async def usdt_capital():
     return sum((v for _, v in parts), D(0)), parts, errs
 
 
+async def bid_prices():
+    """Цены покупателя (лучший bid) всех пар к USDT одним запросом с каждой биржи:
+    ({монета HTX: bid}, {монета Gate: bid}, [ошибки])."""
+    hx, gt, errs = {}, {}, []
+    try:
+        async with http().get("https://api.huobi.pro/market/tickers", headers=HTX_HEADERS, timeout=TIMEOUT) as r:
+            data = await r.json(content_type=None)
+        for t in (data or {}).get("data") or []:
+            s = str(t.get("symbol") or "")
+            if s.endswith("usdt") and t.get("bid"):
+                hx[s[:-4].upper()] = D(str(t["bid"]))
+    except Exception as e:
+        errs.append(f"цены HTX: {type(e).__name__}")
+    try:
+        async with http().get("https://api.gateio.ws/api/v4/spot/tickers", timeout=TIMEOUT) as r:
+            data = await r.json(content_type=None)
+        for t in data if isinstance(data, list) else []:
+            cp = str(t.get("currency_pair") or "")
+            if cp.endswith("_USDT") and t.get("highest_bid"):
+                gt[cp[:-5].upper()] = D(str(t["highest_bid"]))
+    except Exception as e:
+        errs.append(f"цены Gate: {type(e).__name__}")
+    return hx, gt, errs
+
+
+async def deals_in_transit(gate_bal):
+    """Монеты идущих сделок, которые ушли с HTX, но ещё не зачислены на Gate (едут на кошелёк бота,
+    лежат на нём или едут на Gate): {монета: кол-во}. gate_bal — {монета Gate: свободно + в ордерах}."""
+    out = {}
+    for coin, d in list(deals.items()):
+        if d.get("sell_manual") and d.get("manual_seen"):
+            continue  # продаёшь сам и монеты уже дошли до Gate — дальше они на Gate (или уже не наши)
+        sent = sum((D(b["amount"]) for b in d.get("batches") or [] if b.get("ok")), D(0))
+        if sent <= 0:
+            continue
+        arrived = _dd(d, "sold_qty")
+        if d.get("gate_baseline") is not None:
+            arrived += max(D(0), D(gate_bal.get(coin.upper(), 0)) - D(d["gate_baseline"]))
+        left = sent - arrived
+        if left > 0:
+            try:  # вывод ещё обрабатывается на HTX — эти монеты пока в «заморожено» HTX, уже посчитаны там
+                left -= (await htx_balance(hcoin(coin, d["cfg"])))[1]
+            except Exception:
+                pass
+        if left > 0:
+            out[coin.upper()] = out.get(coin.upper(), D(0)) + left
+    return out
+
+
+async def coins_capital(htx_bal, gate_bal):
+    """Монеты (не USDT) на HTX, на Gate и в пути между ними — по текущей цене покупателя.
+    Возвращает (сумма $, [(где, $)], [(монета, кол-во, $, где)], [ошибки])."""
+    hx, gt, errs = await bid_prices()
+    items = []
+
+    def add(coin, q, price, where):
+        if price and q > 0:
+            items.append((coin, q, q * price, where))
+
+    for c, q in (htx_bal or {}).items():
+        if c != "USDT":
+            add(c, q, hx.get(c) or gt.get(c), "HTX")
+    for c, q in (gate_bal or {}).items():
+        c = str(c).upper()
+        if c != "USDT":
+            add(c, q, gt.get(c) or hx.get(c), "Gate")
+    try:
+        for c, q in (await deals_in_transit({str(k).upper(): v for k, v in (gate_bal or {}).items()})).items():
+            add(c, q, gt.get(c) or hx.get(c), "в пути на Gate")
+    except Exception as e:
+        errs.append(f"монеты в пути: {_err(e)[:60]}")
+    if htx_bal is None:
+        errs.append("монеты на HTX")
+    if gate_bal is None:
+        errs.append("монеты на Gate")
+    places = {}
+    for _, _, usd, where in items:
+        places[where] = places.get(where, D(0)) + usd
+    return sum(places.values(), D(0)), list(places.items()), sorted(items, key=lambda x: -x[2]), errs
+
+
 @router.message(Command("arb_stats"))
 async def cmd_stats(message: types.Message):
     """Сделки и прибыль за сутки / неделю / месяц по истории бирж — по всем монетам."""
@@ -6679,11 +6760,23 @@ async def cmd_stats(message: types.Message):
         books[asset] = (trades, tops, uses, lots, opening)
 
     blocks = ["📊 <b>Итоги по всем сделкам HTX и Gate</b>" + (" (и старым на MEXC)" if mexc_tr is not None else "")]
-    capital, cap_parts, cap_err = await usdt_capital()
-    blocks.append(f"💼 Капитал — USDT, доступный боту сейчас: <b>{_money(capital)}$</b> ("
+    (usdt, cap_parts, cap_err), (coins_usd, coin_places, coin_items, coin_err) = await asyncio.gather(
+        usdt_capital(), coins_capital(hb, gb))
+    capital = usdt + coins_usd
+    shown = [x for x in coin_items if x[2] >= 1][:12]
+    rest = coins_usd - sum((x[2] for x in shown), D(0))
+    coin_lines = "".join(f"\n   · {c} {_qty(q)} шт. ≈ {_money(v)}$ ({w})" for c, q, v, w in shown)
+    if rest >= D("0.01"):
+        coin_lines += f"\n   · мелкие остатки ≈ {_money(rest)}$"
+    blocks.append(f"💼 Капитал сейчас: <b>{_money(capital)}$</b>"
+                  f"\n• USDT {_money(usdt)}$ ("
                   + ", ".join(f"{k} {_money(v)}" for k, v in cap_parts if v > 0) + ")"
-                  + (f"\n⚠️ Не посчитал: {html.escape(', '.join(cap_err))}" if cap_err else "")
-                  + "\n<i>% прибыли за период — от этого капитала.</i>")
+                  + f"\n• монеты {_money(coins_usd)}$"
+                  + (" (" + ", ".join(f"{k} {_money(v)}" for k, v in coin_places) + ")" if coin_places else "")
+                  + coin_lines
+                  + (f"\n⚠️ Не посчитал: {html.escape(', '.join(cap_err + coin_err))}" if cap_err or coin_err else "")
+                  + "\n<i>Монеты — по текущей цене покупателя (за сколько продались бы сейчас). "
+                    "% прибыли за период — от всего капитала.</i>")
     if problems:
         blocks.append("⚠️ <b>Не удалось получить</b> (итог может быть неполным): " + "; ".join(problems))
     for title, since in periods:
