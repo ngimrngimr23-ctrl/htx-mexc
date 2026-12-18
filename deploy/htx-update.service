@@ -1,0 +1,6 @@
+[Unit]
+Description=htx-mexc: pull main from GitHub, restart bot on change
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/htx-mexc/deploy/update.sh

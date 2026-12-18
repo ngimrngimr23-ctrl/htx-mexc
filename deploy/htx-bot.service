@@ -1,0 +1,17 @@
+[Unit]
+Description=htx-mexc Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/htx-mexc
+EnvironmentFile=/opt/htx-mexc/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/htx-mexc/venv/bin/python spread_scanner_bot.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

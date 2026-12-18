@@ -1,0 +1,11 @@
+[Unit]
+Description=htx-mexc ops page (logs/status, behind Caddy)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/htx-mexc/deploy/ops_server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
