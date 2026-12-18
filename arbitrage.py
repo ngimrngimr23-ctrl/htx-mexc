@@ -914,6 +914,69 @@ async def gate_sold_since(sym, since):
     return qty, quote
 
 
+async def gate_flash_sold_since(coin, since):
+    """Продажи монеты за USDT через «Конвертацию» Gate (flash swap) с момента since: (кол-во, получено USDT).
+    В истории спотовых сделок их нет — продажу в приложении через «Конвертировать» иначе бот не увидит."""
+    qty, quote, page = D(0), D(0), 1
+    while page <= 20:
+        rows = await gate_req("GET", "/flash_swap/orders", {"status": 1, "sell_currency": coin.upper(),
+                                                           "buy_currency": "USDT", "limit": 100, "page": page}) or []
+        old = False
+        for r in rows:
+            t = float(r.get("create_time") or 0)
+            t = t / 1000 if t > 1e11 else t
+            if t < since:
+                old = True
+                continue
+            qty += D(str(r.get("sell_amount") or 0))
+            quote += D(str(r.get("buy_amount") or 0))
+        if len(rows) < 100 or old:
+            break
+        page += 1
+    return qty, quote
+
+
+async def gate_flash_orders(since):
+    """Все успешные «Конвертации» Gate (flash swap) к USDT с момента since:
+    [(время, монета, "sell"|"buy", кол-во монеты, USDT)]. Для /arb_stats — продажи и покупки мимо спота."""
+    out, page = [], 1
+    while page <= 50:
+        rows = await _hist_req(gate_req, "GET", "/flash_swap/orders", {"status": 1, "limit": 100, "page": page}) or []
+        old = False
+        for r in rows:
+            t = float(r.get("create_time") or 0)
+            t = t / 1000 if t > 1e11 else t
+            if t < since:
+                old = True
+                continue
+            sc, bc = str(r.get("sell_currency") or "").upper(), str(r.get("buy_currency") or "").upper()
+            sa, ba = D(str(r.get("sell_amount") or 0)), D(str(r.get("buy_amount") or 0))
+            if bc == "USDT" and sc not in STABLES:
+                out.append((t, sc, "sell", sa, ba))
+            elif sc == "USDT" and bc not in STABLES:
+                out.append((t, bc, "buy", ba, sa))
+        if len(rows) < 100 or old:
+            break
+        page += 1
+    return out
+
+
+async def deal_sales(d, since=None):
+    """Сколько монет сделки продано на Gate и за сколько — по истории: спот (бот или ты вручную) +
+    «Конвертация». Если по паре продано больше, чем пришло по сделке, берём долю сделки."""
+    since = d["started"] if since is None else since
+    sold, proceeds = await gate_sold_since(gsym(d["coin"]), since)
+    try:
+        fq, fu = await gate_flash_sold_since(d["coin"], since)
+        sold, proceeds = sold + fq, proceeds + fu
+    except Exception as e:
+        print(f"[arb] конвертации Gate по {d['coin']}: {_err(e)[:120]}", flush=True)
+    fwd = _dd(d, "forwarded")
+    if sold > fwd > 0:
+        sold, proceeds = fwd, proceeds * fwd / sold
+    return sold, proceeds
+
+
 async def gate_place(sym, side, tif, qty, price):
     """Лимитный ордер. tif: gtc — стоит в стакане, ioc — только по встречным ордерам."""
     data = await gate_req("POST", "/spot/orders", body={
@@ -4765,15 +4828,28 @@ async def settle_from_history(d, force=False):
     left = await gate_total(coin) - D(d["gate_baseline"])
     if left > fwd * D("0.03"):
         return False  # монеты сделки ещё лежат на Gate — их продают (бот или ты)
+    fwd_ts = [b["fwd_at"] for b in d["batches"] if b.get("fwd_at")]
+    first_fwd = min(fwd_ts) - 60 if fwd_ts else d["started"] - 60
     dep, out = D(0), D(0)
-    for x in await gate_transfers(d["started"] - 60, time.time()):
+    for x in await gate_transfers(min(first_fwd, d["started"] - 60), time.time()):
         if x["asset"] == coin:
             if x["kind"] == "deposit":
                 dep += x["amount"]
             else:
                 out += x["amount"]
     if dep < fwd * D("0.9"):
-        return False  # монеты ещё не зачислены на Gate — едут
+        # Депозит в истории Gate не нашёлся (или ещё не отмечен «зачислен»), но монет сделки на Gate нет.
+        # Продажи по истории (спот + «Конвертация») покрывают пересланное — значит, дошли и проданы.
+        # Только продажи ПОСЛЕ отправки на Gate (раньше этих монет там не было) и не раньше чем через
+        # 3 мин. после последней отправки — чужие продажи той же монеты не примем за монеты сделки.
+        if fwd_ts and time.time() - max(fwd_ts) < 180:
+            return False
+        try:
+            sold, _ = await deal_sales(d, since=first_fwd + 60)
+        except Exception:
+            return False
+        if sold < fwd * D("0.9"):  # в истории — и продажи бота, и твои
+            return False  # монеты ещё не зачислены на Gate — едут
     d["sell_manual"] = True
     d["manual_sold"] = True
     if out > 0:
@@ -5580,25 +5656,41 @@ async def _sell_alarm(d, alarm, target, breakeven, floor):
         alarm_update(alarm["id"], text)
 
 
-async def finish_deal(d):
+UNSETTLED_CHECK_SEC = 300       # сделки без найденных продаж: как часто перепроверять историю Gate
+UNSETTLED_GIVE_UP_SEC = 2 * 86400  # и сколько всего ждать
+
+
+async def finish_deal(d, recheck=False):
+    """Итог сделки. True — итог отправлен (или считать нечего). False — продаж в истории Gate пока нет:
+    сделка ждёт в arb["unsettled"], история перепроверяется каждые 5 мин. (и в /arb_stats)."""
     cost = _dd(d, "cost")
     if _dd(d, "qty") <= 0:
-        return  # ничего не вывели (или вывод не прошёл — тогда итог даст аварийная продажа)
-    # Продано — по истории сделок Gate (учитывает и ручные продажи).
+        return True  # ничего не вывели (или вывод не прошёл — тогда итог даст аварийная продажа)
+    # Продано — по истории Gate: спот (бот или ты вручную) + «Конвертация».
     try:
-        sold, proceeds = await gate_sold_since(gsym(d['coin']), d["started"])
-        fwd = _dd(d, "forwarded")
-        if sold > fwd > 0:  # продано больше, чем пришло по сделке: берём долю сделки
-            sold, proceeds = fwd, proceeds * fwd / sold
-    except Exception:
+        sold, proceeds = await deal_sales(d)
+    except Exception as e:
+        print(f"[arb] итог {d['coin']}: история Gate не прочиталась: {_err(e)[:120]}", flush=True)
         sold, proceeds = _dd(d, "sold_qty"), _dd(d, "proceeds")
+        if sold <= 0:
+            sold = None  # история не прочиталась — это не «продаж нет», перепроверим
     out_q = D(d.get("gate_withdrawn") or 0)
     out_note = (f"\n{fmt(out_q)} шт. выведено с Gate — их продажу (на другой бирже) бот не видит."
                 if out_q > 0 else "")
-    if sold <= 0:
-        await notify(f"ℹ️ <b>{d['coin']}</b>: монеты сделки ушли с Gate, но продаж в истории Gate не видно — "
-                     f"итог не считаю. Куплено на HTX за {fmt(cost)}$.{out_note}")
-        return
+    if not sold or sold <= 0:
+        if out_q >= _dd(d, "forwarded") * D("0.9") > 0:
+            await notify(f"ℹ️ <b>{d['coin']}</b>: монеты сделки выведены с Gate — продажу на другой бирже бот "
+                         f"не видит, итог не считаю. Куплено на HTX за {fmt(cost)}$.{out_note}")
+            return True
+        pend = arb.setdefault("unsettled", [])
+        if not recheck:
+            d["unsettled_since"] = time.time()
+            pend.append(json.loads(json.dumps(d, default=_json_default)))  # в arb:config — только JSON-типы
+            del pend[:-30]
+            await notify(f"⏳ <b>{d['coin']}</b>: монеты сделки ушли с Gate, но продаж в истории Gate пока не видно "
+                         f"(ни спот, ни «Конвертация»). Итог пришлю, как только продажа появится в истории — "
+                         f"проверяю каждые 5 мин. и при /arb_stats. Куплено на HTX за {fmt(cost)}$.{out_note}")
+        return False
     fwd = _dd(d, "forwarded")
     full_cost = cost
     if out_q > 0 and fwd > 0 and sold < fwd * D("0.97"):
@@ -5623,7 +5715,40 @@ async def finish_deal(d):
         f"за {fmt(full_cost)}$\n"
         f"Выведено с HTX (после комиссий): {fmt(d['qty'])} шт., дошло до Gate: {fmt(d['forwarded'])} шт.\n"
         f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$\n"
-        f"Итог: <b>{pnl:+.2f}$</b> ({(pnl / cost * 100 if cost else 0):+.2f}%)" + out_note)
+        f"Итог: <b>{pnl:+.2f}$</b> ({(pnl / cost * 100 if cost else 0):+.2f}%)" + out_note
+        + ("\n<i>Итог найден при повторной проверке истории Gate.</i>" if recheck else ""))
+    return True
+
+
+async def recheck_unsettled(force=False):
+    """Сделки, закрытые без найденных продаж: перепроверка истории Gate. Возвращает монеты, по которым
+    итог найден (и отправлен)."""
+    pend = arb.get("unsettled") or []
+    done, found = [], []
+    for d in list(pend):
+        if not force and time.time() - d.get("unsettled_at", 0) < UNSETTLED_CHECK_SEC:
+            continue
+        d["unsettled_at"] = time.time()
+        if await finish_deal(d, recheck=True):
+            done.append(d)
+            found.append(d["coin"])
+        elif time.time() - d.get("unsettled_since", 0) > UNSETTLED_GIVE_UP_SEC:
+            done.append(d)
+            await notify(f"ℹ️ <b>{d['coin']}</b>: за 2 дня продаж монет сделки в истории Gate так и не нашёл "
+                         f"(ни спот, ни «Конвертация») — итог не считаю. Куплено на HTX за {fmt(_dd(d, 'cost'))}$.")
+    if done:
+        arb["unsettled"] = [d for d in pend if all(d is not x for x in done)]
+        await save()
+    return found
+
+
+async def unsettled_loop():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await recheck_unsettled()
+        except Exception as e:
+            print(f"[arb] перепроверка итогов: {_err(e)[:200]}", flush=True)
 
 
 # ---------- аварийная продажа на HTX ----------
@@ -6574,6 +6699,19 @@ def asset_period(trades, uses, since):
     return r
 
 
+def _left_note(left, where):
+    """Строка «не продано» в /arb_stats с тем, где эти монеты сейчас (HTX / Gate / в пути)."""
+    have = sum(where.values(), D(0))
+    places = ", ".join(f"{k} {_qty(v)}" for k, v in where.items() if v > 0)
+    if have >= left * D("0.98"):
+        return f"⏳ не продано {_qty(left)} шт. (сейчас: {places})"
+    if have <= left * D("0.02"):
+        return (f"↗️ {_qty(left)} шт. ушли с HTX/Gate без продажи там (вывод на другую биржу?) — "
+                f"продажу вне HTX/Gate бот не видит")
+    return (f"⏳ не продано {_qty(left)} шт.: на биржах и в пути сейчас {_qty(have)} ({places}), "
+            f"остальные {_qty(left - have)} шт. ушли с HTX/Gate без продажи там — её бот не видит")
+
+
 def _money(x):
     return f"{x:,.2f}".replace(",", " ")
 
@@ -6718,6 +6856,11 @@ async def cmd_stats(message: types.Message):
             settle_err.append(f"{coin}: {_err(e)[:60]}")
     if settled:
         await save()
+    try:  # сделки, закрытые без найденных продаж, — ещё раз по истории Gate (спот + «Конвертация»)
+        resettled = await recheck_unsettled(force=True)
+    except Exception as e:
+        resettled = []
+        settle_err.append(f"итоги без продаж: {_err(e)[:60]}")
     now = time.time()
     since_all = now - STATS_DAYS * 86400
     periods = [("Сутки", now - 86400), ("Неделя", now - 7 * 86400), ("Месяц", now - 30 * 86400)]
@@ -6747,11 +6890,12 @@ async def cmd_stats(message: types.Message):
         except Exception:
             return None
 
-    gate_tr, mexc_tr, hb, gb, recent = await asyncio.gather(
+    gate_tr, mexc_tr, hb, gb, recent, flash = await asyncio.gather(
         safe("Gate депозиты/выводы", gate_transfers(since_all, now)),
         quiet(mexc_transfers(since_all, now)) if old_mexc else asyncio.sleep(0, None),
         safe("HTX балансы", htx_all_balances()), safe("Gate балансы", gate_all_balances()),
-        safe("HTX сделки за 48 ч", htx_recent_assets()))
+        safe("HTX сделки за 48 ч", htx_recent_assets()),
+        quiet(gate_flash_orders(since_all)))  # «Конвертация» Gate: нет прав у ключа — просто без неё
     def norm(a):  # PROPY → PRO, MONAD → MON; MAGIC-ARB, ZIL-ZILEVM, USDT-BSC — та же монета в другой сети
         a = str(a).upper().split("-")[0]
         return htx2asset.get(a, a)
@@ -6769,6 +6913,7 @@ async def cmd_stats(message: types.Message):
         known.pop(k)  # давно без сделок (или запомнено старой версией без времени) — не нужна
     assets = {norm(c) for c in arb["coins"]} | {norm(c) for c in (recent or set())} | {norm(c) for c in known}
     assets |= {str(x["asset"]).upper().split("-")[0] for x in (gate_tr or []) + (mexc_tr or [])}
+    assets |= {c for _, c, _, _, _ in flash or []}
     assets = {a for a in assets if a and a not in STABLES}
     htx_tr = await safe("HTX депозиты/выводы",
                         htx_transfers(since_all, sorted(asset2htx.get(a, a) for a in assets)))
@@ -6808,7 +6953,9 @@ async def cmd_stats(message: types.Message):
                 return asset, None
         if old_mexc:
             mrows = await quiet(mexc_trades(f"{asset}USDT", since_all, now)) or []
-        return asset, _trade_events(asset, hrows, hc, grows, mrows)
+        ev = _trade_events(asset, hrows, hc, grows, mrows)
+        ev += [(t, "Gate", side, q, usd, D(0)) for t, c, side, q, usd in flash or [] if c == asset]
+        return asset, ev
 
     async def progress():
         last = ""
@@ -6860,9 +7007,28 @@ async def cmd_stats(message: types.Message):
                   + (f"\n⚠️ Не посчитал: {html.escape(', '.join(cap_err + coin_err))}" if cap_err or coin_err else "")
                   + "\n<i>Монеты — по текущей цене покупателя (за сколько продались бы сейчас). "
                     "% прибыли за период — от всего капитала.</i>")
+    # Где непроданные монеты сейчас на самом деле: HTX, Gate, в пути. Чего там нет — ушло с бирж мимо
+    # продажи на HTX/Gate (вывели на другую биржу, продали там) — так и пишем, а не «не продано».
+    held = {}
+    for c, q in (hb or {}).items():
+        held.setdefault(norm(c), {}).setdefault("HTX", D(0))
+        held[norm(c)]["HTX"] += q
+    for c, q in (gb or {}).items():
+        c = str(c).upper().split("-")[0]
+        held.setdefault(c, {}).setdefault("Gate", D(0))
+        held[c]["Gate"] += q
+    for c, q, _, w in coin_items:
+        if w == "в пути на Gate":
+            held.setdefault(c, {})["в пути"] = q
     if settled:
         blocks.append("🔄 Сверил сделки с историей Gate: <b>" + ", ".join(settled) + "</b> — монеты уже ушли с Gate "
                       "(продано вручную или выведено), а бот считал сделку идущей. Закрываю, итог — отдельным сообщением.")
+    if resettled:
+        blocks.append("🔄 Нашёл в истории Gate продажи по закрытым без итога сделкам: <b>" + ", ".join(resettled)
+                      + "</b> — итог отдельным сообщением.")
+    waiting = [d["coin"] for d in arb.get("unsettled") or []]
+    if waiting:
+        blocks.append("⏳ Жду продаж в истории Gate (итог пока не посчитан): " + ", ".join(f"<b>{c}</b>" for c in waiting))
     active = [(c, deal_stage(d)) for c, d in deals.items() if c not in settled]
     if active:
         blocks.append("⏳ Идут сделки: " + "; ".join(f"<b>{c}</b> — {st}" for c, st in sorted(active)))
@@ -6885,7 +7051,7 @@ async def cmd_stats(message: types.Message):
             if r["unm_q"] > r["sell_q"] * D("0.001"):
                 notes.append(f"⚠️ {_qty(r['unm_q'])} шт. продано без покупки за {STATS_DAYS} дн. (старые) — не в прибыли")
             if r["p_left"] > r["p_bought"] * D("0.002") and r["buy_q"]:
-                notes.append(f"⏳ не продано {_qty(r['p_left'])} шт.")
+                notes.append(_left_note(r["p_left"], held.get(asset) or {}))
             if notes:
                 line += "\n   " + " · ".join(notes)
             rows.append((abs(r["pnl"]), line))
@@ -8548,7 +8714,7 @@ async def start():
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
              asyncio.create_task(gate_sweep_loop()), asyncio.create_task(datalog.log.loop()),
-             asyncio.create_task(capital_log_loop())]
+             asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop())]
     if loaded:
         tasks += await _resume()
     else:
