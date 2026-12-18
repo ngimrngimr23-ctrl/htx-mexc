@@ -748,6 +748,7 @@ def set_gate_key(key, secret, source):
     GATE_API_KEY, GATE_API_SECRET = (key or None), (secret or None)
     GATE_KEY_SOURCE["from"] = source if key else None
     _gate_mode["ts"] = 0.0  # режим счёта — перепроверить уже с новым ключом
+    _gate_mode["unified"] = None
 
 
 GATE_HOST = "https://api.gateio.ws"
@@ -838,19 +839,39 @@ async def gate_symbol(sym):
     return info
 
 
-_gate_mode = {"ts": 0.0, "unified": False}
+_gate_mode = {"ts": 0.0, "unified": None}
+
+
+def _no_unified_access(e):
+    """Ключ без прав на запрос режима счёта — тогда это обычный счёт (единый ключ видел бы)."""
+    t = str(e).upper()
+    return "FORBIDDEN" in t or "PERMISSION" in t or "NOT_FOUND" in t
 
 
 async def gate_unified():
     """Включён ли на Gate «Единый счёт»: тогда балансы — в /unified/accounts, а ордера —
-    с account=unified. Режим перепроверяем раз в 10 мин.; нет прав на запрос — считаем обычный."""
-    if time.time() - _gate_mode["ts"] > 600:
+    с account=unified. Режим перепроверяем раз в 10 мин. Сбой проверки (лимит запросов, ошибка Gate)
+    режим НЕ меняет: раньше любая ошибка на 10 мин. переключала бота на «обычный счёт» — он читал баланс
+    не с того счёта, видел 0 монет, не продавал их и решал, что монеты сделки ушли с Gate. Режим ещё ни разу
+    не узнан — берём запомненный в Upstash; нет и его — ошибка наверх (лучше пропустить шаг, чем
+    сделать его по неверному балансу). Нет прав на запрос режима — обычный счёт."""
+    if _gate_mode["unified"] is None or time.time() - _gate_mode["ts"] > 600:
         try:
             data = await gate_req("GET", "/unified/unified_mode")
-            _gate_mode["unified"] = str((data or {}).get("mode") or "classic") != "classic"
-        except ExchangeError:
-            _gate_mode["unified"] = False
+            mode = str((data or {}).get("mode") or "classic") != "classic"
+        except ExchangeError as e:
+            if not _no_unified_access(e):
+                known = _gate_mode["unified"] if _gate_mode["unified"] is not None else arb.get("gate_unified")
+                if known is None:
+                    raise
+                _gate_mode["unified"] = known
+                _gate_mode["ts"] = time.time() - 570  # проверим ещё раз через 30 сек.
+                print(f"[arb] режим счёта Gate не проверился ({_err(e)[:100]}) — оставляю прежний", flush=True)
+                return known
+            mode = False
+        _gate_mode["unified"] = mode
         _gate_mode["ts"] = time.time()
+        arb["gate_unified"] = mode  # после перезапуска — сразу верный режим, даже если Gate не ответит
     return _gate_mode["unified"]
 
 
@@ -4809,9 +4830,9 @@ HIST_SETTLE_SEC = 60  # как часто сделка, ждущая прода�
 async def settle_from_history(d, force=False):
     """Монеты сделки ушли с Gate мимо бота (продал вручную, вывел на другую биржу) — сверка по истории Gate.
     По балансу это видно не всегда: если монеты продали за секунды после зачисления, бот их на Gate
-    так и не увидел и ждал бы вечно. Здесь: депозиты Gate с начала сделки покрывают всё, что переслано,
-    а на Gate от сделки почти ничего не осталось — значит, монеты ушли, сделку закрываем (итог посчитает
-    finish_deal по истории продаж). Возвращает True, если сделку можно закрывать."""
+    так и не увидел и ждал бы вечно. Здесь: на Gate от сделки почти ничего не осталось, и история Gate
+    показывает, куда монеты ушли (продажи и выводы после отправки на Gate покрывают пересланное), — сделку
+    закрываем (итог посчитает finish_deal по истории продаж). Возвращает True, если сделку можно закрывать."""
     if d.get("manual_sold"):
         return True
     if d.get("buying") or d.get("order") or d.get("ioc") or d.get("sell") or d.get("forwarding"):
@@ -4828,28 +4849,32 @@ async def settle_from_history(d, force=False):
     left = await gate_total(coin) - D(d["gate_baseline"])
     if left > fwd * D("0.03"):
         return False  # монеты сделки ещё лежат на Gate — их продают (бот или ты)
+    # Монет сделки на балансе Gate не видно. Одного этого мало: баланс мог прочитаться не с того счёта или
+    # монеты «спрятались» под остатком, бывшим до сделки (так DKA «ушли», хотя лежали на месте). Закрываем,
+    # только когда история Gate показывает, КУДА они ушли: продажи (спот бота и твои, «Конвертация») и выводы
+    # после отправки на Gate покрывают пересланное. Не раньше чем через 3 мин. после последней отправки.
     fwd_ts = [b["fwd_at"] for b in d["batches"] if b.get("fwd_at")]
+    if fwd_ts and time.time() - max(fwd_ts) < 180:
+        return False
     first_fwd = min(fwd_ts) - 60 if fwd_ts else d["started"] - 60
     dep, out = D(0), D(0)
-    for x in await gate_transfers(min(first_fwd, d["started"] - 60), time.time()):
+    for x in await gate_transfers(first_fwd, time.time()):
         if x["asset"] == coin:
             if x["kind"] == "deposit":
                 dep += x["amount"]
             else:
                 out += x["amount"]
-    if dep < fwd * D("0.9"):
-        # Депозит в истории Gate не нашёлся (или ещё не отмечен «зачислен»), но монет сделки на Gate нет.
-        # Продажи по истории (спот + «Конвертация») покрывают пересланное — значит, дошли и проданы.
-        # Только продажи ПОСЛЕ отправки на Gate (раньше этих монет там не было) и не раньше чем через
-        # 3 мин. после последней отправки — чужие продажи той же монеты не примем за монеты сделки.
-        if fwd_ts and time.time() - max(fwd_ts) < 180:
+    try:
+        sold, _ = await deal_sales(d, since=first_fwd)
+    except Exception:
+        return False
+    if sold + out < fwd * D("0.9"):
+        # Куда ушли — не видно. Закрываем (итог — когда продажа найдётся), только если монеты зачислены,
+        # а на Gate этой монеты нет вовсе (не только сверх остатка до сделки) уже 30 мин. после отправки.
+        if dep < fwd * D("0.9") or time.time() - max(fwd_ts or [d["started"]]) < 1800:
             return False
-        try:
-            sold, _ = await deal_sales(d, since=first_fwd + 60)
-        except Exception:
+        if await gate_total(coin) > fwd * D("0.03"):
             return False
-        if sold < fwd * D("0.9"):  # в истории — и продажи бота, и твои
-            return False  # монеты ещё не зачислены на Gate — едут
     d["sell_manual"] = True
     d["manual_sold"] = True
     if out > 0:
