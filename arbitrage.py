@@ -4790,6 +4790,8 @@ async def run_deal(d):
                 d["decimals"] = await wallet_decimals(d["cfg"]["net"], d["token"])
             if d["buying"]:
                 await buy_step(d)
+            elif d.get("wd_retry_at") and _dd(d, "unw_qty") > 0:
+                await withdraw_batch(d)  # вывод ждал подтверждения депозита на HTX — повтор
             await check_batches(d)
             await transport_step(d)
             await sell_step(d, alarm)
@@ -4902,6 +4904,8 @@ def deal_stage(d):
 def deal_finished(d):
     if d["buying"] or d["order"] or d["ioc"] or d["sell"] or d["forwarding"]:
         return False
+    if d.get("wd_retry_at") and _dd(d, "unw_qty") > 0:
+        return False  # купленное ещё на HTX: ждём подтверждения депозита, чтобы вывести
     if any(not b["ok"] for b in d["batches"]):
         return False
     if d["sell_manual"]:
@@ -5303,11 +5307,36 @@ async def _absorb_htx_rest(d):
     return free
 
 
+WD_RETRY_SEC = 30  # HTX не даёт вывести из-за неподтверждённого депозита — пробуем снова через столько сек.
+
+
+def _unconfirmed_deposit(err):
+    """HTX: «Your withdrawal limit is currently … due to unconfirmed deposits» (dw-withdraw-unsafe-deposit-only)."""
+    t = str(err).lower()
+    return "unsafe-deposit" in t or "unconfirmed deposit" in t
+
+
 async def withdraw_batch(d):
+    if time.time() < d.get("wd_retry_at", 0):
+        return  # ждём подтверждения депозита на HTX — повтор по таймеру
     coin, cfg = d["coin"], d["cfg"]
     res = await resolve_coin(coin, cfg)
     hc = hcoin(coin, cfg)
     free = await _absorb_htx_rest(d)
+    if d.get("wd_wait_since") and free < _dd(d, "unw_qty"):
+        # Пока ждали подтверждения депозита, монеты ушли с HTX мимо бота (вывел вручную) — считаем только оставшиеся.
+        gone = _dd(d, "unw_qty") - max(free, D(0))
+        keep = max(free, D(0)) / _dd(d, "unw_qty")
+        d["unw_qty"], d["unw_cost"] = str(max(free, D(0))), str(_dd(d, "unw_cost") * keep)
+        d["htx_rest"] = str(min(_dd(d, "htx_rest"), _dd(d, "unw_qty")))
+        await notify(f"ℹ️ <b>{coin}</b>: пока ждал подтверждения депозита, {fmt(gone)} шт. ушли с HTX мимо бота "
+                     f"(вывел вручную?) — их больше не вывожу" + (f", на HTX осталось {fmt(free)} шт." if free > 0 else "."))
+        if _dd(d, "unw_qty") <= 0 or _dd(d, "unw_cost") < 1:
+            d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
+            d.pop("wd_retry_at", None)
+            d.pop("wd_wait_since", None)
+            await save()
+            return
     unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
     extra_q = min(_dd(d, "htx_rest"), unw_q)
     base = min(free, unw_q) - res["htx_fee"]
@@ -5325,6 +5354,8 @@ async def withdraw_batch(d):
             break
         except ExchangeError as e:
             errors.append(str(e))
+            if _unconfirmed_deposit(e):
+                break  # меньшая доля не поможет — лимит из-за депозита, ждём подтверждения
             await asyncio.sleep(1)
         except Exception:
             await asyncio.sleep(3)
@@ -5336,6 +5367,18 @@ async def withdraw_batch(d):
     if wid is None:
         if not errors and amount < res["htx_min_withdraw"]:
             return  # меньше минимума HTX — копим дальше
+        if errors and _unconfirmed_deposit(errors[-1]):
+            # На аккаунт HTX пришёл депозит (часто наш же USDT на покупку), он ещё не подтверждён — HTX держит
+            # купленное на эти деньги. Не продаём в ноль, а пробуем вывести снова каждые WD_RETRY_SEC сек.
+            d["wd_retry_at"] = time.time() + WD_RETRY_SEC
+            d.setdefault("wd_wait_since", time.time())
+            lim = re.search(r"limit is currently\s+\S+\s+([\d.]+)", errors[-1])
+            await note_once(f"wdwait:{coin}", f"⏳ <b>{coin}</b>: HTX пока не даёт вывести {fmt(amount)} шт.: на аккаунт "
+                                              f"пришёл депозит, он ещё не подтверждён в сети"
+                                              + (f" (сейчас можно вывести {fmt(D(lim.group(1)))} шт.)" if lim else "")
+                                              + f". Пробую вывести снова каждые {WD_RETRY_SEC} сек.", every=1800)
+            await save()
+            return
         reason = "HTX отклонил заявку на вывод: " + (errors[-1] if errors else "?")
         if errors and "temp-addr" in errors[-1]:
             reason += "\n" + address_book_hint(hc, res["htx_chain"], wallet_address(cfg["net"]))
@@ -5344,6 +5387,9 @@ async def withdraw_batch(d):
         await _batch_failed(d, breakeven, reason)
         return
     # qty партии — сколько РЕАЛЬНО ушло с HTX: по нему считается безубыток.
+    if d.pop("wd_retry_at", None):
+        waited = time.time() - d.pop("wd_wait_since", time.time())
+        await notify(f"✅ <b>{coin}</b>: депозит на HTX подтвердился — вывожу (ждал {int(waited // 60)} мин.).")
     d["batches"].append({"id": str(wid), "at": time.time(), "amount": str(amount),
                          "qty": str(amount), "bought": str(unw_q), "cost": str(unw_c), "ok": False, "fwd": False})
     d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
