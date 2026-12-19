@@ -1794,8 +1794,13 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, 
             tline, fline = "🚚 ⚠️ Сети бирж не сопоставились — проверь вручную", ""
         else:
             unknown = [x for x, n in ((B, nets(b, coin)), (S, nets(sl, coin))) if not n]
-            tline = (f"🚚 ❔ {', '.join(unknown)}: сети неизвестны"
-                     + (" (BingX — задай ключ на чтение: /arb_key bingx)" if "BingX" in unknown and not exchanges.BINGX["key"] else "")
+            bx_err = exchanges._nets_cache["bingx"].get("err")
+            bx_why = ""
+            if "BingX" in unknown:
+                bx_why = (" (BingX — задай ключ на чтение: /arb_key bingx)" if not exchanges.BINGX["key"]
+                          else f" (ключ BingX есть, но BingX отказал: {html.escape(bx_err[:100])} — /ex)" if bx_err
+                          else f" (BingX не отдал сети по {coin})")
+            tline = (f"🚚 ❔ {', '.join(unknown)}: сети неизвестны" + bx_why
                      + f"; на {B if B not in unknown else S} перевод открыт — остальное проверь вручную")
             fline = ""
         cline = {"ok": "🔗 Контракт: ✅ совпадает",
