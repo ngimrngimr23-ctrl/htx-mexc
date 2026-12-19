@@ -7544,17 +7544,26 @@ async def cb_go(callback: types.CallbackQuery):
     if cfg0 is not None:
         if cfg0.get("temp_until"):
             cfg0["temp_until"] = time.time() + AUTO_TTL
-        # Монета уже в списке — бот и так её торгует со своим процентом. Подскажем, почему сейчас не покупает.
+        # Монета уже в списке: раньше кнопка только говорила «бот и так её торгует» — и ничего не делала,
+        # хотя её процент выше спреда сигнала (WAVES: 3.5% в списке, сигнал 1.4%). Теперь — как «⚡ Всё равно
+        # отработать»: одна сделка в ближайшие FORCE_SEC с процентом кнопки; свой процент монеты не меняется.
         if coin in deals:
-            why = "сделка по ней уже идёт — /arb"
-        elif not arb["enabled"]:
-            why = "автоарбитраж выключен — /arb_on"
+            await _alert(callback, f"⚡ {coin}: сделка по ней уже идёт — /arb")
+            return
+        if pct < float(cfg0.get("pct") or 0):
+            cfg0["force_until"], cfg0["force_pct"] = time.time() + FORCE_SEC, pct
+            cfg0.pop("force_ratio", None)
+            await save()
+            msg = (f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю от {pct:g}% (вместо её {cfg0['pct']:g}%): "
+                   f"продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. Сверки с рынком не делаю.")
         else:
-            w = why_not.get(coin)
-            why = (f"сейчас не покупает: {_html_to_text(w[1])[:120]}" if w and time.time() - w[0] < 600
-                   else "покупает, как только спред дойдёт до её процента")
-        await _alert(callback, f"{coin} уже в списке автоарбитража (от {cfg0.get('pct', 0):g}%) — бот и так её "
-                               f"торгует; {why}. Поменять %: /arb_pct {coin} …")
+            msg = (f"⚡ {coin}: её процент в списке ({cfg0['pct']:g}%) и так не выше {pct:g}% — "
+                   f"покупаю, как только спред до него дойдёт.")
+        if not arb["enabled"]:
+            msg += " ⚠️ Автоарбитраж выключен — /arb_on"
+        elif arb["dry_run"]:
+            msg += " 🧪 Тестовый режим (/arb_live on)."
+        await _alert(callback, msg)
         return
     await callback.answer("⚡ Беру в работу")
     cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,
