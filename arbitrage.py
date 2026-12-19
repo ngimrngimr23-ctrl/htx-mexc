@@ -5694,6 +5694,11 @@ async def finish_deal(d, recheck=False):
     # Продано — по истории Gate: спот (бот или ты вручную) + «Конвертация».
     try:
         sold, proceeds = await deal_sales(d)
+        # Свои продажи бот знает точно (по ордерам). История Gate сразу после продажи бывает неполной
+        # (SCR: продано 9262 шт. на 154.46$, а в истории нашлось 5966 шт. — итог вышел −52$ вместо +2.5$).
+        # Поэтому берём то, где продано больше: история нужна, чтобы увидеть ещё и твои ручные продажи.
+        if _dd(d, "sold_qty") > sold:
+            sold, proceeds = _dd(d, "sold_qty"), _dd(d, "proceeds")
     except Exception as e:
         print(f"[arb] итог {d['coin']}: история Gate не прочиталась: {_err(e)[:120]}", flush=True)
         sold, proceeds = _dd(d, "sold_qty"), _dd(d, "proceeds")
