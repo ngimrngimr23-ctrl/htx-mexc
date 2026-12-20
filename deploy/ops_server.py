@@ -2,8 +2,8 @@
 
 Нужна, чтобы обслуживать бота без SSH: читать логи, видеть, какая версия кода запущена, и проверять,
 пускают ли биржи IP сервера. Только чтение — ничего на сервере не меняет. Слушает 127.0.0.1:8088.
-  GET /ops/status                       версия кода, бот запущен ли, IP, память, диск
-  GET /ops/logs?lines=500&since=...     журнал бота (unit=htx-bot | htx-update | htx-ops | caddy)
+  GET /ops/status[?bot=<имя>]           версия кода, бот запущен ли, IP, память, диск (другой бот — /opt/<имя>)
+  GET /ops/logs?lines=500&since=...     журнал (unit=htx-bot | htx-update | htx-ops | caddy | <имя>-bot | <имя>-update)
   GET /ops/check                        доступ к API бирж и Telegram с этого сервера
 Заголовок: Authorization: Bearer <токен из /etc/htx-ops/token>.
 """
@@ -20,6 +20,8 @@ from urllib.parse import parse_qs
 APP = "/opt/htx-mexc"
 TOKEN = open("/etc/htx-ops/token").read().strip()
 UNITS = {"htx-bot", "htx-update", "htx-ops", "caddy"}
+# Другие боты на этом сервере: службы <имя>-bot и <имя>-update (их ставят свои скрипты установки).
+UNIT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}-(bot|update)$")
 SINCE_RE = re.compile(r"^[0-9A-Za-z :.+-]{1,40}$")
 CHECKS = {
     "HTX": "https://api.huobi.pro/v1/common/timestamp",
@@ -53,20 +55,31 @@ def fetch(url, timeout=10):
         return {"error": f"{type(e).__name__}: {e}"[:200]}
 
 
-def status():
+def unit_ok(unit):
+    return unit in UNITS or bool(UNIT_RE.match(unit))
+
+
+def status(name="htx"):
+    """name — бот на сервере: htx (этот) или другой, установленный в /opt/<name> со службой <name>-bot."""
+    app = APP if name == "htx" else f"/opt/{name}"
+    unit = f"{name}-bot"
     ip = fetch("https://api.ipify.org").get("body", "?")
     return {
-        "commit": run(["git", "-c", f"safe.directory={APP}", "-C", APP, "log", "-1", "--format=%h %cI %s"]),
-        "bot_active": run(["systemctl", "is-active", "htx-bot"]),
-        "bot_enabled": run(["systemctl", "is-enabled", "htx-bot"]),
-        "bot_since": run(["systemctl", "show", "htx-bot", "-p", "ActiveEnterTimestamp", "--value"]),
-        "bot_restarts": run(["systemctl", "show", "htx-bot", "-p", "NRestarts", "--value"]),
-        "vps_enabled_flag": run(["cat", f"{APP}/deploy/vps_enabled"]),
+        "bot": name,
+        "commit": run(["git", "-c", f"safe.directory={app}", "-C", app, "log", "-1", "--format=%h %cI %s"]),
+        "bot_active": run(["systemctl", "is-active", unit]),
+        "bot_enabled": run(["systemctl", "is-enabled", unit]),
+        "bot_since": run(["systemctl", "show", unit, "-p", "ActiveEnterTimestamp", "--value"]),
+        "bot_restarts": run(["systemctl", "show", unit, "-p", "NRestarts", "--value"]),
+        "bot_memory": run(["systemctl", "show", unit, "-p", "MemoryCurrent", "--value"]),
+        "vps_enabled_flag": run(["cat", f"{app}/deploy/vps_enabled"]),
+        "all_bots": run(["bash", "-c", "systemctl list-units --type=service --all --no-legend '*-bot.service' "
+                                       "| awk '{print $1, $3, $4}'"]),
         "public_ip": ip,
         "uptime": run(["uptime", "-p"]),
         "memory": run(["free", "-m"]),
         "disk": run(["df", "-h", "/"]),
-        "last_update": run(["journalctl", "-u", "htx-update", "-n", "5", "--no-pager", "-o", "short-iso"]),
+        "last_update": run(["journalctl", "-u", f"{name}-update", "-n", "5", "--no-pager", "-o", "short-iso"]),
     }
 
 
@@ -86,12 +99,15 @@ class Handler(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         q = {k: v[-1] for k, v in parse_qs(query).items()}
         if path == "/ops/status":
-            return self._send(200, status())
+            name = q.get("bot", "htx")
+            if not re.match(r"^[a-z0-9][a-z0-9_-]{0,40}$", name):
+                return self._send(400, {"error": "bot"})
+            return self._send(200, status(name))
         if path == "/ops/check":
             return self._send(200, {name: fetch(url) for name, url in CHECKS.items()})
         if path == "/ops/logs":
             unit = q.get("unit", "htx-bot")
-            if unit not in UNITS:
+            if not unit_ok(unit):
                 return self._send(400, {"error": "unit"})
             try:
                 lines = max(1, min(int(q.get("lines", "500")), 50000))
