@@ -7657,9 +7657,75 @@ async def cb_go(callback: types.CallbackQuery):
     await ctx.bot.send_message(chat_id, text, parse_mode="HTML")
 
 
+CUSTOM_GO_SEC = 20 * 60  # «⚡ Свой %»: столько минут бот отрабатывает монету с процентом, который ты написал
+pending_go = {}  # chat_id → {"coin", "net", "fees", "ts"}: ждём процент после кнопки «⚡ Свой %»
+
+
+@router.callback_query(F.data.startswith("arbgox:"))
+async def cb_go_custom(callback: types.CallbackQuery):
+    """Кнопка «⚡ Свой %» под сигналом: спрашиваем процент (чистыми), отрабатываем CUSTOM_GO_SEC."""
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    try:
+        coin, net, fees = callback.data.split(":")[1:4]
+        fees = float(fees)
+        if net not in NET_TITLES or not 0 <= fees < 10:
+            raise ValueError
+    except Exception:
+        await callback.answer("Не разобрал кнопку")
+        return
+    pending_go[callback.message.chat.id] = {"coin": coin, "net": net, "fees": fees, "ts": time.time()}
+    await callback.answer()
+    await callback.message.answer(
+        f"⚡ <b>{coin}</b>: от скольки % <b>чистыми</b> отрабатывать? Напиши число, например <code>0.8</code> — "
+        f"действует {CUSTOM_GO_SEC // 60} мин. (торговые комиссии {fees:g}% бот добавит сам).", parse_mode="HTML",
+        reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: % чистыми, например 0.8"))
+
+
+async def go_custom(chat_id, coin, net, pct):
+    """Отработать монету CUSTOM_GO_SEC с процентом pct (уже с торговыми комиссиями). Текст ответа."""
+    until = time.time() + CUSTOM_GO_SEC
+    cfg0 = arb["coins"].get(coin)
+    if cfg0 is not None:
+        if coin in deals:
+            return f"⚡ <b>{coin}</b>: сделка по ней уже идёт — /arb"
+        if cfg0.get("temp_until"):
+            cfg0["temp_until"] = max(cfg0["temp_until"], until)
+        cfg0["force_until"], cfg0["force_pct"] = until, pct
+        cfg0.pop("force_ratio", None)
+        await save()
+        text = (f"⚡ <b>{coin}</b>: {CUSTOM_GO_SEC // 60} мин. покупаю от {pct:g}% (вместо её {cfg0['pct']:g}%): "
+                f"продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. Сверки с рынком не делаю.")
+    else:
+        cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,
+               "temp_until": until, "force_until": until, "force_pct": pct}
+        text = await add_coin(coin, cfg)
+        if coin not in arb["coins"]:
+            return text
+        text += (f"\n⚡ Отрабатываю {CUSTOM_GO_SEC // 60} мин.: покупаю, пока спред ≥ {pct:g}%, сверки с рынком не делаю. "
+                 f"Сделки не будет — монета уберётся из списка сама.")
+    if not arb["enabled"]:
+        text += "\n⚠️ Автоарбитраж выключен — /arb_on"
+    elif arb["dry_run"]:
+        text += "\n🧪 Тестовый режим (/arb_live on — реальные сделки)"
+    return text
+
+
 @router.message(F.text.regexp(r"^\s*\d+(?:[.,]\d+)?%?(?:\s+\d+(?:[.,]\d+)?\$?)?\s*$"))
 async def pending_add_reply(message: types.Message):
-    """Ответ на кнопку «в автоарбитраж»: «2.5» или «2.5 20» (процент и проба)."""
+    """Ответ на кнопку «в автоарбитраж»: «2.5» или «2.5 20» (процент и проба); или на «⚡ Свой %»: «0.8»."""
+    g, p = pending_go.get(message.chat.id), pending_add.get(message.chat.id)
+    if g and time.time() - g["ts"] <= 600 and (not p or g["ts"] >= p["ts"]) and _is_admin(message.from_user.id):
+        net_pct = float(message.text.replace(",", ".").replace("%", "").split()[0])
+        if not 0 < net_pct <= 100:
+            await message.answer("❌ Процент должен быть больше нуля")
+            return
+        pending_go.pop(message.chat.id, None)
+        ctx.chat_set(message.chat.id)
+        pct = round(net_pct + g["fees"], 4)
+        await message.answer(await go_custom(message.chat.id, g["coin"], g["net"], pct), parse_mode="HTML")
+        return
     p = pending_add.get(message.chat.id)
     if not p or time.time() - p["ts"] > 600 or not _is_admin(message.from_user.id):
         return
