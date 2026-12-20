@@ -52,13 +52,14 @@ diag() {
   fi
   { date -u; echo "--- Caddyfile:"; grep -v '^#' /etc/caddy/Caddyfile; echo "--- caddy:"; \
     journalctl -u caddy -n 80 --no-pager -o cat; echo "--- ip -6:"; ip -6 addr show scope global; \
-    echo "--- ufw:"; ufw status; } > /var/www/htx-diag/caddy.txt 2>&1
+    echo "--- ufw:"; ufw status; echo "--- caddy version:"; caddy version; \
+    echo "--- htx-update:"; journalctl -u htx-update -n 15 --no-pager -o cat; } > /var/www/htx-diag/caddy.txt 2>&1
   chmod 644 /var/www/htx-diag/caddy.txt
 }
 # Caddy из Ubuntu 24.04 (2.6.2) падает при получении сертификата у Let's Encrypt
 # («interface {} is nil, not acme.Authorization») — ставим актуальный из официального репозитория Caddy.
 caddy_upgrade() {
-  caddy version 2>/dev/null | grep -q '^v2\.6\.' || return 0
+  caddy version 2>/dev/null | grep -Eq '^v?2\.[0-6]\.' || return 0
   echo "обновляю Caddy (старая версия падает при получении сертификата)"
   export DEBIAN_FRONTEND=noninteractive
   apt-get install -y -q debian-keyring debian-archive-keyring apt-transport-https gnupg < /dev/null >/dev/null || return 0

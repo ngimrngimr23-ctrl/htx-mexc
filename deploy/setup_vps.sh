@@ -17,7 +17,7 @@ apt-get update -q
 apt-get install -y -q python3-venv python3-pip git curl ufw openssl debian-keyring debian-archive-keyring \
   apt-transport-https gnupg < /dev/null
 # Caddy — из официального репозитория: версия из Ubuntu 24.04 (2.6.2) падает при получении сертификата.
-if ! caddy version 2>/dev/null | grep -q '^v2\.\([7-9]\|[1-9][0-9]\)\.'; then
+if ! caddy version 2>/dev/null | grep -Eq '^v?2\.([7-9]|[1-9][0-9])\.'; then
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
   apt-get update -q
