@@ -848,6 +848,8 @@ _gate_mode = {"ts": 0.0, "unified": None}
 def _no_unified_access(e):
     """Ключ без прав на запрос режима счёта — тогда это обычный счёт (единый ключ видел бы)."""
     t = str(e).upper()
+    if "WHITELIST" in t or "NOT IN WHITE" in t:
+        return False  # «IP не в белом списке» — ключ не пускают вообще, это не «нет прав на режим счёта»
     return "FORBIDDEN" in t or "PERMISSION" in t or "NOT_FOUND" in t
 
 
