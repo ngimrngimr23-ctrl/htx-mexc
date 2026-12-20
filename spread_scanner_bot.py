@@ -5,6 +5,7 @@ import re
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup
 from aiohttp import web
 import html
@@ -1565,6 +1566,9 @@ def build_pair_map(gate_data, huobi_data, htx_transfer, gate_contracts):
     return pair_map
 
 
+_halal_skip_logged = {}  # монета → когда последний раз писали в лог «строгий режим: пропущен»
+
+
 async def halal_gate(base_coin, pair):
     """Халяль-проверка прямо перед отправкой сигнала: (слать ли, строка для сигнала, вердикт).
     слать: True / False (не слать) / None (отложить до следующего прохода — лимит новых проверок).
@@ -1595,7 +1599,9 @@ async def halal_gate(base_coin, pair):
         return True, "🕌 Халяль: <b>مباح ✅</b>", v
     if settings["halal_only"]:
         halal_stats["skipped"] += 1
-        print(f"[HALAL] строгий режим: {base_coin} пропущен — не проверено ({v.get('note')})", flush=True)
+        if time.time() - _halal_skip_logged.get(base_coin, 0) > 3600:  # в лог — раз в час на монету, а не каждые /cd
+            _halal_skip_logged[base_coin] = time.time()
+            print(f"[HALAL] строгий режим: {base_coin} пропущен — не проверено ({v.get('note')})", flush=True)
         return False, "", v
     return True, f"🕌 Халяль: не проверено ({html.escape(v.get('note') or 'нет ответа')})", v
 
@@ -1614,11 +1620,36 @@ def halal_mode():
     return "ТОЛЬКО ХАЛЯЛЬ" if settings["halal_only"] else "вкл (харам → ЧС)"
 
 
+SIGNAL_MAX_DELAY = 300  # сигнал, который Telegram не дал отправить дольше 5 мин., уже устарел — не шлём
+
+
 async def _send_alert(chat, text, markup):
-    try:
-        await bot.send_message(chat, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
-    except Exception as e:
-        print(f"Ошибка отправки в {chat}: {e}", flush=True)
+    """Отправка сигнала с учётом флуд-контроля Telegram. Раньше при «Too Many Requests» сигнал просто терялся
+    (16–17.12: 41 раз). Теперь ждём, сколько просит Telegram (общая пауза с автоарбитражем — arbitrage._tg_flood),
+    и пробуем снова; устаревший (старше SIGNAL_MAX_DELAY) не шлём."""
+    born = time.time()
+    for _ in range(4):
+        wait = arbitrage._tg_flood["until"] - time.time()
+        if wait > 0:
+            if time.time() + wait - born > SIGNAL_MAX_DELAY:
+                print(f"[TG] сигнал в {chat} не отправлен: Telegram просит ждать ещё {int(wait)} с — устарел", flush=True)
+                return
+            await asyncio.sleep(wait)
+        try:
+            await bot.send_message(chat, text, parse_mode="HTML", reply_markup=markup, disable_web_page_preview=True)
+            return
+        except TelegramRetryAfter as e:
+            arbitrage._tg_flood["until"] = max(arbitrage._tg_flood["until"], time.time() + e.retry_after)
+        except Exception as e:
+            print(f"Ошибка отправки в {chat}: {e}", flush=True)
+            return
+
+
+def _send_bg(chat, text, markup):
+    """Сигнал — в фоне: ожидание флуд-контроля не должно тормозить проход сканера."""
+    t = asyncio.create_task(_send_alert(chat, text, markup))
+    _background_tasks.add(t)
+    t.add_done_callback(_background_tasks.discard)
 
 
 MULTI_MAX_CANDIDATES = 10  # сколько связок с новыми биржами за проход догружаем стаканами
@@ -1973,7 +2004,8 @@ async def scanner_task():
             if any(extra_data.values()):
                 try:
                     multi = await multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts)
-                    await asyncio.gather(*[_send_alert(ch, t, mk) for ch, t, mk in multi])
+                    for ch, t, mk in multi:
+                        _send_bg(ch, t, mk)
                 except Exception as e:  # сбой доп. бирж не должен мешать основному сканеру
                     debug_stats["last_error"] = f"доп. биржи: {type(e).__name__} {e}"
                     print(f"Ошибка доп. бирж: {type(e).__name__} {e}", flush=True)
@@ -2362,15 +2394,9 @@ async def scanner_task():
 
             _datalog_signals(all_candidates)
 
-            # ===== Отправка всех сообщений этого прохода ПАРАЛЛЕЛЬНО =====
-            async def _send(chat, text, markup):
-                try:
-                    await bot.send_message(chat, text, parse_mode="HTML", reply_markup=markup)
-                except Exception as e:
-                    print(f"Ошибка отправки в {chat}: {e}", flush=True)
-
-            if messages:
-                await asyncio.gather(*[_send(chat, text, markup) for chat, text, markup in messages])
+            # ===== Отправка всех сообщений этого прохода — в фоне, с учётом флуд-контроля =====
+            for chat, text, markup in messages:
+                _send_bg(chat, text, markup)
 
         except Exception as e:
             print(f"Ошибка сканера: {e}", flush=True)
