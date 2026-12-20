@@ -65,10 +65,9 @@ if [ -z "$HOST" ]; then
   c=$(python3 -c "import socket,sys; print(socket.gethostbyaddr(sys.argv[1])[0])" "$IP" 2>/dev/null || true)
   [ -n "$c" ] && resolves "$c" && HOST=$c
 fi
-if [ -z "$HOST" ]; then
-  c=$(hostname -f 2>/dev/null || true)
-  [ -n "$c" ] && resolves "$c" && HOST=$c
-fi
+for c in "$(hostname -f 2>/dev/null || true)" "$(hostname 2>/dev/null || true).hstgr.cloud"; do
+  [ -z "$HOST" ] && [ -n "${c%.hstgr.cloud}" ] && resolves "$c" && HOST=$c
+done
 [ -n "$HOST" ] || HOST="${IP//./-}.sslip.io"
 if [ -n "$HOST" ]; then
   cat > /etc/caddy/Caddyfile <<EOF
@@ -90,7 +89,7 @@ install -m 644 "$APP/deploy/htx-bot.service" "$APP/deploy/htx-ops.service" "$APP
   "$APP/deploy/htx-update.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable -q --now htx-ops htx-update.timer
-systemctl restart caddy
+systemctl restart htx-ops caddy  # повторный запуск: новый токен / новое имя сервера
 ufw allow OpenSSH >/dev/null; ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable >/dev/null
 
 echo "== 6/6 Доступ к биржам с этого сервера"
