@@ -2394,6 +2394,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb_off", "🤖 Выключить автоторговлю"),
     ("arb_live", "🤖 Реальные сделки on / тест off"),
     ("arb_stats", "🤖 Прибыль за сутки / неделю / месяц"),
+    ("server", "🖥 Сервер: до какого числа оплачен"),
     ("arb_data", "📊 Данные для анализа арбитража"),
     ("arb_set", "🤖 Параметры: topup, batch, лесенка"),
     ("arb_auto", "🌍 Весь рынок: on/off, порог"),

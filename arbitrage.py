@@ -8924,7 +8924,8 @@ async def start():
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
              asyncio.create_task(gate_sweep_loop()), asyncio.create_task(datalog.log.loop()),
-             asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop())]
+             asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
+             asyncio.create_task(server_sub_loop())]
     if loaded:
         tasks += await _resume()
     else:
@@ -8957,11 +8958,229 @@ async def _resume():
     return tasks
 
 
+# ================= ПОДПИСКА СЕРВЕРА (Hostinger) =================
+# За 3, 2, 1 день и в день окончания — напоминание в чат с кнопками «Продлил на месяц» / «Другая дата».
+# С ключом API Hostinger (/server key …) бот раз в час сам смотрит дату окончания подписки VPS
+# (GET /api/billing/v1/subscriptions → expires_at): оплатил — дата сдвинулась — пишет и напоминания снимает.
+SERVER_EXPIRY_DEFAULT = "2027-01-20"
+SERVER_NAME = "srv2292963.hstgr.cloud"
+SERVER_REMIND_DAYS = (3, 2, 1, 0)
+HOSTINGER_SUBS_URL = "https://developers.hostinger.com/api/billing/v1/subscriptions"
+_hostinger = {"token": os.environ.get("HOSTINGER_API_TOKEN"), "loaded": False, "err": None, "seen": None}
+_MSK = datetime.timezone(datetime.timedelta(hours=3))
+
+
+def server_expiry():
+    try:
+        return datetime.date.fromisoformat(str(arb.get("server_expiry") or SERVER_EXPIRY_DEFAULT))
+    except ValueError:
+        return datetime.date.fromisoformat(SERVER_EXPIRY_DEFAULT)
+
+
+def _today_msk():
+    return datetime.datetime.now(_MSK).date()
+
+
+def _add_month(d):
+    y, m = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+    for day in (d.day, 30, 29, 28):
+        try:
+            return datetime.date(y, m, day)
+        except ValueError:
+            continue
+
+
+def _parse_date(text):
+    t = text.strip()
+    for fmt_ in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y", "%d/%m/%Y"):
+        try:
+            return datetime.datetime.strptime(t, fmt_).date()
+        except ValueError:
+            continue
+    return None
+
+
+async def _hostinger_token():
+    if not _hostinger["loaded"]:
+        _hostinger["loaded"] = True
+        if not _hostinger["token"] and ctx.redis:
+            try:
+                raw = await ctx.redis("GET", "arb:hostinger_key")
+                if isinstance(raw, str) and raw.strip():
+                    _hostinger["token"] = raw.strip()
+            except Exception:
+                _hostinger["loaded"] = False  # Upstash не ответил — попробуем в следующий раз
+    return _hostinger["token"]
+
+
+async def hostinger_expiry(token=None):
+    """Дата окончания подписки VPS по API Hostinger (по МСК) или None (ключа нет / VPS не нашёлся)."""
+    token = token or await _hostinger_token()
+    if not token:
+        return None
+    async with http().get(HOSTINGER_SUBS_URL, timeout=TIMEOUT,
+                          headers={"Authorization": f"Bearer {token}", "Accept": "application/json"}) as r:
+        data = await r.json(content_type=None)
+        if r.status != 200:
+            raise ExchangeError(f"Hostinger API: HTTP {r.status} {str(data)[:150]}")
+    items = data if isinstance(data, list) else (data or {}).get("data") or []
+    vps = [x for x in items if isinstance(x, dict) and re.search(r"vps|kvm", str(x.get("name") or ""), re.I)]
+    dates = []
+    for x in vps or [x for x in items if isinstance(x, dict)]:
+        if str(x.get("status") or "").lower() in ("cancelled", "canceled", "expired", "terminated"):
+            continue
+        raw = x.get("expires_at") or x.get("next_billing_at")
+        if raw:
+            try:
+                dt = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+                dates.append(dt.astimezone(_MSK).date())
+            except ValueError:
+                pass
+    return max(dates) if dates else None
+
+
+def _server_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Продлил на месяц", callback_data="srvpaid"),
+        InlineKeyboardButton(text="📅 Другая дата", callback_data="srvdate")]])
+
+
+async def server_sub_check():
+    exp = server_expiry()
+    try:
+        api = await hostinger_expiry()
+        _hostinger["err"] = None
+        if api:
+            _hostinger["seen"] = api.isoformat()
+    except Exception as e:
+        api, _hostinger["err"] = None, _err(e)[:150]
+    if api and api > exp:
+        reminded = any(k.startswith(exp.isoformat()) for k in arb.get("server_reminded") or [])
+        arb["server_expiry"] = api.isoformat()
+        await save()
+        if reminded:
+            await notify(f"✅ Вижу оплату сервера: подписка Hostinger продлена до <b>{api:%d.%m.%Y}</b> — "
+                         f"напоминания убрал.")
+        exp = api
+    days = (exp - _today_msk()).days
+    if days not in SERVER_REMIND_DAYS:
+        return
+    key = f"{exp.isoformat()}:{days}"
+    rem = arb.setdefault("server_reminded", [])
+    if key in rem:
+        return
+    rem.append(key)
+    del rem[:-20]
+    await save()
+    when = "<b>сегодня</b>" if days == 0 else f"через <b>{days} дн.</b>"
+    await notify(f"🖥 Подписка на сервер ({SERVER_NAME}, Hostinger) заканчивается {when} — "
+                 f"<b>{exp:%d.%m.%Y}</b>.\nПродли: hpanel.hostinger.com → VPS → Renew. Не продлишь — сервер "
+                 f"выключат, и все боты на нём остановятся."
+                 + ("\nОплату увижу сам (ключ Hostinger задан) — или нажми кнопку." if await _hostinger_token()
+                    else "\nПосле оплаты нажми кнопку ниже."), kb=_server_kb())
+
+
+async def server_sub_loop():
+    await asyncio.sleep(90)
+    while True:
+        try:
+            await server_sub_check()
+        except Exception as e:
+            print(f"[arb] подписка сервера: {_err(e)[:200]}", flush=True)
+        await asyncio.sleep(3600)
+
+
+@router.callback_query(F.data == "srvpaid")
+async def cb_server_paid(callback: types.CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    exp = server_expiry()
+    if (exp - _today_msk()).days > 7:
+        await _alert(callback, f"Уже отмечено: сервер оплачен до {exp:%d.%m.%Y}.")
+        return
+    new = _add_month(exp)
+    arb["server_expiry"] = new.isoformat()
+    await save()
+    await callback.answer("✅ Записал")
+    try:
+        await callback.message.edit_text(f"✅ Сервер продлён до <b>{new:%d.%m.%Y}</b> — напоминания убрал. "
+                                         f"Дата не та — /server ДД.ММ.ГГГГ", parse_mode="HTML")
+    except Exception:
+        await notify(f"✅ Сервер продлён до <b>{new:%d.%m.%Y}</b> — напоминания убрал.")
+
+
+@router.callback_query(F.data == "srvdate")
+async def cb_server_date(callback: types.CallbackQuery):
+    await _alert(callback, "Напиши /server и дату окончания из hPanel, например: /server 20.02.2027")
+
+
+@router.message(Command("server"))
+async def cmd_server(message: types.Message, command: CommandObject):
+    """/server — когда заканчивается подписка на сервер; /server 20.02.2027 — новая дата;
+    /server key ТОКЕН — ключ API Hostinger: бот сам видит продление (сообщение с ключом удаляется)."""
+    if not await _guard(message):
+        return
+    args = (command.args or "").split()
+    if len(args) == 2 and args[0].lower() == "key":
+        try:
+            await message.delete()
+            gone = "сообщение с ключом удалил"
+        except Exception:
+            gone = "⚠️ сообщение с ключом удалить не смог — удали его сам"
+        if args[1].lower() == "off":
+            _hostinger["token"] = None
+            if ctx.redis:
+                await ctx.redis("DEL", "arb:hostinger_key")
+            await message.answer("Ключ Hostinger убрал — дату буду брать только из /server и кнопок.")
+            return
+        try:
+            api = await hostinger_expiry(args[1])
+        except Exception as e:
+            await message.answer(f"❌ Hostinger этот ключ не принял: <code>{html.escape(_err(e)[:200])}</code> ({gone}).",
+                                 parse_mode="HTML")
+            return
+        _hostinger["token"], _hostinger["loaded"] = args[1], True
+        saved = "сохранён"
+        if ctx.redis:
+            try:
+                await ctx.redis("SET", "arb:hostinger_key", args[1])
+            except Exception as e:
+                saved = f"⚠️ не сохранился в Upstash ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+        if api:
+            arb["server_expiry"] = api.isoformat()
+            await save()
+        await message.answer(f"✅ Ключ Hostinger работает ({saved}; {gone}). "
+                             + (f"Подписка VPS — до <b>{api:%d.%m.%Y}</b>; продление увижу сам." if api
+                                else "Но подписку VPS в ответе не нашёл — дату задай вручную: /server ДД.ММ.ГГГГ"),
+                             parse_mode="HTML")
+        return
+    if args:
+        d = _parse_date(args[0])
+        if not d:
+            await message.answer("Не понял дату. Пример: /server 20.02.2027")
+            return
+        arb["server_expiry"] = d.isoformat()
+        await save()
+        await message.answer(f"✅ Записал: сервер оплачен до <b>{d:%d.%m.%Y}</b>. Напомню за 3, 2 и 1 день.",
+                             parse_mode="HTML")
+        return
+    exp = server_expiry()
+    tok = await _hostinger_token()
+    auto = ("✅ сам проверяю по API Hostinger раз в час" + (f" (там: до {_hostinger['seen']})" if _hostinger["seen"] else "")
+            + (f" — ⚠️ последняя проверка: {html.escape(_hostinger['err'])}" if _hostinger["err"] else "")) if tok else \
+        "❔ не задан — продление отмечай кнопкой; чтобы видел сам: /server key ТОКЕН (hPanel → профиль → API)"
+    await message.answer(f"🖥 Сервер <code>{SERVER_NAME}</code> (Hostinger) оплачен до <b>{exp:%d.%m.%Y}</b> — "
+                         f"осталось {(exp - _today_msk()).days} дн.\nНапоминания: за 3, 2, 1 день и в последний день.\n"
+                         f"Ключ Hostinger: {auto}\nДругая дата: /server ДД.ММ.ГГГГ", parse_mode="HTML")
+
+
 BOT_COMMANDS = [
     ("arb", "Автоарбитраж: статус, спред, сделка, балансы"),
     ("arb_help", "Автоарбитраж: помощь"),
     ("arb_list", "Список монет в автоарбитраже"),
     ("arb_stats", "Сделки и прибыль за сутки / неделю / месяц"),
+    ("server", "Сервер: до какого числа оплачен, напоминания"),
     ("arb_add", "Добавить монету: PEPE 3 bsc [проба$]"),
     ("arb_del", "Убрать монету из автоарбитража"),
     ("arb_pct", "Новый % у монет: PEPE 3 · all 3"),
