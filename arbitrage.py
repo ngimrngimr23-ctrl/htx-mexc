@@ -86,6 +86,8 @@ RPC_URLS = {
     "ultima": (os.environ.get("ULTIMA_NODE_URL") or "https://public.ultimachain.network").rstrip("/"),
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
+    # BandChain (BAND): тоже Cosmos SDK, REST (LCD) официальной ноды.
+    "band": (os.environ.get("BAND_REST_URL") or "https://laozi1.bandchain.org/api").rstrip("/"),
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
     "trx": (os.environ.get("TRON_API_URL") or "https://api.trongrid.io").rstrip("/"),
 }
@@ -111,10 +113,10 @@ _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal 
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "base": "Base", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
-              "ultima": "Ultima"}
+              "ultima": "Ultima", "band": "BandChain"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "base": "ETH", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -130,6 +132,7 @@ NET_ALIASES = {
     "egld": {"EGLD", "MULTIVERSX", "ELROND"},
     "xec": {"XEC", "ECASH"},
     "ultima": {"ULTIMA"},
+    "band": {"BAND", "BAND2", "BANDCHAIN"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -163,7 +166,7 @@ def unregister_net(name):
 
 NET_WORDS = {"bnb": "bsc", "bep20": "bsc", "erc20": "eth", "ethereum": "eth", "mon": "monad",
              "cosmos": "atom", "cosmoshub": "atom", "solana": "sol", "spl": "sol",
-             "tron": "trx", "trc20": "trx"}
+             "tron": "trx", "trc20": "trx", "bandchain": "band"}
 
 
 def parse_net(word):
@@ -1546,15 +1549,21 @@ async def sui_send_all(coin_type, to):
     return (eff.get("transaction") or {}).get("digest"), amount
 
 
-# ---- Cosmos Hub (ATOM) ----
+# ---- Cosmos SDK: Cosmos Hub (ATOM), BandChain (BAND) ----
 # Ключ secp256k1 — тот же, что у EVM (EVM_PRIVATE_KEY), если не задан отдельный
-# COSMOS_PRIVATE_KEY. Адрес cosmos1… = bech32(ripemd160(sha256(сжатый pubkey))).
+# COSMOS_PRIVATE_KEY. Адрес <префикс>1… = bech32(ripemd160(sha256(сжатый pubkey))): cosmos1…, band1….
 # Транзакции — protobuf Cosmos SDK, режим подписи SIGN_MODE_DIRECT, отправка через
-# REST ноды. Поддерживается только сам ATOM (uatom), не IBC-токены.
+# REST ноды. Поддерживается только родная монета сети (uatom, uband), не IBC-токены.
 COSMOS_PRIVATE_KEY = os.environ.get("COSMOS_PRIVATE_KEY")
+COSMOS_CHAINS = {
+    # min_price — запасная цена газа (в мин. единицах), если нода свою не отдала.
+    "atom": {"hrp": "cosmos", "denom": "uatom", "title": "Cosmos", "coin": "ATOM", "min_price": "0.025"},
+    "band": {"hrp": "band", "denom": "uband", "title": "BandChain", "coin": "BAND", "min_price": "0.0025"},
+}
+COSMOS_SPARES = {"band": ["https://band-api.polkachu.com"]}
 COSMOS_DENOM = "uatom"
 COSMOS_GAS_LIMIT = 150000
-MEMO_NETS = {"atom"}  # сети, где бот умеет передать memo для депозита Gate
+MEMO_NETS = {"atom", "band"}  # сети, где бот умеет передать memo для депозита Gate
 
 
 def _bech32_encode(hrp, data8):
@@ -1582,22 +1591,21 @@ def _ripemd160(data):
         return hashlib.new("ripemd160", data).digest()
 
 
-_cosmos_keys = None
+_cosmos_keys = {}
 
 
-def cosmos_keys():
-    """(приватный ключ eth_keys, сжатый pubkey 33 байта, адрес cosmos1…)."""
-    global _cosmos_keys
-    if _cosmos_keys is None:
+def cosmos_keys(net="atom"):
+    """(приватный ключ eth_keys, сжатый pubkey 33 байта, адрес cosmos1… / band1…)."""
+    if net not in _cosmos_keys:
         raw = (COSMOS_PRIVATE_KEY or EVM_PRIVATE_KEY or "").strip()
         if not raw:
-            raise ExchangeError("не задан EVM_PRIVATE_KEY (или COSMOS_PRIVATE_KEY) для Cosmos Hub")
+            raise ExchangeError(f"не задан EVM_PRIVATE_KEY (или COSMOS_PRIVATE_KEY) для {COSMOS_CHAINS[net]['title']}")
         from eth_keys import keys
         pk = keys.PrivateKey(bytes.fromhex(raw[2:] if raw.startswith("0x") else raw))
         pub = pk.public_key.to_compressed_bytes()
-        addr = _bech32_encode("cosmos", _ripemd160(hashlib.sha256(pub).digest()))
-        _cosmos_keys = (pk, pub, addr)
-    return _cosmos_keys
+        addr = _bech32_encode(COSMOS_CHAINS[net]["hrp"], _ripemd160(hashlib.sha256(pub).digest()))
+        _cosmos_keys[net] = (pk, pub, addr)
+    return _cosmos_keys[net]
 
 
 def _pb_varint(n):
@@ -1630,83 +1638,104 @@ def _pb_coin(denom, amount):
 
 
 def cosmos_build_tx(from_addr, to_addr, amount, memo, fee_amount, gas_limit, pubkey,
-                    account_number, sequence, chain_id, sign_fn):
+                    account_number, sequence, chain_id, sign_fn, denom=COSMOS_DENOM):
     """Собирает и подписывает MsgSend. Возвращает байты TxRaw."""
-    msg = _pb_bytes(1, from_addr) + _pb_bytes(2, to_addr) + _pb_bytes(3, _pb_coin(COSMOS_DENOM, amount))
+    msg = _pb_bytes(1, from_addr) + _pb_bytes(2, to_addr) + _pb_bytes(3, _pb_coin(denom, amount))
     any_msg = _pb_bytes(1, "/cosmos.bank.v1beta1.MsgSend") + _pb_bytes(2, msg)
     body = _pb_bytes(1, any_msg) + _pb_bytes(2, memo or "")
     any_pub = _pb_bytes(1, "/cosmos.crypto.secp256k1.PubKey") + _pb_bytes(2, _pb_bytes(1, pubkey))
     mode_info = _pb_bytes(1, _pb_uint(1, 1))  # single { mode: SIGN_MODE_DIRECT }
     signer = _pb_bytes(1, any_pub) + _pb_bytes(2, mode_info) + _pb_uint(3, sequence)
-    fee = _pb_bytes(1, _pb_coin(COSMOS_DENOM, fee_amount)) + _pb_uint(2, gas_limit)
+    fee = _pb_bytes(1, _pb_coin(denom, fee_amount)) + _pb_uint(2, gas_limit)
     auth = _pb_bytes(1, signer) + _pb_bytes(2, fee)
     sign_doc = _pb_bytes(1, body) + _pb_bytes(2, auth) + _pb_bytes(3, chain_id) + _pb_uint(4, account_number)
     sig = sign_fn(hashlib.sha256(sign_doc).digest())
     return _pb_bytes(1, body) + _pb_bytes(2, auth) + _pb_bytes(3, sig)
 
 
-def cosmos_sign(digest):
+def cosmos_sign(digest, net="atom"):
     """Подпись secp256k1 в формате Cosmos: r‖s (64 байта, low-S)."""
-    pk = cosmos_keys()[0]
+    pk = cosmos_keys(net)[0]
     sig = pk.sign_msg_hash(digest)
     n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
     s_ = sig.s if sig.s <= n // 2 else n - sig.s
     return sig.r.to_bytes(32, "big") + s_.to_bytes(32, "big")
 
 
-async def cosmos_get(path):
-    async with http().get(RPC_URLS["atom"] + path, timeout=TIMEOUT) as r:
-        data = await r.json(content_type=None)
-        if r.status != 200:
-            raise ExchangeError(f"Cosmos {path}: HTTP {r.status} {str(data)[:200]}")
-        return data
+async def cosmos_get(path, net="atom"):
+    """GET к REST ноды сети; не ответила (сеть, 5xx) — запасные ноды."""
+    last = None
+    for base in [RPC_URLS[net]] + COSMOS_SPARES.get(net, []):
+        try:
+            async with http().get(base + path, timeout=TIMEOUT) as r:
+                data = await r.json(content_type=None)
+                if r.status >= 500:
+                    last = ExchangeError(f"{COSMOS_CHAINS[net]['title']} {path}: HTTP {r.status}")
+                    continue
+                if r.status != 200:
+                    raise ExchangeError(f"{COSMOS_CHAINS[net]['title']} {path}: HTTP {r.status} {str(data)[:200]}")
+                return data
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            last = ExchangeError(f"{COSMOS_CHAINS[net]['title']} {path}: {type(e).__name__} {e}")
+    raise last
 
 
-async def cosmos_balance():
-    data = await cosmos_get(f"/cosmos/bank/v1beta1/balances/{cosmos_keys()[2]}/by_denom?denom={COSMOS_DENOM}")
+async def cosmos_balance(net="atom"):
+    denom = COSMOS_CHAINS[net]["denom"]
+    data = await cosmos_get(f"/cosmos/bank/v1beta1/balances/{cosmos_keys(net)[2]}/by_denom?denom={denom}", net)
     return int((data.get("balance") or {}).get("amount") or 0)
 
 
-async def cosmos_fee():
-    """Комиссия в uatom: текущая цена газа сети (x/feemarket) с запасом, иначе 0.025."""
-    price = D("0.025")
+async def cosmos_fee(net="atom"):
+    """Комиссия в мин. единицах: цена газа сети (x/feemarket у Cosmos Hub, иначе минимальная цена ноды)
+    с запасом ×1.5; не отдала — запасная из COSMOS_CHAINS."""
+    ch = COSMOS_CHAINS[net]
+    price = D(ch["min_price"])
     try:
-        data = await cosmos_get(f"/feemarket/v1/gas_price/{COSMOS_DENOM}")
-        price = max(D(str(data["price"]["amount"])) * D("1.5"), D("0.005"))
+        data = await cosmos_get(f"/feemarket/v1/gas_price/{ch['denom']}", net)
+        price = max(D(str(data["price"]["amount"])) * D("1.5"), price / 5)
     except Exception:
-        pass
+        try:
+            cfg = await cosmos_get("/cosmos/base/node/v1beta1/config", net)
+            m = re.match(r"([\d.]+)" + re.escape(ch["denom"]), str(cfg.get("minimum_gas_price") or ""))
+            if m and D(m.group(1)) > 0:
+                price = D(m.group(1)) * D("1.5")
+        except Exception:
+            pass
     return int((price * COSMOS_GAS_LIMIT).to_integral_value(rounding=ROUND_UP))
 
 
-async def cosmos_send_all(to, memo):
-    """Отправляет весь ATOM за вычетом комиссии. Возвращает (txhash, отправлено_uatom)."""
-    pk, pub, addr = cosmos_keys()
-    acc = (await cosmos_get(f"/cosmos/auth/v1beta1/accounts/{addr}"))["account"]
+async def cosmos_send_all(to, memo, net="atom"):
+    """Отправляет всю родную монету сети за вычетом комиссии. Возвращает (txhash, отправлено в мин. единицах)."""
+    ch = COSMOS_CHAINS[net]
+    pk, pub, addr = cosmos_keys(net)
+    acc = (await cosmos_get(f"/cosmos/auth/v1beta1/accounts/{addr}", net))["account"]
     acc = acc.get("base_account") or acc
-    chain_id = (await cosmos_get("/cosmos/base/tendermint/v1beta1/node_info"))["default_node_info"]["network"]
-    fee = await cosmos_fee()
-    amount = await cosmos_balance() - fee
+    chain_id = (await cosmos_get("/cosmos/base/tendermint/v1beta1/node_info", net))["default_node_info"]["network"]
+    fee = await cosmos_fee(net)
+    amount = await cosmos_balance(net) - fee
     if amount <= 0:
-        raise ExchangeError("Cosmos: на кошельке не хватает ATOM даже на комиссию")
+        raise ExchangeError(f"{ch['title']}: на кошельке не хватает {ch['coin']} даже на комиссию")
     tx = cosmos_build_tx(addr, to, amount, memo, fee, COSMOS_GAS_LIMIT, pub,
-                         int(acc.get("account_number") or 0), int(acc.get("sequence") or 0), chain_id, cosmos_sign)
-    async with http().post(RPC_URLS["atom"] + "/cosmos/tx/v1beta1/txs", timeout=TIMEOUT,
+                         int(acc.get("account_number") or 0), int(acc.get("sequence") or 0), chain_id,
+                         lambda dg: cosmos_sign(dg, net), denom=ch["denom"])
+    async with http().post(RPC_URLS[net] + "/cosmos/tx/v1beta1/txs", timeout=TIMEOUT,
                            json={"tx_bytes": base64.b64encode(tx).decode(), "mode": "BROADCAST_MODE_SYNC"}) as r:
         res = (await r.json(content_type=None)).get("tx_response") or {}
     if int(res.get("code") or 0) != 0:
-        raise ExchangeError(f"Cosmos: транзакция отклонена: {res.get('raw_log') or res}")
+        raise ExchangeError(f"{ch['title']}: транзакция отклонена: {res.get('raw_log') or res}")
     txhash = res.get("txhash")
     deadline = time.time() + 120
     while time.time() < deadline:
         await asyncio.sleep(3)
         try:
-            got = (await cosmos_get(f"/cosmos/tx/v1beta1/txs/{txhash}")).get("tx_response") or {}
+            got = (await cosmos_get(f"/cosmos/tx/v1beta1/txs/{txhash}", net)).get("tx_response") or {}
         except ExchangeError:
             continue  # ещё не в блоке
         if int(got.get("code") or 0) != 0:
-            raise ExchangeError(f"Cosmos: транзакция {txhash} упала: {got.get('raw_log')}")
+            raise ExchangeError(f"{ch['title']}: транзакция {txhash} упала: {got.get('raw_log')}")
         return txhash, amount
-    raise ExchangeError(f"Cosmos: транзакция {txhash} не подтвердилась за 2 минуты")
+    raise ExchangeError(f"{ch['title']}: транзакция {txhash} не подтвердилась за 2 минуты")
 
 
 # ---- base58 ----
@@ -2789,8 +2818,8 @@ def wallet_address(net):
         return tron_keys()[1]
     if net == "sui":
         return sui_keys()[2]
-    if net == "atom":
-        return cosmos_keys()[2]
+    if net in COSMOS_CHAINS:
+        return cosmos_keys(net)[2]
     return evm_account(net).address
 
 
@@ -2811,8 +2840,8 @@ async def wallet_balance(net, token):
         return await tron_balance(token)
     if net == "sui":
         return await sui_balance(token)
-    if net == "atom":
-        return await cosmos_balance()
+    if net in COSMOS_CHAINS:
+        return await cosmos_balance(net)
     return await evm_balance(net, token)
 
 
@@ -2833,7 +2862,7 @@ async def wallet_decimals(net, token):
         return await tron_decimals(token)
     if net == "sui":
         return await sui_decimals(token)
-    if net == "atom":
+    if net in COSMOS_CHAINS:
         return 6
     return await evm_decimals(net, token)
 
@@ -2863,8 +2892,8 @@ async def wallet_send_all(net, token, to, memo=None):
         return await tron_send_all(token, to)
     if net == "sui":
         return await sui_send_all(token, to)
-    if net == "atom":
-        return await cosmos_send_all(to, memo)
+    if net in COSMOS_CHAINS:
+        return await cosmos_send_all(to, memo, net)
     return await evm_send_all(net, token, to)
 
 
@@ -6170,6 +6199,7 @@ def _keys_text():
             f"👛 MultiversX (EGLD): {_safe_addr('egld')}\n"
             f"👛 eCash (XEC, тот же EVM-ключ): {_safe_addr('xec')}\n"
             f"👛 Ultima (ULTIMA, тот же EVM-ключ): {_safe_addr('ultima')}\n"
+            f"👛 BandChain (BAND, тот же EVM-ключ): {_safe_addr('band')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -8405,7 +8435,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "band": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
