@@ -5044,7 +5044,8 @@ async def buy_step(d):
 
     # Покупаем только по цене, при которой после комиссии вывода (размазанной на
     # всю партию: уже купленное + оставшиеся деньги) чистыми остаётся заданный %.
-    pct = D(cfg["pct"])
+    # buy_pct — процент докупки по «⚡» в уже идущую сделку (цель продажи остаётся от cfg["pct"]).
+    pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(cfg["pct"])
     if d.get("wd_fee") is not None:
         pct += fee_extra_pct(D(d["wd_fee"]), gbids[0][0], _dd(d, "unw_cost") + budget)
     max_price = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + pct / 100), tick)
@@ -5165,7 +5166,10 @@ async def buy_step(d):
 
 
 async def _idle(d, why):
-    """Нет возможности купить: даём минуту подождать, потом заканчиваем покупку."""
+    """Нет возможности купить: даём минуту подождать, потом заканчиваем покупку. Докупка по «⚡»
+    (buy_until) ждёт продавцов до конца своего окна."""
+    if d.get("buy_until", 0) > time.time():
+        return
     if d["idle_since"] is None:
         d["idle_since"] = time.time()
     elif time.time() - d["idle_since"] > 60:
@@ -7618,6 +7622,11 @@ async def cb_go(callback: types.CallbackQuery):
         return
     chat_id = callback.message.chat.id
     ctx.chat_set(chat_id)
+    if coin in deals:
+        text = _reopen_text(coin, deals[coin], pct, FORCE_SEC)
+        await save()
+        await _alert(callback, _html_to_text(text))
+        return
     cfg0 = arb["coins"].get(coin)
     if cfg0 is not None:
         if cfg0.get("temp_until"):
@@ -7625,9 +7634,6 @@ async def cb_go(callback: types.CallbackQuery):
         # Монета уже в списке: раньше кнопка только говорила «бот и так её торгует» — и ничего не делала,
         # хотя её процент выше спреда сигнала (WAVES: 3.5% в списке, сигнал 1.4%). Теперь — как «⚡ Всё равно
         # отработать»: одна сделка в ближайшие FORCE_SEC с процентом кнопки; свой процент монеты не меняется.
-        if coin in deals:
-            await _alert(callback, f"⚡ {coin}: сделка по ней уже идёт — /arb")
-            return
         if pct < float(cfg0.get("pct") or 0):
             cfg0["force_until"], cfg0["force_pct"] = time.time() + FORCE_SEC, pct
             cfg0.pop("force_ratio", None)
@@ -7655,6 +7661,25 @@ async def cb_go(callback: types.CallbackQuery):
         elif arb["dry_run"]:
             text += "\n🧪 Тестовый режим — бот только напишет, что купил бы (/arb_live on — реальные сделки)"
     await ctx.bot.send_message(chat_id, text, parse_mode="HTML")
+
+
+def reopen_buying(d, pct, secs):
+    """«⚡» по монете, сделка по которой уже идёт (монеты едут на Gate / продаются): докупаем в неё же secs сек.
+    с процентом pct. Новые монеты — отдельная партия вывода, продаются вместе с остальными по средней цене;
+    цель продажи (cfg["pct"]) не меняется. Продаёшь сам — не докупаем (None)."""
+    if d.get("sell_manual") or d.get("manual_sold"):
+        return None
+    d["buy_pct"], d["buy_until"] = pct, time.time() + secs
+    if not d["buying"]:
+        d["buying"], d["idle_since"], d["probe_left"] = True, None, None
+    return True
+
+
+def _reopen_text(coin, d, pct, secs):
+    if reopen_buying(d, pct, secs) is None:
+        return f"⚡ <b>{coin}</b>: по ней идёт сделка, где продаёшь сам — докупать в неё не буду."
+    return (f"⚡ <b>{coin}</b>: сделка по ней уже идёт — докупаю в неё {secs // 60} мин. от {pct:g}%: новые монеты "
+            f"выведу отдельной партией и продам на Gate вместе с остальными.")
 
 
 CUSTOM_GO_SEC = 20 * 60  # «⚡ Свой %»: столько минут бот отрабатывает монету с процентом, который ты написал
@@ -7686,10 +7711,12 @@ async def cb_go_custom(callback: types.CallbackQuery):
 async def go_custom(chat_id, coin, net, pct):
     """Отработать монету CUSTOM_GO_SEC с процентом pct (уже с торговыми комиссиями). Текст ответа."""
     until = time.time() + CUSTOM_GO_SEC
+    if coin in deals:
+        text = _reopen_text(coin, deals[coin], pct, CUSTOM_GO_SEC)
+        await save()
+        return text
     cfg0 = arb["coins"].get(coin)
     if cfg0 is not None:
-        if coin in deals:
-            return f"⚡ <b>{coin}</b>: сделка по ней уже идёт — /arb"
         if cfg0.get("temp_until"):
             cfg0["temp_until"] = max(cfg0["temp_until"], until)
         cfg0["force_until"], cfg0["force_pct"] = until, pct
