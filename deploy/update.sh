@@ -40,22 +40,21 @@ main() {
     systemctl is-enabled -q htx-bot && systemctl disable -q htx-bot
   fi
 }
-# Временная диагностика HTTPS: журнал Caddy (получение сертификата) — на http://<IP>/caddy.txt.
-# Там только сообщения Caddy об ACME/TLS, без ключей. Убрать, когда сертификат заработает.
-diag() {
-  [ -f /etc/caddy/Caddyfile ] || return 0
-  mkdir -p /var/www/htx-diag
-  if ! grep -q "htx-diag" /etc/caddy/Caddyfile; then
-    ip=$(curl -fsS --max-time 10 https://api.ipify.org) || return 0
-    printf '\n# htx-diag\nhttp://%s {\n\troot * /var/www/htx-diag\n\tfile_server\n}\n' "$ip" >> /etc/caddy/Caddyfile
-    systemctl reload caddy || systemctl restart caddy
-  fi
-  { date -u; echo "--- Caddyfile:"; grep -v '^#' /etc/caddy/Caddyfile; echo "--- caddy:"; \
-    journalctl -u caddy -n 80 --no-pager -o cat; echo "--- ip -6:"; ip -6 addr show scope global; \
-    echo "--- ufw:"; ufw status; echo "--- caddy version:"; caddy version; \
-    echo "--- htx-update:"; journalctl -u htx-update -n 15 --no-pager -o cat; } > /var/www/htx-diag/caddy.txt 2>&1
-  chmod 644 /var/www/htx-diag/caddy.txt
+# Временная диагностика сертификата больше не нужна: убираем её блок из Caddyfile и файл журнала.
+undiag() {
+  [ -f /etc/caddy/Caddyfile ] && grep -q "htx-diag" /etc/caddy/Caddyfile || { rm -rf /var/www/htx-diag; return 0; }
+  python3 - <<'PY'
+import re
+p = "/etc/caddy/Caddyfile"
+s = open(p).read()
+s = re.sub(r"\n# htx-diag\nhttp://[^\n]*\{\n.*?\n\}\n", "\n", s, flags=re.S)
+open(p, "w").write(s)
+PY
+  systemctl reload caddy || systemctl restart caddy
+  rm -rf /var/www/htx-diag
+  echo "диагностика Caddy убрана"
 }
+
 # Caddy из Ubuntu 24.04 (2.6.2) падает при получении сертификата у Let's Encrypt
 # («interface {} is nil, not acme.Authorization») — ставим актуальный из официального репозитория Caddy.
 caddy_upgrade() {
@@ -71,5 +70,5 @@ caddy_upgrade() {
 }
 main "$@"
 caddy_upgrade
-diag
+undiag
 exit 0

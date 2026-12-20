@@ -56,7 +56,7 @@ def fetch(url, timeout=10):
 def status():
     ip = fetch("https://api.ipify.org").get("body", "?")
     return {
-        "commit": run(["git", "-C", APP, "log", "-1", "--format=%h %cI %s"]),
+        "commit": run(["git", "-c", f"safe.directory={APP}", "-C", APP, "log", "-1", "--format=%h %cI %s"]),
         "bot_active": run(["systemctl", "is-active", "htx-bot"]),
         "bot_enabled": run(["systemctl", "is-enabled", "htx-bot"]),
         "bot_since": run(["systemctl", "show", "htx-bot", "-p", "ActiveEnterTimestamp", "--value"]),
