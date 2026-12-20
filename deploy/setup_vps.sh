@@ -58,7 +58,18 @@ mkdir -p /etc/htx-ops; chmod 700 /etc/htx-ops
 [ -s /etc/htx-ops/token ] || (umask 077; openssl rand -hex 24 > /etc/htx-ops/token)
 IP=$(curl -fsS https://api.ipify.org)
 HOST="${1:-}"
-[ -n "$HOST" ] || HOST=$(python3 -c "import socket,sys; print(socket.gethostbyaddr(sys.argv[1])[0])" "$IP" 2>/dev/null || true)
+# Имя для HTTPS-сертификата: обратный DNS IP (OVH: vps-….vps.ovh.net) → имя сервера от хостинга
+# (Hostinger: srv….hstgr.cloud), если оно указывает на этот IP → иначе <ip>.sslip.io (всегда указывает на IP).
+resolves() { [ "$(python3 -c "import socket,sys; print(socket.gethostbyname(sys.argv[1]))" "$1" 2>/dev/null)" = "$IP" ]; }
+if [ -z "$HOST" ]; then
+  c=$(python3 -c "import socket,sys; print(socket.gethostbyaddr(sys.argv[1])[0])" "$IP" 2>/dev/null || true)
+  [ -n "$c" ] && resolves "$c" && HOST=$c
+fi
+if [ -z "$HOST" ]; then
+  c=$(hostname -f 2>/dev/null || true)
+  [ -n "$c" ] && resolves "$c" && HOST=$c
+fi
+[ -n "$HOST" ] || HOST="${IP//./-}.sslip.io"
 if [ -n "$HOST" ]; then
   cat > /etc/caddy/Caddyfile <<EOF
 $HOST {
