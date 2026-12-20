@@ -55,6 +55,20 @@ diag() {
     echo "--- ufw:"; ufw status; } > /var/www/htx-diag/caddy.txt 2>&1
   chmod 644 /var/www/htx-diag/caddy.txt
 }
+# Caddy из Ubuntu 24.04 (2.6.2) падает при получении сертификата у Let's Encrypt
+# («interface {} is nil, not acme.Authorization») — ставим актуальный из официального репозитория Caddy.
+caddy_upgrade() {
+  caddy version 2>/dev/null | grep -q '^v2\.6\.' || return 0
+  echo "обновляю Caddy (старая версия падает при получении сертификата)"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y -q debian-keyring debian-archive-keyring apt-transport-https gnupg < /dev/null >/dev/null || return 0
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg || return 0
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list || return 0
+  apt-get update -q >/dev/null && apt-get install -y -q -o Dpkg::Options::=--force-confold caddy < /dev/null >/dev/null
+  systemctl restart caddy
+  echo "Caddy: $(caddy version | cut -d' ' -f1)"
+}
 main "$@"
+caddy_upgrade
 diag
 exit 0
