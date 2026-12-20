@@ -68,7 +68,16 @@ caddy_upgrade() {
   systemctl restart caddy
   echo "Caddy: $(caddy version | cut -d' ' -f1)"
 }
+# Подкачка 2 ГБ: на сервере несколько ботов, а swap нет — при пике памяти ядро убило бы одного из них.
+swap_on() {
+  swapon --show | grep -q . && return 0
+  [ -f /swapfile ] || { fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap -q /swapfile; } || return 0
+  swapon /swapfile && grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  sysctl -q vm.swappiness=10; echo 'vm.swappiness=10' > /etc/sysctl.d/99-htx-swap.conf
+  echo "подкачка 2 ГБ включена"
+}
 main "$@"
+swap_on
 caddy_upgrade
 undiag
 exit 0
