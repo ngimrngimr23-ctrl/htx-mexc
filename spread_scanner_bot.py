@@ -112,6 +112,9 @@ settings = {
     # процентов и приходит как самый жирный сигнал в списке. Реальный арбитраж
     # таких величин на ликвидных парах не даёт. 0 = отсечку не применять.
     "max_spread_percent": 50.0,
+    # Сигналы по доп. биржам: биржу, где разрыв бид/аск больше стольких %, в связку не берём (стакан пустой,
+    # цена — одинокая заявка; объёма нет). /gap 15, 0 — выкл. Сигналы HTX→Gate не фильтруются (там заявки-засады).
+    "max_book_gap_pct": 15.0,
 
     # Фильтр по факту возможности перевода монеты: нужна одна сеть, где на бирже
     # покупки открыт вывод, а на бирже продажи — депозит. Обе стороны — по публичным
@@ -388,6 +391,20 @@ async def set_spread_gate_to_htx(message: types.Message, command: CommandObject)
         schedule_save()
     except Exception:
         await message.answer("❌ Ошибка. Пример: /spm 2 (0 = выключить, использовать общий /sp)")
+
+
+@dp.message(Command("gap"))
+async def set_book_gap(message: types.Message, command: CommandObject):
+    settings["chat_id"] = message.chat.id
+    try:
+        val = max(0.0, float((command.args or "").replace(",", ".").rstrip("%")))
+    except ValueError:
+        await message.answer(f"Сейчас: {settings['max_book_gap_pct']:g}% (0 — выкл). Пример: /gap 15")
+        return
+    settings["max_book_gap_pct"] = val
+    schedule_save()
+    await message.answer("✅ Фильтр разрыва бид/аск в сигналах по доп. биржам выключен" if val == 0 else
+                         f"✅ Сигналы по доп. биржам: биржа с разрывом бид/аск больше {val:g}% в связку не идёт")
 
 
 @dp.message(Command("spmax"))
@@ -1656,6 +1673,11 @@ def _send_bg(chat, text, markup):
 MULTI_MAX_CANDIDATES = 10  # сколько связок с новыми биржами за проход догружаем стаканами
 
 
+def _book_gap(q):
+    """Разрыв бид/аск, % от бида (нет бида — бесконечный)."""
+    return (q["ask"] - q["bid"]) / q["bid"] * 100 if q.get("bid") and q["bid"] > 0 else float("inf")
+
+
 async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts):
     """Сигналы по связкам с дополнительными биржами (BingX, DigiFinex, Bybit): покупка на одной,
     продажа на другой, хотя бы одна из двух — новая. Фильтры те же, что у основного сканера:
@@ -1667,6 +1689,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     fees = {"htx": settings["fee_htx_pct"], "gate": settings["fee_gate_pct"], **exchanges.TAKER_FEE}
     new = set(extra_data)
     thr, vmin, smax = settings["spread_percent"], settings["min_volume"], settings["max_spread_percent"]
+    gap = float(settings.get("max_book_gap_pct", 15) or 0)
     debug_stats["multi_candidates"] = debug_stats["multi_alerts"] = debug_stats["multi_median_blocked"] = 0
 
     pairs = set().union(*[set(data[k]) for k in new if k in data])
@@ -1677,7 +1700,8 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         mute = muted_until.get(pair)
         if mute is not None and now < mute:
             continue
-        quotes = {ex: d[pair] for ex, d in data.items() if pair in d and d[pair]["vol"] >= vmin}
+        quotes = {ex: d[pair] for ex, d in data.items() if pair in d and d[pair]["vol"] >= vmin
+                  and not (gap > 0 and _book_gap(d[pair]) > gap)}
         if len(quotes) < 2 or not (set(quotes) & new):
             continue
         best = None
@@ -2457,6 +2481,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("mp", "🔀 Мин. чистая прибыль, $"),
     ("ss", "🔀 Спред держится N сек"),
     ("spmax", "🔀 Верхняя отсечка спреда"),
+    ("gap", "↔️ Макс. разрыв бид/аск в сигналах доп. бирж"),
     ("spm", "🔀 Порог для Gate→HTX"),
     ("dir", "🔀 Сигналы Gate→HTX вкл/выкл"),
     ("fee", "🔀 Торговые комиссии"),
