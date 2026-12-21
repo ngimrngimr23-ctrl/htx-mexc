@@ -2,6 +2,7 @@ import asyncio
 import aiohttp
 import json
 import re
+import socket
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
@@ -2478,7 +2479,9 @@ async def main():
 
     # Общая сессия на всё время жизни процесса: пул соединений (keep-alive) +
     # DNS-кэш — реальная экономия задержки на каждом запросе к тем же хостам.
-    connector = aiohttp.TCPConnector(limit=50, ttl_dns_cache=300)
+    # Только IPv4: у сервера есть и IPv6, и до бирж с IPv6 (BingX) запросы шли с него — а в белых списках
+    # API-ключей бирж стоит IPv4 сервера. Один адрес для всех бирж — 189.105.51.79.
+    connector = aiohttp.TCPConnector(limit=50, ttl_dns_cache=300, family=socket.AF_INET)
     http_session = aiohttp.ClientSession(connector=connector)
 
     scanner = None
