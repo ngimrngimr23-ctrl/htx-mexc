@@ -112,8 +112,8 @@ settings = {
     # процентов и приходит как самый жирный сигнал в списке. Реальный арбитраж
     # таких величин на ликвидных парах не даёт. 0 = отсечку не применять.
     "max_spread_percent": 50.0,
-    # Сигналы по доп. биржам: биржу, где разрыв бид/аск больше стольких %, в связку не берём (стакан пустой,
-    # цена — одинокая заявка; объёма нет). /gap 15, 0 — выкл. Сигналы HTX→Gate не фильтруются (там заявки-засады).
+    # Сигналы: биржу, где разрыв бид/аск больше стольких %, в связку не берём (стакан пустой, цена —
+    # одинокая заявка; объёма нет). /gap 15, 0 — выкл. Касается всех сигналов, и HTX⇄Gate тоже.
     "max_book_gap_pct": 15.0,
 
     # Фильтр по факту возможности перевода монеты: нужна одна сеть, где на бирже
@@ -403,8 +403,8 @@ async def set_book_gap(message: types.Message, command: CommandObject):
         return
     settings["max_book_gap_pct"] = val
     schedule_save()
-    await message.answer("✅ Фильтр разрыва бид/аск в сигналах по доп. биржам выключен" if val == 0 else
-                         f"✅ Сигналы по доп. биржам: биржа с разрывом бид/аск больше {val:g}% в связку не идёт")
+    await message.answer("✅ Фильтр разрыва бид/аск в сигналах выключен" if val == 0 else
+                         f"✅ Сигналы: биржа с разрывом бид/аск больше {val:g}% в связку не идёт (и HTX⇄Gate тоже)")
 
 
 @dp.message(Command("spmax"))
@@ -2033,7 +2033,7 @@ async def scanner_task():
             for k in ("passed_volume_floor", "passed_spread_filter", "passed_stability",
                       "passed_turnover_filter", "passed_transfer_check", "blocked_by_transfer",
                       "passed_cooldown", "alerts_sent", "skipped_gate", "skipped_htx",
-                      "skipped_htx_transfer", "blocked_by_sanity", "blocked_by_unknown_depth",
+                      "skipped_htx_transfer", "blocked_by_sanity", "blocked_by_gap", "blocked_by_unknown_depth",
                       "depth_fallback", "blocked_by_contract", "route_unmatched", "blocked_by_net",
                       "blocked_by_profit"):
                 debug_stats[k] = 0
@@ -2092,6 +2092,10 @@ async def scanner_task():
 
                 if m["vol"] < settings["min_volume"] or h["vol"] < settings["min_volume"]:
                     continue
+                gap_max = float(settings.get("max_book_gap_pct", 15) or 0)
+                if gap_max > 0 and (_book_gap(h) > gap_max or _book_gap(m) > gap_max):
+                    debug_stats["blocked_by_gap"] = debug_stats.get("blocked_by_gap", 0) + 1
+                    continue  # стакан пустой: цена — одинокая заявка (/gap)
                 debug_stats["passed_volume_floor"] += 1
 
                 # Направление 1: купить на Gate по ask, продать на HTX по bid
@@ -2481,7 +2485,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("mp", "🔀 Мин. чистая прибыль, $"),
     ("ss", "🔀 Спред держится N сек"),
     ("spmax", "🔀 Верхняя отсечка спреда"),
-    ("gap", "↔️ Макс. разрыв бид/аск в сигналах доп. бирж"),
+    ("gap", "↔️ Макс. разрыв бид/аск в сигналах"),
     ("spm", "🔀 Порог для Gate→HTX"),
     ("dir", "🔀 Сигналы Gate→HTX вкл/выкл"),
     ("fee", "🔀 Торговые комиссии"),
