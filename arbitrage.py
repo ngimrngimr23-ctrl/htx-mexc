@@ -1025,7 +1025,10 @@ def _gate_order_view(o):
     amount, left = D(o.get("amount") or 0), D(o.get("left") or 0)
     filled = D(o["filled_amount"]) if o.get("filled_amount") not in (None, "") else amount - left
     status = {"closed": "FILLED", "cancelled": "CANCELED"}.get(o.get("status"), "NEW")
-    return {"status": status, "filled": filled, "quote": D(o.get("filled_total") or o.get("fill_price") or 0)}
+    quote = D(o.get("filled_total") or o.get("fill_price") or 0)
+    if str(o.get("fee_currency") or "").upper() == "USDT":
+        quote -= D(str(o.get("fee") or 0))  # выручка — за вычетом комиссии Gate, как в истории сделок
+    return {"status": status, "filled": filled, "quote": quote}
 
 
 async def gate_order(sym, order_id):
@@ -4368,7 +4371,8 @@ async def ambush_pass():
     plans, seen = [], set()
     for coin, cfg in list(arb["coins"].items()):
         b = _books.get(coin)
-        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now or _in_rescue(coin, cfg):
+        if coin in deals or coin_paused(coin) or _gone.get(coin, 0) > now or _in_rescue(coin, cfg) \
+                or coin_expired(cfg, now):
             continue
         if not b or now - b["t"] > AMB_BOOK_FRESH:
             continue  # стакан устарел — решать по нему нельзя; стоящую заявку из-за этого не трогаем
@@ -4412,7 +4416,7 @@ async def ambush_pass():
         if coin not in chosen and (coin in seen or coin in deals or coin not in arb["coins"]
                                    or coin_paused(coin) or _gone.get(coin, 0) > now
                                    or (not amb_on and coin not in forced)
-                                   or _in_rescue(coin, arb["coins"][coin])):
+                                   or _in_rescue(coin, arb["coins"][coin]) or coin_expired(arb["coins"][coin], now)):
             await _amb_cancel(coin, "условия заявки больше не выполняются")
     free = None
     for coin, (cfg, pl) in sorted(chosen.items(), key=lambda x: (x[0] not in forced, x[1][1]["kind"] != "live",
@@ -5318,7 +5322,18 @@ async def flush_carry(coin, cfg):
         await notify(f"📦 <b>{coin}</b>: вывожу отложенные на HTX {fmt(_dd(d, 'unw_qty'))} шт. "
                      f"(куплено на {fmt(_dd(d, 'unw_cost'))}$).")
         deals[coin] = d
-        await withdraw_batch(d)
+        try:
+            await withdraw_batch(d)
+        except Exception:
+            # Сбой посреди вывода: сделку без работающего цикла не оставляем (монета зависла бы до рестарта).
+            if d["batches"] or d.get("wd_retry_at"):
+                spawn(run_deal(d))  # вывод подан / ждёт подтверждения депозита — цикл сделки доведёт
+            else:
+                if _dd(d, "unw_qty") > 0:
+                    arb.setdefault("carry", {})[coin] = {"qty": d["unw_qty"], "cost": d["unw_cost"]}
+                deals.pop(coin, None)
+            await save()
+            raise
         if _dd(d, "unw_qty") > 0 and not d["batches"] and not d.get("wd_retry_at"):
             # HTX не принял (меньше минимума вывода и т.п.) — монеты остаются отложенными
             arb.setdefault("carry", {})[coin] = {"qty": d["unw_qty"], "cost": d["unw_cost"]}
@@ -5351,6 +5366,10 @@ async def _take_carry(d):
         _add(d, "unw_cost", cost)
 
 
+def rescues_for(d):
+    return [r for r in rescues if r.get("sell_coin") == d["coin"]]
+
+
 async def _stop_buying(d, why):
     if is_bx(d):
         await bx_stop_buying(d, why)
@@ -5372,7 +5391,14 @@ async def _stop_buying(d, why):
         except Exception:
             mbid = D(0)
         if _worth_withdrawing(d, mbid, final=True):
+            n_before = len(d["batches"])
             await withdraw_batch(d)
+            if _dd(d, "unw_qty") > 0 and len(d["batches"]) == n_before and not d.get("wd_retry_at") and not rescues_for(d):
+                # HTX не дал вывести (после торговой комиссии монетами меньше минимума) — не теряем: в отложенные.
+                c = arb.setdefault("carry", {}).setdefault(d["coin"], {"qty": "0", "cost": "0"})
+                c["qty"], c["cost"] = str(D(c["qty"]) + _dd(d, "unw_qty")), str(D(c["cost"]) + _dd(d, "unw_cost"))
+                d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
+                await save()
         elif unw_c < 1:
             d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"  # пыль после округлений — не откладываем
         else:
@@ -5887,6 +5913,10 @@ async def bx_buy_step(d):
 
 def _bx_take_fill(d, st):
     if st["filled"] > 0:
+        # Для /arb_stats: покупки BingX в истории HTX/Gate не видны — иначе продажа на Gate была бы «без покупки».
+        bb = arb.setdefault("bx_buys", [])
+        bb.append({"t": time.time(), "c": d["coin"], "q": str(st["filled"]), "usd": str(st["cash"])})
+        del bb[:-1000]
         _add(d, "unw_qty", st["filled"])
         _add(d, "unw_cost", st["cash"])
         _add(d, "bought_qty", st["filled"])
@@ -6077,6 +6107,11 @@ async def bx_start(coin, pct, secs=0, auto=False):
     coin = coin.upper()
     if not arb["enabled"]:
         return False, f"⚡ {coin}: автоарбитраж выключен — /arb_on"
+    if not store["loaded"]:
+        return False, f"⚡ {coin}: Upstash не отвечает — сделку не начинаю, пока не прочитаю состояние"
+    if coin_paused(coin) or any(r.get("sell_coin") == coin or r.get("coin") == coin for r in rescues):
+        return False, (f"⚡ <b>{coin}</b>: монета на паузе после аварии (или идёт аварийная продажа) — не торгую "
+                       f"(/arb_resume {coin} — снять паузу).")
     if coin in deals:
         d = deals[coin]
         if not is_bx(d):
@@ -6535,9 +6570,18 @@ async def run_rescue(r):
             if r["order_id"]:
                 o = await htx_order(r["order_id"])
                 if o["state"] == "filled":
-                    await notify(f"✅ <b>{mcoin}</b>: монеты, которые не удалось вывести, проданы на HTX: "
-                                 f"{fmt(o['filled'])} шт. на {fmt(o['cash'])}$.")
-                    return
+                    # Ордер мог быть урезан лимитом HTX на один ордер — остаток продаём следующим.
+                    r["sold"] = str(D(r.get("sold") or 0) + o["filled"])
+                    r["sold_cash"] = str(D(r.get("sold_cash") or 0) + o["cash"])
+                    r["order_id"], r["price"] = None, None
+                    await save()
+                    free, _ = await htx_balance(coin)
+                    rest = min(free, D(r["qty"]) - D(r["sold"])) if r.get("qty") else free
+                    if rest <= 0 or rest * D(str(o["cash"] / o["filled"] if o["filled"] else 0)) < info["min_value"]:
+                        await notify(f"✅ <b>{mcoin}</b>: монеты, которые не удалось вывести, проданы на HTX: "
+                                     f"{fmt(D(r['sold']))} шт. на {fmt(D(r['sold_cash']))}$.")
+                        return
+                    continue
                 if o["state"] in ("canceled", "partial-canceled") and not r.get("self_cancel"):
                     await notify(f"ℹ️ <b>{mcoin}</b>: ордер на продажу на HTX отменён вручную "
                                  f"(продано {fmt(o['filled'])} шт.). Дальше — вручную.")
@@ -7491,6 +7535,11 @@ async def usdt_capital():
         jobs.append(one("кошелёк Aptos", apt_usdt()))
     if RELAY["acct"]:
         jobs.append(one("промежуточный", evm_usdt(42161, "Arbitrum One", ARB_USDT, RELAY["acct"])))
+    if exchanges.BINGX["key"]:
+        async def bx_usdt():
+            free, locked = await bx_balance("USDT")
+            return free + locked
+        jobs.append(one("BingX", bx_usdt()))
     await asyncio.gather(*jobs)
     return sum((v for _, v in parts), D(0)), parts, errs
 
@@ -7664,6 +7713,8 @@ async def cmd_stats(message: types.Message):
         x["asset"] = norm(x["asset"]) if x["ex"] == "HTX" else str(x["asset"]).upper().split("-")[0]
         transfers.append(x)
     assets |= {x["asset"] for x in transfers if x["asset"] not in STABLES}
+    bx_buys = [b for b in arb.get("bx_buys") or [] if b["t"] >= since_all]
+    assets |= {b["c"] for b in bx_buys}
     assets = sorted(a for a in assets if a)
 
     step = 48 * 3600
@@ -7695,6 +7746,7 @@ async def cmd_stats(message: types.Message):
             mrows = await quiet(mexc_trades(f"{asset}USDT", since_all, now)) or []
         ev = _trade_events(asset, hrows, hc, grows, mrows)
         ev += [(t, "Gate", side, q, usd, D(0)) for t, c, side, q, usd in flash or [] if c == asset]
+        ev += [(b["t"], "BingX", "buy", D(b["q"]), D(b["usd"]), D(0)) for b in bx_buys if b["c"] == asset]
         return asset, ev
 
     async def progress():
@@ -8048,12 +8100,18 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
         NET_TITLES[net], fmt(need), "" if not arb["dry_run"] else " (🧪 тестовый режим)", html.escape(why)))
 
 
+def coin_expired(cfg, now=None):
+    """У монеты автоарбитража рынка / «⚡ Отработать» вышло время."""
+    until = cfg.get("auto_until", 0) if cfg.get("auto") else cfg.get("temp_until")
+    return bool(until) and (now or time.time()) > until
+
+
 def auto_cleanup():
-    """Убирает монеты автоарбитража рынка и «⚡ Отработать», у которых вышло время и нет сделки/остатка."""
+    """Убирает монеты автоарбитража рынка и «⚡ Отработать», у которых вышло время и нет сделки/остатка/заявки."""
     now, gone = time.time(), []
     for coin, cfg in list(arb["coins"].items()):
-        until = cfg.get("auto_until", 0) if cfg.get("auto") else cfg.get("temp_until")
-        if until and now > until and coin not in deals and coin not in arb.get("carry", {}):
+        if coin_expired(cfg, now) and coin not in deals and coin not in arb.get("carry", {}) \
+                and coin not in _amb_orders():  # заявку сначала снимет ambush_pass и учтёт её исполнения
             arb["coins"].pop(coin, None)
             gone.append(coin)
     return gone
@@ -9333,6 +9391,7 @@ TOPUP_NETS = [
 EVM_KEY_NETS = {"avax": (43114, "avax")}
 TOPUP_MIN = D(10)            # меньше не переводим
 TOPUP_COOLDOWN = 2 * 60      # после перевода столько не переводим снова (деньги в пути)
+TOPUP_INFLIGHT_SEC = 30 * 60  # перевод не зачислился на HTX — до стольких минут считаем его в пути
 TOPUP_HOLD_AFTER_ERROR = 30 * 60  # перевод ушёл, а подтверждение не получили — столько не шлём снова
 
 
@@ -9404,8 +9463,16 @@ async def topup_step():
         _topup_say(f"на HTX {fmt(have)} USDT; перевёл {_ago(last)} назад — пауза {TOPUP_COOLDOWN // 60} мин., "
                    f"пока деньги идут")
         return
+    # Деньги прошлого перевода ещё не зачислились на HTX (зачисление бывает дольше паузы) — считаем их уже
+    # пришедшими, иначе та же сумма ушла бы второй раз. Ждём до TOPUP_INFLIGHT_SEC.
+    prev = arb.get("topup_sent") or {}
+    if prev and time.time() - prev.get("t", 0) < TOPUP_INFLIGHT_SEC and have < D(prev["base"]) + D(prev["amount"]) * D("0.9"):
+        have += D(prev["amount"])
     need = need_level - have
     if need < TOPUP_MIN:
+        if prev and have != free + frozen:
+            _topup_say(f"на HTX {fmt(free + frozen)} USDT; перевод {fmt(D(prev['amount']))} USDT {_ago(prev['t'])} назад "
+                       f"ещё не зачислился — повторно не шлю")
         return
     # Где на кошельке есть USDT: сначала сеть, где его больше.
     options = []
@@ -9475,6 +9542,7 @@ async def topup_step():
         await save()
         raise
     arb["topup_last"] = t_send
+    arb["topup_sent"] = {"t": t_send, "amount": str(sent), "base": str(free + frozen)}
     await save()
     _topup_say(f"перевёл {fmt(sent)} USDT ({title})")
     await notify(f"💵 На HTX {fmt(have)} USDT — меньше {fmt(need_level)}. Перевёл {fmt(sent)} USDT "
