@@ -3696,7 +3696,7 @@ class _WhyNot(dict):
 
 
 why_not = _WhyNot()
-_INFO_KEYS = ("addr1", "carrymsg", "dealerr", "auth", "forceok", "forceerr")  # это не отказ по монете, а пояснение
+_INFO_KEYS = ("addr1", "carrymsg", "ambhold", "bxwd", "dealerr", "auth", "forceok", "forceerr")  # это не отказ по монете, а пояснение
 
 
 def _html_to_text(t):
@@ -4121,24 +4121,54 @@ async def _amb_account(coin, o, filled, cash):
                              "price": float(dc / dq), "spread": spread})
     await notify(f"🎣 <b>{coin}</b>: заявка купила на HTX {fmt(dq)} шт. на {fmt(dc)}$ (ср. {fmt(dc / dq)}"
                  + (f", до Gate {spread:+.2f}%" if spread is not None else "") + ").")
-    if gb and await _amb_wd_now(coin, c, gb[0][0]):
-        o["fast_wd"] = True  # комиссия вывода мала против прибыли — выводим сразу, не дожидаясь конца заявки
+    if gb and time.time() - (_books.get(coin) or {}).get("t", 0) <= AMB_BOOK_FRESH:  # иначе решит синхронизация
+        ok, why = await _amb_wd_now(coin, c, gb)
+        if ok:
+            o["fast_wd"] = True  # комиссия вывода мала против прибыли — выводим сразу, не дожидаясь конца заявки
+        elif why:
+            await note_once(f"ambhold:{coin}", f"⏸ <b>{coin}</b>: купленное заявкой пока не вывожу — {why}. "
+                                               f"Выведу, как только условие выполнится или заявка закроется.",
+                            every=3600)
 
 
-async def _amb_wd_now(coin, c, gate_bid):
-    """Купленное заявками (c — отложенные: qty, cost) выводить сразу: комиссия вывода не больше
-    amb_wd_share % прибыли, которую даст продажа по лучшему покупателю Gate."""
+AMB_TRADE_FEE = D("0.002")  # торговая комиссия: HTX берёт с покупки монетами, Gate — с продажи (по 0.2%)
+
+
+async def _amb_wd_now(coin, c, gbids):
+    """Выводить ли купленное заявками (c — отложенные: qty, cost) сразу: вывод возможен (открыт, не меньше
+    минимума HTX) и комиссия вывода не больше amb_wd_share % ЧИСТОЙ прибыли — продажа по стакану Gate
+    (не только по лучшему покупателю) за вычетом торговых комиссий. (да/нет, почему нет — для сообщения)."""
     res = await _amb_res(coin, arb["coins"].get(coin) or {})
     if not res:
         try:
             res = await resolve_coin(coin, arb["coins"].get(coin) or {})
-        except Exception:
-            return False
+        except Exception as e:
+            return False, f"сеть вывода не проверилась ({_err(e)[:80]})"
     fee = res.get("htx_fee")
     if fee is None:
-        return False
-    profit = D(c["qty"]) * D(gate_bid) - D(c["cost"])
-    return profit > 0 and D(fee) * D(gate_bid) <= profit * D(str(arb.get("amb_wd_share", 15))) / 100
+        return False, "HTX не отдал комиссию вывода"
+    if res.get("htx_withdraw_ok") is False or res.get("gate_deposit_ok") is False:
+        return False, "вывод HTX или депозит Gate в этой сети сейчас закрыт"
+    fee, qty, cost = D(fee), D(c["qty"]), D(c["cost"])
+    net_q = qty * (1 - AMB_TRADE_FEE) - fee
+    if net_q < D(res.get("htx_min_withdraw") or 0) or cost < 1:
+        return False, ""  # меньше минимума вывода — копим молча, как раньше
+    left, proceeds = net_q, D(0)
+    for p, q in gbids:
+        take = min(left, D(q))
+        proceeds += take * D(p)
+        left -= take
+        if left <= 0:
+            break
+    profit = proceeds * (1 - AMB_TRADE_FEE) - cost
+    if profit <= 0:
+        return False, ""  # по нынешнему стакану Gate прибыли нет — ждём
+    fee_usd = fee * D(gbids[0][0])
+    share = D(str(arb.get("amb_wd_share", 15)))
+    if fee_usd > profit * share / 100:
+        return False, (f"комиссия вывода ~{fmt(fee_usd)}$ больше {fmt(share)}% прибыли (~{fmt(profit)}$ "
+                       f"после торговых комиссий)")
+    return True, ""
 
 
 def _amb_closed(coin, o):
@@ -4256,7 +4286,8 @@ async def _amb_sync():
         elif o.get("fast_wd"):
             await _amb_cancel(coin, "комиссия вывода мала против прибыли — вывожу купленное сразу")
         elif D(o["filled"]) > 0 and coin in arb.get("carry", {}) and (_books.get(coin) or {}).get("gbids") \
-                and await _amb_wd_now(coin, arb["carry"][coin], _books[coin]["gbids"][0][0]):
+                and time.time() - _books[coin]["t"] <= AMB_BOOK_FRESH \
+                and (await _amb_wd_now(coin, arb["carry"][coin], _books[coin]["gbids"]))[0]:
             # купленное раньше (до этой версии / цена Gate выросла) — тоже сразу
             await _amb_cancel(coin, "комиссия вывода мала против прибыли — вывожу купленное сразу")
     await save()
@@ -4848,6 +4879,8 @@ async def run_deal(d):
                 # BingX: покупка там, вывод сразу на Gate — без кошелька бота и проверок вывода HTX.
                 if d["buying"]:
                     await bx_buy_step(d)
+                elif d.get("bx_wd_retry_at") and _dd(d, "unw_qty") > 0:
+                    await bx_withdraw_batch(d)  # BingX отказал в выводе — повтор
                 await bx_check_batches(d)
             else:
                 if d["decimals"] is None:
@@ -4970,6 +5003,8 @@ def deal_finished(d):
         return False
     if d.get("wd_retry_at") and _dd(d, "unw_qty") > 0:
         return False  # купленное ещё на HTX: ждём подтверждения депозита, чтобы вывести
+    if d.get("bx_wd_retry_at") and _dd(d, "unw_qty") > 0:
+        return False  # купленное на BingX: BingX отказал в выводе, повторяем
     if any(not b["ok"] for b in d["batches"]):
         return False
     if d["sell_manual"]:
@@ -5877,9 +5912,19 @@ async def bx_stop_buying(d, why):
 async def bx_withdraw_batch(d):
     """Вывод купленного с BingX сразу на депозит Gate. Сначала пробуем вывести всё (если BingX берёт комиссию
     из суммы — на Gate придёт сумма минус комиссия), не принял — сумму за вычетом комиссии (тогда придёт вся)."""
+    if time.time() < d.get("bx_wd_retry_at", 0):
+        return  # BingX отказал в выводе — повтор по таймеру
     coin, route = d["coin"], d["bx"]
     free, _ = await bx_balance(coin)
     unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
+    if d.get("bx_wd_retry_at") and free < unw_q * D("0.5"):
+        # Пока ждали повтора, монеты ушли с BingX мимо бота (продал / вывел сам) — больше не выводим.
+        d["unw_qty"] = d["unw_cost"] = "0"
+        d.pop("bx_wd_retry_at", None)
+        await notify(f"ℹ️ <b>{coin}</b>: монеты сделки ушли с BingX мимо бота (на BingX {fmt(free)} шт.) — "
+                     f"больше их не вывожу.")
+        await save()
+        return
     fee, wmin, step = D(route["fee"]), D(route["min"]), D(route["step"])
     base = min(free, unw_q)
     address, memo = await bx_gate_address(coin, route)
@@ -5905,15 +5950,20 @@ async def bx_withdraw_batch(d):
     if wid is None:
         if not errors:
             return  # меньше минимума вывода — копим дальше
+        # Купленное не бросаем: покупку останавливаем, вывод повторяем каждые BX_WD_RETRY_SEC (например, пока
+        # ты добавляешь адрес Gate в белый список BingX). Продашь/выведешь сам — бот увидит и перестанет.
         d["buying"] = False
-        d["unw_qty"] = d["unw_cost"] = "0"
-        await notify(f"⛔ <b>{coin}</b>: BingX не принял вывод на Gate: <code>{html.escape(errors[-1][:300])}</code>\n"
-                     f"Покупку остановил. {fmt(unw_q)} шт. (куплено на {fmt(unw_c)}$) лежат на BingX — разберись вручную."
+        d["bx_wd_retry_at"] = time.time() + BX_WD_RETRY_SEC
+        await note_once(f"bxwd:{coin}", f"⛔ <b>{coin}</b>: BingX не принял вывод на Gate: <code>{html.escape(errors[-1][:300])}</code>\n"
+                     f"Покупку остановил. {fmt(unw_q)} шт. (куплено на {fmt(unw_c)}$) на BingX — пробую вывести снова "
+                     f"каждые {BX_WD_RETRY_SEC // 60} мин. Продашь или выведешь сам — бот это увидит."
                      + ("\nЕсли BingX просит адрес в белом списке — добавь на BingX адрес депозита Gate "
                         f"<code>{html.escape(address)}</code>" + (f" (memo <code>{html.escape(memo)}</code>)" if memo else "")
-                        if re.search(r"white|address book|whitelist|адрес", errors[-1], re.I) else ""))
+                        if re.search(r"white|address book|whitelist|адрес", errors[-1], re.I) else ""), every=3600)
         await save()
         return
+    if d.pop("bx_wd_retry_at", None):
+        await notify(f"✅ <b>{coin}</b>: BingX принял вывод — вывожу.")
     got = amount - fee if inside else amount
     d["batches"].append({"id": wid, "at": time.time(), "amount": str(got), "qty": str(got), "sent": str(amount),
                          "bought": str(unw_q), "cost": str(unw_c), "ok": False, "fwd": False, "direct": True})
@@ -5928,6 +5978,7 @@ async def bx_withdraw_batch(d):
 
 
 BX_WD_WARN_SEC = 1800
+BX_WD_RETRY_SEC = 300
 
 
 async def bx_check_batches(d):
@@ -6047,7 +6098,8 @@ async def bx_key_rights():
     for path, title in (("/openApi/v1/account/apiPermissions", "Права ключа"),
                         ("/openApi/v1/account/apiRestrictions", "Ограничения ключа")):
         try:
-            got = await bx_req(path)
+            got = await exchanges.bingx_signed(http(), path, raw=True)  # весь ответ: данные бывают не в «data»
+            got = {k: v for k, v in got.items() if k not in ("timestamp", "debugMsg")} if isinstance(got, dict) else got
             out.append(f"{title} (ответ BingX): <code>{html.escape(json.dumps(got, ensure_ascii=False)[:400])}</code>")
         except Exception as e:
             out.append(f"{title}: BingX не отдал (<code>{html.escape(_err(e)[:100])}</code>)")

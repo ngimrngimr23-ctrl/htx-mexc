@@ -2095,6 +2095,11 @@ async def scanner_task():
                 gap_max = float(settings.get("max_book_gap_pct", 15) or 0)
                 if gap_max > 0 and (_book_gap(h) > gap_max or _book_gap(m) > gap_max):
                     debug_stats["blocked_by_gap"] = debug_stats.get("blocked_by_gap", 0) + 1
+                    # Сигнал не шлём, но монету автоарбитража со спредом не «забываем»: по таким (пустым) монетам
+                    # стоят заявки-засады, а без продления auto_until монета через 30 мин. ушла бы из списка.
+                    cfg0 = arbitrage.arb["coins"].get(pair[:-4])
+                    if cfg0 and cfg0.get("auto") and (m["bid"] - h["ask"]) / h["ask"] * 100 >= settings["spread_percent"]:
+                        cfg0["auto_until"] = time.time() + arbitrage.AUTO_TTL
                     continue  # стакан пустой: цена — одинокая заявка (/gap)
                 debug_stats["passed_volume_floor"] += 1
 

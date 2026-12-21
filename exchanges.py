@@ -152,15 +152,15 @@ def set_bingx_key(key, secret, source):
     _nets_cache["bingx"].update(ts=0.0, data={}, err=None)
 
 
-async def bingx_signed(session, path, params=None, method="GET"):
+async def bingx_signed(session, path, params=None, method="GET", raw=False):
     """Подписанный запрос BingX. Параметры (и у POST тоже) — в строке запроса, по алфавиту; подпись HMAC-SHA256
     от той же строки без URL-кодирования (как в ccxt). Ответ — поле data (или сам ответ, если это список)."""
     if not BINGX["key"] or not BINGX["secret"]:
         raise RuntimeError("ключ BingX не задан")
     q = dict(params or {}, timestamp=int(time.time() * 1000), recvWindow=10000)
     items = sorted((k, str(v)) for k, v in q.items() if v is not None)
-    raw = "&".join(f"{k}={v}" for k, v in items)
-    sig = hmac.new(BINGX["secret"].encode(), raw.encode(), hashlib.sha256).hexdigest()
+    to_sign = "&".join(f"{k}={v}" for k, v in items)
+    sig = hmac.new(BINGX["secret"].encode(), to_sign.encode(), hashlib.sha256).hexdigest()
     url = f"https://open-api.bingx.com{path}?{urllib.parse.urlencode(items)}&signature={sig}"
     async with session.request(method, url, headers={"X-BX-APIKEY": BINGX["key"]}, timeout=TIMEOUT) as r:
         import json
@@ -173,7 +173,9 @@ async def bingx_signed(session, path, params=None, method="GET"):
         return data
     if data.get("code") not in (0, None):
         raise BingxError(data.get("code"), data.get("msg"))
-    return data.get("data")
+    if r.status >= 400 or ("code" not in data and "data" not in data):
+        raise RuntimeError(f"BingX HTTP {r.status}: {text[:150]}")  # не ответ API (страница ошибки, 404 и т.п.)
+    return data if raw else data.get("data")
 
 
 class BingxError(RuntimeError):
