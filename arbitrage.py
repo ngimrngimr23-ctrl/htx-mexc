@@ -88,6 +88,8 @@ RPC_URLS = {
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
     # BandChain (BAND): тоже Cosmos SDK, REST (LCD) официальной ноды.
     "band": (os.environ.get("BAND_REST_URL") or "https://laozi1.bandchain.org/api").rstrip("/"),
+    # XION (монета VERONA — бывший XION, тот же uxion): Cosmos SDK, REST официальной ноды Burnt.
+    "verona": (os.environ.get("XION_REST_URL") or "https://api.xion-mainnet-1.burnt.com").rstrip("/"),
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
     "trx": (os.environ.get("TRON_API_URL") or "https://api.trongrid.io").rstrip("/"),
 }
@@ -113,10 +115,10 @@ _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal 
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "base": "Base", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
-              "ultima": "Ultima", "band": "BandChain"}
+              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "base": "ETH", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -133,6 +135,7 @@ NET_ALIASES = {
     "xec": {"XEC", "ECASH"},
     "ultima": {"ULTIMA"},
     "band": {"BAND", "BAND2", "BANDCHAIN"},
+    "verona": {"VERONA", "XION"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -166,7 +169,7 @@ def unregister_net(name):
 
 NET_WORDS = {"bnb": "bsc", "bep20": "bsc", "erc20": "eth", "ethereum": "eth", "mon": "monad",
              "cosmos": "atom", "cosmoshub": "atom", "solana": "sol", "spl": "sol",
-             "tron": "trx", "trc20": "trx", "bandchain": "band"}
+             "tron": "trx", "trc20": "trx", "bandchain": "band", "xion": "verona"}
 
 
 def parse_net(word):
@@ -1561,11 +1564,14 @@ COSMOS_CHAINS = {
     # min_price — запасная цена газа (в мин. единицах), если нода свою не отдала.
     "atom": {"hrp": "cosmos", "denom": "uatom", "title": "Cosmos", "coin": "ATOM", "min_price": "0.025"},
     "band": {"hrp": "band", "denom": "uband", "title": "BandChain", "coin": "BAND", "min_price": "0.0025"},
+    # VERONA = переименованный XION: родная монета сети XION, в сети это uxion (алиасы uverona / VERONA).
+    # Минимум сети — 0.001 uxion за газ (реестр Cosmos), нода свой не отдаёт — берём ×1.5.
+    "verona": {"hrp": "xion", "denom": "uxion", "title": "XION", "coin": "VERONA", "min_price": "0.0015"},
 }
-COSMOS_SPARES = {"band": ["https://band-api.polkachu.com"]}
+COSMOS_SPARES = {"band": ["https://band-api.polkachu.com"], "verona": ["https://verona-api.polkachu.com"]}
 COSMOS_DENOM = "uatom"
 COSMOS_GAS_LIMIT = 150000
-MEMO_NETS = {"atom", "band"}  # сети, где бот умеет передать memo для депозита Gate
+MEMO_NETS = {"atom", "band", "verona"}  # сети, где бот умеет передать memo для депозита Gate
 
 
 def _bech32_encode(hrp, data8):
@@ -6206,6 +6212,7 @@ def _keys_text():
             f"👛 eCash (XEC, тот же EVM-ключ): {_safe_addr('xec')}\n"
             f"👛 Ultima (ULTIMA, тот же EVM-ключ): {_safe_addr('ultima')}\n"
             f"👛 BandChain (BAND, тот же EVM-ключ): {_safe_addr('band')}\n"
+            f"👛 XION (VERONA, тот же EVM-ключ): {_safe_addr('verona')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -8530,7 +8537,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "band": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
