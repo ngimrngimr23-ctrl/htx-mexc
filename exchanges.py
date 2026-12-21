@@ -152,19 +152,36 @@ def set_bingx_key(key, secret, source):
     _nets_cache["bingx"].update(ts=0.0, data={}, err=None)
 
 
-async def bingx_signed(session, path, params=None):
+async def bingx_signed(session, path, params=None, method="GET"):
+    """Подписанный запрос BingX. Параметры (и у POST тоже) — в строке запроса, по алфавиту; подпись HMAC-SHA256
+    от той же строки без URL-кодирования (как в ccxt). Ответ — поле data (или сам ответ, если это список)."""
     if not BINGX["key"] or not BINGX["secret"]:
         raise RuntimeError("ключ BingX не задан")
     q = dict(params or {}, timestamp=int(time.time() * 1000), recvWindow=10000)
-    qs = urllib.parse.urlencode(q)
-    sig = hmac.new(BINGX["secret"].encode(), qs.encode(), hashlib.sha256).hexdigest()
-    async with session.get(f"https://open-api.bingx.com{path}?{qs}&signature={sig}",
-                           headers={"X-BX-APIKEY": BINGX["key"]}, timeout=TIMEOUT) as r:
+    items = sorted((k, str(v)) for k, v in q.items() if v is not None)
+    raw = "&".join(f"{k}={v}" for k, v in items)
+    sig = hmac.new(BINGX["secret"].encode(), raw.encode(), hashlib.sha256).hexdigest()
+    url = f"https://open-api.bingx.com{path}?{urllib.parse.urlencode(items)}&signature={sig}"
+    async with session.request(method, url, headers={"X-BX-APIKEY": BINGX["key"]}, timeout=TIMEOUT) as r:
         import json
-        data = json.loads(await r.text())
+        text = await r.text()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"BingX HTTP {r.status}: {text[:150]}")
+    if isinstance(data, list):
+        return data
     if data.get("code") not in (0, None):
-        raise RuntimeError(f"BingX {data.get('code')}: {str(data.get('msg'))[:150]}")
+        raise BingxError(data.get("code"), data.get("msg"))
     return data.get("data")
+
+
+class BingxError(RuntimeError):
+    """Биржа BingX ответила отказом (код и текст), а не обрыв связи."""
+
+    def __init__(self, code, msg):
+        self.code = code
+        super().__init__(f"BingX {code}: {str(msg)[:200]}")
 
 
 async def nets_bingx(session):
@@ -181,7 +198,11 @@ async def nets_bingx(session):
                 out[name] = [{"names": [n.get("network") or "", n.get("name") or ""],
                               "withdraw": bool(n.get("withdrawEnable")), "deposit": bool(n.get("depositEnable")),
                               "fee": _f(n.get("withdrawFee")) if n.get("withdrawFee") not in (None, "") else None,
-                              "ca": n.get("contractAddress") or n.get("contract") or None}
+                              "ca": n.get("contractAddress") or n.get("contract") or None,
+                              # для вывода ботом (BingX → Gate напрямую):
+                              "network": n.get("network") or "", "min": n.get("withdrawMin"),
+                              "prec": n.get("withdrawPrecision"),
+                              "memo": str(n.get("needTagOrMemo")).lower() == "true"}
                              for n in coin.get("networkList") or []]
             c.update(ts=time.time(), data=out, err=None)
         except Exception as e:

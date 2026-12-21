@@ -41,6 +41,7 @@ import aiohttp
 
 import datalog
 import exchanges
+import scanner_quality
 import spreader
 from aiogram import F, Router, types
 from aiogram.exceptions import TelegramRetryAfter
@@ -3881,7 +3882,7 @@ async def engine_loop():
                 except Exception:
                     bank = D(10) ** 9
                 found.sort(key=lambda x: _profit_est(x[3], bank), reverse=True)
-                buyer = next((d for d in deals.values() if d.get("buying")), None)
+                buyer = next((d for d in deals.values() if d.get("buying") and not is_bx(d)), None)
                 if buyer is None:
                     for _, coin, cfg, opp in found:
                         if await try_start(coin, cfg, opp):
@@ -4307,7 +4308,7 @@ async def ambush_pass():
             await save()
         return
     await _amb_sync()
-    buying = any(d.get("buying") for d in deals.values())  # идёт покупка в сделке — деньги её
+    buying = any(d.get("buying") and not is_bx(d) for d in deals.values())  # идёт покупка в сделке — деньги её
     now = time.time()
     plans, seen = [], set()
     for coin, cfg in list(arb["coins"].items()):
@@ -4823,14 +4824,20 @@ async def run_deal(d):
         try:
             if d["gate_baseline"] is None:
                 d["gate_baseline"] = str(await gate_free(d["coin"]))
-            if d["decimals"] is None:
-                d["decimals"] = await wallet_decimals(d["cfg"]["net"], d["token"])
-            if d["buying"]:
-                await buy_step(d)
-            elif d.get("wd_retry_at") and _dd(d, "unw_qty") > 0:
-                await withdraw_batch(d)  # вывод ждал подтверждения депозита на HTX — повтор
-            await check_batches(d)
-            await transport_step(d)
+            if is_bx(d):
+                # BingX: покупка там, вывод сразу на Gate — без кошелька бота и проверок вывода HTX.
+                if d["buying"]:
+                    await bx_buy_step(d)
+                await bx_check_batches(d)
+            else:
+                if d["decimals"] is None:
+                    d["decimals"] = await wallet_decimals(d["cfg"]["net"], d["token"])
+                if d["buying"]:
+                    await buy_step(d)
+                elif d.get("wd_retry_at") and _dd(d, "unw_qty") > 0:
+                    await withdraw_batch(d)  # вывод ждал подтверждения депозита на HTX — повтор
+                await check_batches(d)
+                await transport_step(d)
             await sell_step(d, alarm)
             try:
                 await settle_from_history(d)
@@ -4926,9 +4933,9 @@ def deal_stage(d):
     if d.get("manual_sold"):
         return "монеты ушли с Gate — закрываю"
     if d.get("buying") or d.get("order") or d.get("ioc"):
-        return "покупает на HTX"
+        return f"покупает на {buy_ex_title(d)}"
     if any(not b.get("ok") for b in d.get("batches") or []):
-        return "проверяет вывод с HTX"
+        return f"проверяет вывод с {buy_ex_title(d)}"
     if d.get("forwarding") or any(not b.get("fwd") for b in d.get("batches") or []):
         return "ждёт монеты на кошельке бота"
     if d.get("sell_manual"):
@@ -5279,6 +5286,9 @@ async def _take_carry(d):
 
 
 async def _stop_buying(d, why):
+    if is_bx(d):
+        await bx_stop_buying(d, why)
+        return
     await _cancel_order(d)
     d["buying"] = False
     if _dd(d, "bought_qty") <= 0:
@@ -5560,6 +5570,495 @@ async def transport_step(d):
                      text="✋ Не продавать на Gate — продам сам", callback_data=f"arbmanual:{d['id']}")]]))
 
 
+# ---------- BingX: покупка и вывод напрямую на Gate ----------
+#
+# Сделка с buy_ex="bingx": покупка на BingX (выкуп продавцов ордером IOC, как на HTX, без заявок-засад),
+# вывод с BingX сразу на адрес депозита Gate (с memo, если Gate его даёт), без кошелька бота. Продажа на
+# Gate и итог — те же, что у сделок HTX. Прямого вывода BingX → HTX бот не делает.
+
+BX_FINAL = ("FILLED", "CANCELED", "CANCELLED", "FAILED")
+BX_WD_OK = {6}                   # история выводов BingX: 6 — выполнен
+BX_WD_FAIL = {3, 5, 20, 40, 70}  # отклонён / не прошёл
+_bx_sym_cache = {}
+
+
+def is_bx(d):
+    return (d or {}).get("buy_ex") == "bingx"
+
+
+def buy_ex_title(d):
+    return "BingX" if is_bx(d) else "HTX"
+
+
+async def bx_req(path, params=None, method="GET"):
+    try:
+        return await exchanges.bingx_signed(http(), path, params, method)
+    except exchanges.BingxError as e:
+        raise ExchangeError(str(e)) from None
+
+
+async def bx_balance(asset):
+    """Спот BingX: (свободно, в ордерах)."""
+    data = await bx_req("/openApi/spot/v1/account/balance") or {}
+    for b in data.get("balances") or []:
+        if str(b.get("asset", "")).upper() == asset.upper():
+            return D(str(b.get("free") or 0)), D(str(b.get("locked") or 0))
+    return D(0), D(0)
+
+
+async def bx_symbol(coin):
+    """Пара COIN-USDT на BingX: шаг цены и количества, мин./макс. сумма ордера, открыта ли покупка через API."""
+    sym = f"{coin.upper()}-USDT"
+    hit = _bx_sym_cache.get(sym)
+    if hit and time.time() - hit[0] < 3600:
+        return hit[1]
+    async with http().get(f"https://open-api.bingx.com/openApi/spot/v1/common/symbols?symbol={sym}"
+                          f"&timestamp={int(time.time() * 1000)}", timeout=aiohttp.ClientTimeout(total=15)) as r:
+        data = json.loads(await r.text())
+    rows = [x for x in ((data.get("data") or {}).get("symbols") or []) if x.get("symbol") == sym]
+    if not rows:
+        raise ExchangeError(f"на BingX нет пары {sym}")
+    x = rows[0]
+    info = {"symbol": sym, "tick": D(str(x.get("tickSize") or "0.00000001")), "step": D(str(x.get("stepSize") or 1)),
+            "min_value": D(str(x.get("minNotional") or 0)),
+            "max_value": D(str(x.get("maxNotional") or 0)) or None,
+            "buy_ok": bool(x.get("apiStateBuy", True)) and str(x.get("status", 1)) == "1"}
+    _bx_sym_cache[sym] = (time.time(), info)
+    return info
+
+
+async def bx_depth(coin):
+    async with http().get(f"https://open-api.bingx.com/openApi/spot/v1/market/depth?symbol={coin.upper()}-USDT"
+                          f"&limit=100", timeout=aiohttp.ClientTimeout(total=10)) as r:
+        data = json.loads(await r.text())
+    d = data.get("data") or {}
+    bids = sorted(((D(str(p)), D(str(q))) for p, q, *_ in d.get("bids") or []), key=lambda x: -x[0])
+    asks = sorted(((D(str(p)), D(str(q))) for p, q, *_ in d.get("asks") or []), key=lambda x: x[0])
+    return [x for x in bids if x[0] > 0 and x[1] > 0], [x for x in asks if x[0] > 0 and x[1] > 0]
+
+
+async def bx_place_ioc(coin, qty, price, cid):
+    r = await bx_req("/openApi/spot/v1/trade/order",
+                     {"symbol": f"{coin.upper()}-USDT", "side": "BUY", "type": "LIMIT", "timeInForce": "IOC",
+                      "quantity": dstr(qty), "price": dstr(price), "newClientOrderId": cid}, "POST")
+    oid = (r or {}).get("orderId")
+    if not oid:
+        raise ExchangeError(f"BingX не вернул номер ордера: {str(r)[:150]}")
+    return str(oid)
+
+
+async def bx_order(coin, oid=None, cid=None):
+    p = {"symbol": f"{coin.upper()}-USDT"}
+    if oid:
+        p["orderId"] = oid
+    else:
+        p["clientOrderID"] = cid
+    r = await bx_req("/openApi/spot/v1/trade/query", p) or {}
+    return {"id": str(r.get("orderId") or oid or ""), "state": str(r.get("status") or "").upper(),
+            "filled": D(str(r.get("executedQty") or 0)), "cash": D(str(r.get("cummulativeQuoteQty") or 0))}
+
+
+async def bx_wait_final(coin, oid, timeout=15):
+    deadline = time.time() + timeout
+    while True:
+        o = await bx_order(coin, oid)
+        if o["state"] in BX_FINAL or time.time() > deadline:
+            return o
+        await asyncio.sleep(1)
+
+
+async def bx_withdraw(coin, network, address, memo, amount):
+    p = {"coin": coin.upper(), "network": network, "address": address, "amount": dstr(amount), "walletType": 15}
+    if memo:
+        p["addressTag"] = memo
+    r = await bx_req("/openApi/wallets/v1/capital/withdraw/apply", p, "POST") or {}
+    if not r.get("id"):
+        raise ExchangeError(f"BingX не вернул номер вывода: {str(r)[:150]}")
+    return str(r["id"])
+
+
+async def bx_withdrawals(coin, since):
+    rows = await bx_req("/openApi/api/v3/capital/withdraw/history",
+                        {"coin": coin.upper(), "startTime": int(since * 1000), "limit": 100})
+    if isinstance(rows, dict):
+        rows = rows.get("data") or rows.get("list") or []
+    return rows or []
+
+
+async def bx_route(coin):
+    """Сеть для прямого вывода BingX → Gate: общая сеть, где на BingX открыт вывод, а на Gate — депозит.
+    {"net" (код сети BingX), "title", "gate_chain", "fee", "min", "step", "memo", "contract"}; иначе ExchangeError."""
+    bx = (await exchanges.nets_bingx(http())).get(coin.upper())
+    if not bx:
+        err = exchanges._nets_cache["bingx"].get("err")
+        raise ExchangeError(f"BingX не отдал сети {coin}" + (f": {err}" if err else ""))
+    gnets = await gate_networks(coin)
+    if not gnets:
+        raise ExchangeError(f"на Gate нет сетей {coin}")
+    gate = [{"names": list(gate_net_names(n)), "deposit": bool(n["deposit_ok"]), "withdraw": True, "fee": None,
+             "ca": n.get("contract") or None, "chain": n["chain"]} for n in gnets]
+    r = scanner_quality.find_route_any(bx, gate)
+    if r["state"] != "open" or not r.get("best"):
+        why = {"closed": "нет общей сети, где открыт вывод BingX и депозит Gate",
+               "nomatch": "сети BingX и Gate не сопоставились", "nodata": "сети неизвестны"}.get(r["state"], r["state"])
+        raise ExchangeError(f"{coin}: {why}")
+    if r["contract"] == "mismatch":
+        raise ExchangeError(f"{coin}: контракты на BingX и Gate разные")
+    b, g = r["best"]["buy"], r["best"]["sell"]
+    if b.get("fee") is None:
+        raise ExchangeError(f"{coin}: BingX не отдал комиссию вывода")
+    try:
+        step = D(1) / (D(10) ** int(b.get("prec"))) if b.get("prec") not in (None, "") else D("0.00000001")
+    except Exception:
+        step = D("0.00000001")
+    return {"net": b.get("network") or (b.get("names") or [""])[0], "title": (b.get("names") or ["?"])[-1] or b.get("network"),
+            "gate_chain": g["chain"], "fee": str(D(str(b["fee"]))), "min": str(D(str(b.get("min") or 0))),
+            "step": str(step), "memo": bool(b.get("memo")), "contract": r["contract"]}
+
+
+async def bx_gate_address(coin, route):
+    address, memo = await gate_deposit_address(coin, {"chain": route["gate_chain"]})
+    if memo and not route.get("memo"):
+        raise ExchangeError(f"Gate требует memo для {coin} в сети {route['gate_chain']}, а BingX в сети "
+                            f"{route['net']} memo не принимает — вывод потерялся бы, не вывожу")
+    return address, memo
+
+
+async def bx_buy_step(d):
+    """Покупка на BingX: выкупаем продавцов по цене, при которой после комиссии вывода остаётся заданный %
+    к лучшему покупателю на Gate (как buy_step у HTX, без стоящих ордеров)."""
+    coin, cfg = d["coin"], d["cfg"]
+    info = await bx_symbol(coin)
+    tick = info["tick"]
+    if d["ioc"]:
+        # Ответ на постановку не дошёл (сбой / рестарт) — ищем ордер по нашему id, второй раз не покупаем.
+        if d["ioc"] == "pending":
+            try:
+                o = await bx_order(coin, cid=d.get("ioc_cid"))
+            except ExchangeError:
+                o = None
+            if o and o["id"]:
+                d["ioc"] = o["id"]
+            elif time.time() - d.get("ioc_at", 0) < 60:
+                return
+            else:
+                d["ioc"], d["buying"] = None, False
+                await notify(f"⚠️ <b>{coin}</b>: сбой в момент отправки ордера на BingX, ордер не нашёл — "
+                             f"проверь BingX вручную. Дальше бот не покупает.")
+                return
+        if d["ioc"]:
+            st = await bx_wait_final(coin, d["ioc"])
+            if st["state"] not in BX_FINAL:
+                return
+            _bx_take_fill(d, st)
+            d["ioc"] = None
+    (gbids, _), (_, asks) = await asyncio.gather(gate_depth(gsym(coin)), bx_depth(coin))
+    if not gbids:
+        return
+    free_usdt, _ = await bx_balance("USDT")
+    budget = free_usdt * D("0.995")
+    pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(str(cfg["pct"]))
+    if _worth_withdrawing(d, gbids[0][0]):
+        await bx_withdraw_batch(d)
+        if not d["buying"]:
+            return
+    if budget < 5:
+        await _stop_buying(d, "весь USDT на BingX потрачен")
+        return
+    if not info["buy_ok"]:
+        await _stop_buying(d, "BingX закрыл покупку этой пары через API")
+        return
+    wd_fee, unw_c = D(d["wd_fee"]), _dd(d, "unw_cost")
+    cap_pct = pct
+    qty = cost = D(0)
+    last = cap = None
+    for _ in range(5):
+        cap = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + cap_pct / 100), tick)
+        qty, cost, last = plan_buy(asks, cap, budget, gbids, cap_pct)
+        need_pct = pct + (fee_extra_pct(wd_fee, gbids[0][0], unw_c + cost) if unw_c + cost > 0 else D(0))
+        if need_pct <= cap_pct + D("0.0001"):
+            break
+        cap_pct = need_pct
+    else:
+        qty = D(0)
+    wd_min = D(d.get("wd_min") or 0) + wd_fee
+    if qty <= 0 or cost <= 0 or _dd(d, "unw_qty") + qty * D("0.997") < wd_min:
+        await _idle(d, "продавцов на BingX по цене, выгодной с учётом комиссии вывода, нет")
+        return
+    price = min(cap, round_up(last, tick)) if last is not None else cap
+    qty = round_down(qty, info["step"])
+    if info["max_value"] and qty * price > info["max_value"]:
+        qty = round_down(info["max_value"] / price, info["step"])  # остальное — следующим ордером
+    if qty <= 0 or qty * price < max(info["min_value"], D(1)):
+        await _idle(d, "у продавцов меньше минимального ордера BingX")
+        return
+    d["ioc"], d["ioc_cid"], d["ioc_at"] = "pending", "bx" + uuid.uuid4().hex[:20], time.time()
+    await save()
+    try:
+        d["ioc"] = await bx_place_ioc(coin, qty, price, d["ioc_cid"])
+    except Exception as e:
+        if isinstance(e, ExchangeError) and not _is_net_error(e):
+            d["ioc"] = None  # биржа явно отказала — ордера нет
+        await save()
+        raise
+    await save()
+    st = await bx_wait_final(coin, d["ioc"])
+    if st["state"] not in BX_FINAL:
+        return  # дочитаем на следующем шаге
+    d["ioc"] = None
+    _bx_take_fill(d, st)
+    _dl_add("fill", lambda: {"c": coin, "ev": "buy", "ex": "bingx", "id": d["id"], "q": float(st["filled"]),
+                             "usd": float(st["cash"]), "plan_q": float(qty), "plan_usd": float(cost),
+                             "price": float(price), "pct": float(cap_pct), "budget": float(budget),
+                             "ha": float(asks[0][0]), "gb": float(gbids[0][0])})
+    if st["filled"] > 0:
+        d["idle_since"] = None
+        await notify(f"🟢 <b>{coin}</b>: выкупил на BingX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
+                     f"(ср. {fmt(st['cash'] / st['filled'])}, Gate bid {fmt(gbids[0][0])})")
+    else:
+        await _idle(d, "ордер на BingX исполняется на 0")
+
+
+def _bx_take_fill(d, st):
+    if st["filled"] > 0:
+        _add(d, "unw_qty", st["filled"])
+        _add(d, "unw_cost", st["cash"])
+        _add(d, "bought_qty", st["filled"])
+        _add(d, "bought_cost", st["cash"])
+
+
+async def bx_stop_buying(d, why):
+    d["buying"] = False
+    if _dd(d, "bought_qty") <= 0:
+        why_not[d["coin"]] = (time.time(), f"сделка BingX закончилась без покупки: {why}")
+    unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
+    if unw_q > 0:
+        try:
+            gbids, _ = await gate_depth(gsym(d["coin"]))
+            mbid = gbids[0][0] if gbids else D(0)
+        except Exception:
+            mbid = D(0)
+        if _worth_withdrawing(d, mbid, final=True):
+            await bx_withdraw_batch(d)
+        elif unw_c < 1:
+            d["unw_qty"] = d["unw_cost"] = "0"
+        else:
+            d["unw_qty"] = d["unw_cost"] = "0"
+            await notify(f"ℹ️ <b>{d['coin']}</b>: покупка на BingX закончена ({why}). {fmt(unw_q)} шт. на {fmt(unw_c)}$ "
+                         f"не вывожу: меньше минимума вывода BingX или комиссия вывода съест выгоду. "
+                         f"Лежат на BingX — разберись вручную.")
+            await save()
+            return
+    if _dd(d, "bought_qty") > 0:
+        await notify(f"ℹ️ <b>{d['coin']}</b>: покупка на BingX закончена ({why}). Всего куплено "
+                     f"{fmt(d['bought_qty'])} шт. на {fmt(d['bought_cost'])}$, дальше довожу до продажи на Gate.")
+
+
+async def bx_withdraw_batch(d):
+    """Вывод купленного с BingX сразу на депозит Gate. Сначала пробуем вывести всё (если BingX берёт комиссию
+    из суммы — на Gate придёт сумма минус комиссия), не принял — сумму за вычетом комиссии (тогда придёт вся)."""
+    coin, route = d["coin"], d["bx"]
+    free, _ = await bx_balance(coin)
+    unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
+    fee, wmin, step = D(route["fee"]), D(route["min"]), D(route["step"])
+    base = min(free, unw_q)
+    address, memo = await bx_gate_address(coin, route)
+    wid, errors, amount, inside = None, [], D(0), True
+    for x, inside in ((base, True), (base - fee, False), ((base - fee) * D("0.99"), False),
+                      ((base - fee) * D("0.97"), False)):
+        amount = round_down(x, step)
+        if amount <= 0 or amount < wmin or amount <= fee:
+            continue
+        try:
+            wid = await bx_withdraw(coin, route["net"], address, memo, amount)
+            break
+        except ExchangeError as e:
+            errors.append(str(e))
+            await asyncio.sleep(1)
+        except Exception:
+            await asyncio.sleep(3)
+            now_free, _ = await bx_balance(coin)
+            if now_free < free - amount * D("0.9"):
+                wid = "unknown"  # ответ не дошёл, а монеты с баланса ушли — вывод принят
+                break
+            raise
+    if wid is None:
+        if not errors:
+            return  # меньше минимума вывода — копим дальше
+        d["buying"] = False
+        d["unw_qty"] = d["unw_cost"] = "0"
+        await notify(f"⛔ <b>{coin}</b>: BingX не принял вывод на Gate: <code>{html.escape(errors[-1][:300])}</code>\n"
+                     f"Покупку остановил. {fmt(unw_q)} шт. (куплено на {fmt(unw_c)}$) лежат на BingX — разберись вручную."
+                     + ("\nЕсли BingX просит адрес в белом списке — добавь на BingX адрес депозита Gate "
+                        f"<code>{html.escape(address)}</code>" + (f" (memo <code>{html.escape(memo)}</code>)" if memo else "")
+                        if re.search(r"white|address book|whitelist|адрес", errors[-1], re.I) else ""))
+        await save()
+        return
+    got = amount - fee if inside else amount
+    d["batches"].append({"id": wid, "at": time.time(), "amount": str(got), "qty": str(got), "sent": str(amount),
+                         "bought": str(unw_q), "cost": str(unw_c), "ok": False, "fwd": False, "direct": True})
+    d["unw_qty"] = d["unw_cost"] = "0"
+    await save()
+    _dl_add("fill", lambda: {"c": coin, "ev": "wd", "ex": "bingx", "id": d["id"], "q": float(amount),
+                             "usd": float(unw_c), "fee": float(fee), "chain": route["net"]})
+    await notify(f"📤 <b>{coin}</b>: вывожу с BingX сразу на Gate {fmt(amount)} шт. (куплено {fmt(unw_q)} шт. на "
+                 f"{fmt(unw_c)}$; комиссия вывода {fmt(fee)} шт.; на Gate придёт ~{fmt(got)}, безубыток "
+                 f"{fmt(unw_c / got)}) в сети {html.escape(route['net'])}"
+                 + (f", memo <code>{html.escape(memo)}</code>" if memo else "") + ".")
+
+
+BX_WD_WARN_SEC = 1800
+
+
+async def bx_check_batches(d):
+    """Выводы с BingX: выполнен — партия считается отправленной на Gate (дальше её ждёт продажа на Gate);
+    отклонён — монеты вернулись на баланс BingX, сообщаем."""
+    pending = [b for b in d["batches"] if not b["ok"]]
+    if not pending or time.time() - d.get("bx_wd_check", 0) < 15:
+        return
+    d["bx_wd_check"] = time.time()
+    coin = d["coin"]
+    rows = await bx_withdrawals(coin, min(b["at"] for b in pending) - 600)
+    for b in pending:
+        rec = None
+        if b["id"] != "unknown":
+            rec = next((r for r in rows if str(r.get("id")) == b["id"]), None)
+        else:
+            rec = next((r for r in rows if abs(D(str(r.get("amount") or 0)) - D(b.get("sent") or b["amount"]))
+                        <= D(b["amount"]) * D("0.02")), None)
+            if rec:
+                b["id"] = str(rec.get("id"))
+        if rec is None:
+            if time.time() - b["at"] > BX_WD_WARN_SEC and not b.get("warned"):
+                b["warned"] = True
+                await notify(f"⏳ <b>{coin}</b>: вывод с BingX за 30 мин. не появился в истории выводов BingX — "
+                             f"проверь BingX вручную. Продолжаю ждать.")
+            continue
+        try:
+            st = int(rec.get("status"))
+        except (TypeError, ValueError):
+            st = None
+        if st in BX_WD_FAIL:
+            d["batches"].remove(b)
+            await notify(f"⛔ <b>{coin}</b>: BingX отклонил вывод {fmt(b.get('sent') or b['amount'])} шт. на Gate"
+                         + (f": {html.escape(str(rec.get('info'))[:200])}" if rec.get("info") else "")
+                         + ". Монеты должны вернуться на баланс BingX — разберись вручную.")
+            continue
+        if st in BX_WD_OK or (rec.get("txId") and st not in BX_WD_FAIL):
+            b["ok"] = b["fwd"] = True
+            b["ok_at"] = b["fwd_at"] = time.time()
+            _add(d, "qty", b["qty"])
+            _add(d, "cost", b["cost"])
+            _add(d, "forwarded", b["amount"])
+            _dl_add("fill", lambda: {"c": coin, "ev": "wd_ok", "ex": "bingx", "id": d["id"], "q": float(D(b["amount"])),
+                                     "after": round(b["ok_at"] - b["at"], 1)})
+            await notify(f"🚚 <b>{coin}</b>: вывод с BingX выполнен — {fmt(b['amount'])} шт. едут на Gate"
+                         + (f"\ntx: <code>{html.escape(str(rec['txId']))}</code>" if rec.get("txId") else ""),
+                         kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                             text="✋ Не продавать на Gate — продам сам", callback_data=f"arbmanual:{d['id']}")]]))
+        elif time.time() - b["at"] > BX_WD_WARN_SEC and not b.get("warned"):
+            b["warned"] = True
+            await notify(f"⏳ <b>{coin}</b>: вывод с BingX висит 30 мин. (статус {st}) — продолжаю ждать.")
+
+
+async def bx_start(coin, pct, secs=0, auto=False):
+    """Сделка BingX → Gate по монете: (начата ли, текст ответа). secs — сколько докупать от pct («⚡»),
+    0 — как у автоарбитража: покупка, пока есть продавцы, минуту без них — конец покупки."""
+    coin = coin.upper()
+    if not arb["enabled"]:
+        return False, f"⚡ {coin}: автоарбитраж выключен — /arb_on"
+    if coin in deals:
+        d = deals[coin]
+        if not is_bx(d):
+            return False, f"⚡ <b>{coin}</b>: по монете идёт сделка HTX → Gate — сделку BingX не начинаю."
+        if not secs:
+            return False, f"⚡ <b>{coin}</b>: сделка BingX по ней уже идёт."
+        text = _reopen_text(coin, d, pct, secs).replace("докупаю в неё", "докупаю на BingX в неё")
+        await save()
+        return True, text
+    if not exchanges.BINGX["key"]:
+        return False, (f"⚡ <b>{coin}</b>: ключ BingX не задан — /arb_key bingx КЛЮЧ СЕКРЕТ "
+                       f"(права «Спот: торговля» и «Вывод», IP сервера в белом списке ключа).")
+    try:
+        route = await bx_route(coin)
+        if auto and route["contract"] != "ok":
+            return False, f"{coin}: контракт на BingX и Gate не совпал автоматически — сам не беру"
+        info = await bx_symbol(coin)
+        if not info["buy_ok"]:
+            return False, f"{coin}: BingX не даёт покупать эту пару через API"
+        await gate_symbol(gsym(coin))
+        address, memo = await bx_gate_address(coin, route)
+        usdt, _ = await bx_balance("USDT")
+        await gate_free(coin)
+    except Exception as e:
+        if is_auth_error(e) or "100413" in str(e) or "100419" in str(e) or "permission" in str(e).lower():
+            return False, (f"⛔ <b>{coin}</b>: BingX/Gate не пускает ключ: <code>{html.escape(_err(e)[:200])}</code>\n"
+                           f"Ключу BingX нужны права «Спот: торговля» и «Вывод» и IP сервера в белом списке.")
+        return False, f"⛔ <b>{coin}</b>: сделку BingX начать нельзя — {html.escape(_err(e)[:250])}"
+    if usdt < 5:
+        return False, f"⚡ <b>{coin}</b>: на BingX свободно только {fmt(usdt)} USDT — нечем покупать."
+    if arb["dry_run"]:
+        return False, (f"🧪 <b>ТЕСТ</b> · <b>{coin}</b>: купил бы на BingX (от {pct:g}%) и вывел бы сразу на Gate в сети "
+                       f"{html.escape(route['net'])} → <code>{html.escape(address)}</code>"
+                       + (f" memo <code>{html.escape(memo)}</code>" if memo else "")
+                       + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb_live on")
+    cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto)}
+    d = new_deal(coin, cfg, {"token": None})
+    d.update(buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
+    if secs:
+        d["buy_pct"], d["buy_until"] = float(pct), time.time() + secs
+    deals[coin] = d
+    await save()
+    spawn(run_deal(d))
+    return True, (f"⚡ <b>{coin}</b>: сделка BingX → Gate начата — покупаю на BingX от {pct:g}%"
+                  + (f" {secs // 60} мин." if secs else "") + f", вывод сразу на Gate в сети "
+                  f"{html.escape(route['net'])}" + (" (с memo)" if memo else "")
+                  + f", продажа на Gate. USDT на BingX: {fmt(usdt)}.")
+
+
+async def bx_key_rights():
+    """Что ключ BingX может для сделок: баланс USDT спота и права по ответу BingX. Строка для сообщения."""
+    out = []
+    try:
+        usdt, _ = await bx_balance("USDT")
+        out.append(f"Баланс спота BingX виден: {fmt(usdt)} USDT.")
+    except Exception as e:
+        out.append(f"⚠️ Баланс спота BingX не читается: <code>{html.escape(_err(e)[:150])}</code>")
+    try:
+        perms = await bx_req("/openApi/v1/account/apiPermissions")
+        out.append(f"Права ключа (ответ BingX): <code>{html.escape(json.dumps(perms, ensure_ascii=False)[:300])}</code>")
+    except Exception:
+        pass
+    out.append("Для сделок BingX → Gate ключу нужны «Спот: торговля» и «Вывод»; если BingX требует белый список "
+               "адресов вывода — добавь туда адреса депозита Gate.")
+    return "\n".join(out)
+
+
+async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok):
+    """Сигнал BingX → Gate → автоарбитраж всего рынка (те же условия, что у HTX → Gate). Строка для сигнала."""
+    head = "🤖 Автоарбитраж BingX: "
+    if not arb.get("bx_on", True):
+        return head + "выключен (/arb_set bingx on)"
+    if not exchanges.BINGX["key"]:
+        return head + "не беру — ключ BingX не задан (/arb_key bingx)"
+    if coin.upper() in deals:
+        return head + "по монете уже идёт сделка"
+    if any(is_bx(x) and x.get("buying") for x in deals.values()):
+        return head + "не беру — идёт покупка в другой сделке BingX"
+    if contract != "ok":
+        return head + "не беру — контракт на BingX и Gate не сверен"
+    if not halal_v or halal_v.get("status") != "halal":
+        return head + "не беру — не подтверждено халяль"
+    need = D(str(arb.get("auto_net_pct", 3)))
+    if net_spread is None or D(str(net_spread)) < need:
+        return head + "не беру — чистый спред ниже порога %s%% (/arb_auto)" % fmt(need)
+    if not market_ok:
+        return head + "не беру — рынок (медиана) не подтвердил цену"
+    ok, text = await bx_start(coin, float(need) + float(trade_fees), 0, auto=True)
+    return head + (("<b>взял в работу</b>, покупаю при чистом спреде ≥ %s%%" % fmt(need)) if ok
+                   else "не беру — " + re.sub(r"<[^>]+>", "", text)[:200])
+
+
 # ---------- продажа на Gate ----------
 
 async def sell_step(d, alarm):
@@ -5797,7 +6296,7 @@ async def finish_deal(d, recheck=False):
     if not sold or sold <= 0:
         if out_q >= _dd(d, "forwarded") * D("0.9") > 0:
             await notify(f"ℹ️ <b>{d['coin']}</b>: монеты сделки выведены с Gate — продажу на другой бирже бот "
-                         f"не видит, итог не считаю. Куплено на HTX за {fmt(cost)}$.{out_note}")
+                         f"не видит, итог не считаю. Куплено на {buy_ex_title(d)} за {fmt(cost)}$.{out_note}")
             return True
         pend = arb.setdefault("unsettled", [])
         if not recheck:
@@ -5806,7 +6305,7 @@ async def finish_deal(d, recheck=False):
             del pend[:-30]
             await notify(f"⏳ <b>{d['coin']}</b>: монеты сделки ушли с Gate, но продаж в истории Gate пока не видно "
                          f"(ни спот, ни «Конвертация»). Итог пришлю, как только продажа появится в истории — "
-                         f"проверяю каждые 5 мин. и при /arb_stats. Куплено на HTX за {fmt(cost)}$.{out_note}")
+                         f"проверяю каждые 5 мин. и при /arb_stats. Куплено на {buy_ex_title(d)} за {fmt(cost)}$.{out_note}")
         return False
     fwd = _dd(d, "forwarded")
     full_cost = cost
@@ -5815,7 +6314,7 @@ async def finish_deal(d, recheck=False):
         out_note = f"\nИтог — по проданной на Gate доле (её закупка {fmt(cost)}$)." + out_note
     d["sold_qty"] = str(sold)
     pnl = proceeds - cost
-    _dl_add("deal", lambda: {"c": d["coin"], "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
+    _dl_add("deal", lambda: {"c": d["coin"], "ex": d.get("buy_ex") or "htx", "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
                              "pct": d["cfg"].get("pct"), "net": d["cfg"].get("net"), "auto": bool(d["cfg"].get("auto")),
                              "cost": float(cost), "proceeds": float(proceeds), "pnl": float(pnl),
                              "bought_q": float(_dd(d, "bought_qty")), "qty": float(_dd(d, "qty")),
@@ -5828,9 +6327,9 @@ async def finish_deal(d, recheck=False):
     del hist[:-500]
     await notify(
         f"🏁 <b>{d['coin']}</b>: сделка завершена.\n"
-        f"Куплено на HTX: {fmt(sum(D(b.get('bought', b['qty'])) for b in d['batches'] if b['ok']))} шт. "
+        f"Куплено на {buy_ex_title(d)}: {fmt(sum(D(b.get('bought', b['qty'])) for b in d['batches'] if b['ok']))} шт. "
         f"за {fmt(full_cost)}$\n"
-        f"Выведено с HTX (после комиссий): {fmt(d['qty'])} шт., дошло до Gate: {fmt(d['forwarded'])} шт.\n"
+        f"Выведено с {buy_ex_title(d)} (после комиссий): {fmt(d['qty'])} шт., дошло до Gate: {fmt(d['forwarded'])} шт.\n"
         f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$\n"
         f"Итог: <b>{pnl:+.2f}$</b> ({(pnl / cost * 100 if cost else 0):+.2f}%)" + out_note
         + ("\n<i>Итог найден при повторной проверке истории Gate.</i>" if recheck else ""))
@@ -6267,7 +6766,7 @@ async def cmd_arb(message: types.Message):
     if not deals:
         lines.append("нет — ждёт спред" if arb["enabled"] else "нет")
     for d in list(deals.values()):
-        lines.append(f"\n<b>{d['coin']}</b> · идёт {_ago(d.get('started'))}")
+        lines.append(f"\n<b>{d['coin']}</b> · идёт {_ago(d.get('started'))}" + (" · BingX → Gate" if is_bx(d) else ""))
         o = d.get("order")
         if o:
             lines.append(f"📌 ордер на покупку HTX: {fmt(o['amount'])} шт. по {fmt(o['price'])}, "
@@ -6913,7 +7412,7 @@ async def deals_in_transit(gate_bal):
         if d.get("gate_baseline") is not None:
             arrived += max(D(0), D(gate_bal.get(coin.upper(), 0)) - D(d["gate_baseline"]))
         left = sent - arrived
-        if left > 0:
+        if left > 0 and not is_bx(d):
             try:  # вывод ещё обрабатывается на HTX — эти монеты пока в «заморожено» HTX, уже посчитаны там
                 left -= (await htx_balance(hcoin(coin, d["cfg"])))[1]
             except Exception:
@@ -7746,6 +8245,49 @@ async def go_custom(chat_id, coin, net, pct):
     return text
 
 
+@router.callback_query(F.data.startswith("bxgo:"))
+async def cb_bx_go(callback: types.CallbackQuery):
+    """«⚡ Отработать через BingX» под сигналом BingX → Gate: покупка на BingX FORCE_SEC с процентом кнопки,
+    вывод сразу на Gate, продажа на Gate."""
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    try:
+        coin, pct = callback.data.split(":")[1:3]
+        pct = float(pct)
+        if not re.fullmatch(r"[A-Z0-9]{1,20}", coin) or not 0 < pct <= 100:
+            raise ValueError
+    except Exception:
+        await callback.answer("Не разобрал кнопку")
+        return
+    ctx.chat_set(callback.message.chat.id)
+    await callback.answer("⚡ Проверяю BingX")
+    _, text = await bx_start(coin, pct, FORCE_SEC)
+    await ctx.bot.send_message(callback.message.chat.id, text, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("bxgox:"))
+async def cb_bx_go_custom(callback: types.CallbackQuery):
+    """«⚡ Свой %» под сигналом BingX → Gate."""
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    try:
+        coin, fees = callback.data.split(":")[1:3]
+        fees = float(fees)
+        if not re.fullmatch(r"[A-Z0-9]{1,20}", coin) or not 0 <= fees < 10:
+            raise ValueError
+    except Exception:
+        await callback.answer("Не разобрал кнопку")
+        return
+    pending_go[callback.message.chat.id] = {"coin": coin, "net": None, "fees": fees, "ts": time.time(), "ex": "bingx"}
+    await callback.answer()
+    await callback.message.answer(
+        f"⚡ <b>{coin}</b> (BingX → Gate): от скольки % <b>чистыми</b> отрабатывать? Напиши число, например "
+        f"<code>0.8</code> — действует {CUSTOM_GO_SEC // 60} мин. (торговые комиссии {fees:g}% бот добавит сам).",
+        parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: % чистыми, например 0.8"))
+
+
 @router.message(F.text.regexp(r"^\s*\d+(?:[.,]\d+)?%?(?:\s+\d+(?:[.,]\d+)?\$?)?\s*$"))
 async def pending_add_reply(message: types.Message):
     """Ответ на кнопку «в автоарбитраж»: «2.5» или «2.5 20» (процент и проба); или на «⚡ Свой %»: «0.8»."""
@@ -7758,6 +8300,9 @@ async def pending_add_reply(message: types.Message):
         pending_go.pop(message.chat.id, None)
         ctx.chat_set(message.chat.id)
         pct = round(net_pct + g["fees"], 4)
+        if g.get("ex") == "bingx":
+            await message.answer((await bx_start(g["coin"], pct, CUSTOM_GO_SEC))[1], parse_mode="HTML")
+            return
         await message.answer(await go_custom(message.chat.id, g["coin"], g["net"], pct), parse_mode="HTML")
         return
     p = pending_add.get(message.chat.id)
@@ -8227,6 +8772,13 @@ async def cmd_set(message: types.Message, command: CommandObject):
         await save()
         await message.answer(_sweep_text(), parse_mode="HTML")
         return
+    if len(args) == 2 and args[0].lower() == "bingx" and args[1].lower() in ("on", "off"):
+        arb["bx_on"] = args[1].lower() == "on"
+        await save()
+        await message.answer("✅ Автоарбитраж BingX → Gate по сигналам: " + (
+            "включён (работает вместе с /arb_auto: те же условия и порог)" if arb["bx_on"]
+            else "выключен (кнопки ⚡ под сигналами работают)"))
+        return
     if len(args) == 2 and args[0].lower() == "mexc" and args[1].lower() in ("on", "off"):
         arb["mexc_check"] = args[1].lower() == "on"
         await save()
@@ -8458,8 +9010,8 @@ async def cmd_key(message: types.Message, command: CommandObject):
         except Exception as e:
             exchanges.set_bingx_key(*old)
             await message.answer(f"❌ BingX этот ключ не принял: <code>{html.escape(_err(e)[:200])}</code>\n"
-                                 f"Не сохранил ({gone}). Нужен ключ с правом только на чтение; если в ключе "
-                                 f"белый список IP — добавь IP бота (/arb_key).", parse_mode="HTML")
+                                 f"Не сохранил ({gone}). Если в ключе белый список IP — добавь IP бота (/arb_key).",
+                                 parse_mode="HTML")
             return
         saved = "сохранён в Upstash"
         if ctx.redis:
@@ -8468,8 +9020,8 @@ async def cmd_key(message: types.Message, command: CommandObject):
             except Exception as e:
                 saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         await message.answer(f"✅ Ключ BingX <code>{_mask(args[1])}</code> работает: вижу сети {len(rows or [])} монет. "
-                             f"Ключ {saved}; {gone}. Теперь сигналы с BingX учитывают депозит, вывод и комиссии.",
-                             parse_mode="HTML")
+                             f"Ключ {saved}; {gone}. Теперь сигналы с BingX учитывают депозит, вывод и комиссии.\n"
+                             + await bx_key_rights(), parse_mode="HTML")
         return
     if len(args) == 2 and args[0].lower() == "bingx" and args[1].lower() == "off":
         exchanges.set_bingx_key(None, None, None)
@@ -8518,9 +9070,10 @@ async def cmd_key(message: types.Message, command: CommandObject):
                 APTOS_KEY_SOURCE["from"], "из EVM_PRIVATE_KEY") +
             "\nСвой кошелёк Aptos: <code>/arb_key aptos ПРИВАТНЫЙ_КЛЮЧ</code>, Avalanche: "
             "<code>/arb_key avax ПРИВАТНЫЙ_КЛЮЧ</code> (сообщение удалится).\n\n"
-            "🔑 BingX (только для сигналов): " + (f"<code>{_mask(exchanges.BINGX['key'])}</code>"
-                                                 if exchanges.BINGX["key"] else "не задан") +
-            "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code> — ключ только на чтение (без торговли и вывода).\n\n"
+            "🔑 BingX: " + (f"<code>{_mask(exchanges.BINGX['key'])}</code>"
+                           if exchanges.BINGX["key"] else "не задан") +
+            "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code>. Для сигналов хватит чтения; для сделок BingX → Gate "
+            "нужны права «Спот: торговля» и «Вывод» и IP сервера в белом списке ключа.\n\n"
             "🔑 Промежуточный кошелёк для USDT с Gate: " + (f"<code>{RELAY['acct'].address}</code>" if RELAY["acct"] else "не задан") +
             "\nЗадать: <code>/arb_key relay ПРИВАТНЫЙ_КЛЮЧ</code> (цепочка Gate → он → кошелёк бота → HTX, /arb_set sweep)")
     try:

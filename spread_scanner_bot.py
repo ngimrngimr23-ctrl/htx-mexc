@@ -1788,7 +1788,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, 
         if settings["min_profit_usd"] > 0 and tradable * net / 100 < settings["min_profit_usd"]:
             row["out"] = "mp"
             continue
-        send, halal_line, _ = await halal_gate(coin, pair)
+        send, halal_line, halal_v = await halal_gate(coin, pair)
         if send is None:
             row["out"] = "halal_later"
             continue
@@ -1798,7 +1798,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, 
             continue
         # Сверка с медианой цены по рынку (@SpreaderApp), как в автоарбитраже: медиана не ниже цены
         # продажи больше доли спреда (/arb_markets pct). Иначе задрана одна биржа продажи — сигнал не шлём.
-        market_line = ""
+        market_line, market_ok = "", False
         if ub.is_configured():
             spr = await spreader_checker.check(coin, ref=qb["ask"])  # цена покупки, а не проверяемая цена продажи
             if spr["status"] == "ok":
@@ -1809,6 +1809,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, 
                     row["out"] = "median"
                     continue
                 market_line = "📊 Рынок: " + html.escape(why_m.replace("к Gate", f"к {names[sl]}"))
+                market_ok = True
             else:
                 market_line = f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
         debug_stats["multi_alerts"] += 1
@@ -1852,15 +1853,33 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, 
             f"📥 {S}: bid {fmt_price(qs['bid'])} / ask {fmt_price(qs['ask'])} · объём 24ч {fmt_money(qs['vol'])}$",
             "",
             tline, *([fline] if fline else []), cline,
-            "<i>Сигнал по доп. биржам — только для ручной сделки (автоарбитраж работает HTX→Gate).</i>",
         ]
+        bx_gate = b == "bingx" and sl == "gate"
+        if not bx_gate:
+            lines.append("<i>Сигнал по доп. биржам — только для ручной сделки (автоарбитраж: HTX→Gate и BingX→Gate).</i>")
+        elif arbitrage.arb.get("auto_on") and route["state"] == "open":
+            try:
+                auto_line = await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok)
+            except Exception as e:  # сбой автоарбитража не должен терять сигналы прохода
+                print(f"[auto bingx] {coin}: {type(e).__name__} {e}", flush=True)
+                auto_line = f"🤖 Автоарбитраж BingX: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
+            lines.append(auto_line)
+            row["auto"] = re.sub(r"<[^>]+>", "", auto_line)[:300]
         if market_line:
             lines.append(market_line)
         if halal_line:
             lines.append(halal_line)
         text = "\n".join(lines)
-        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"🚫 {coin} в ЧС",
-                                                                             callback_data=f"bl:{pair}")]])
+        rows_kb = []
+        if bx_gate and route["state"] == "open":
+            # Сделка ботом: покупка на BingX, вывод сразу на Gate, продажа на Gate (как «⚡» у HTX→Gate).
+            go_pct = round(thr + trade_fees, 2)
+            rows_kb.append([InlineKeyboardButton(text=f"⚡ Отработать через BingX (от {thr:g}% чистыми)",
+                                                 callback_data=f"bxgo:{coin}:{go_pct:g}"[:64]),
+                            InlineKeyboardButton(text="⚡ Свой % (20 мин)",
+                                                 callback_data=f"bxgox:{coin}:{round(trade_fees, 4):g}"[:64])])
+        rows_kb.append([InlineKeyboardButton(text=f"🚫 {coin} в ЧС", callback_data=f"bl:{pair}")])
+        markup = InlineKeyboardMarkup(inline_keyboard=rows_kb)
         if settings["chat_id"]:
             out.append((settings["chat_id"], text, markup))
         if settings["channel_id"]:
