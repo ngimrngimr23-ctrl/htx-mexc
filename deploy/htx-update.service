@@ -3,4 +3,6 @@ Description=htx-mexc: pull main from GitHub, restart bot on change
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash /opt/htx-mexc/deploy/update.sh
+# Скрипт запускается от root, поэтому — из копии, принадлежащей root (/usr/local/lib/htx-mexc), а не из папки
+# бота: её может менять пользователь bot. Копию обновляет сам update.sh из git после git reset --hard.
+ExecStart=/bin/bash -c 'test -f /usr/local/lib/htx-mexc/update.sh || install -D -o root -g root -m 755 /opt/htx-mexc/deploy/update.sh /usr/local/lib/htx-mexc/update.sh; exec /bin/bash /usr/local/lib/htx-mexc/update.sh'

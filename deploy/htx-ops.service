@@ -3,7 +3,9 @@ Description=htx-mexc ops page (logs/status, behind Caddy)
 After=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/htx-mexc/deploy/ops_server.py
+# Из копии, принадлежащей root (папку бота может менять пользователь bot) — копию обновляет update.sh.
+ExecStartPre=/bin/bash -c 'test -f /usr/local/lib/htx-mexc/ops_server.py || install -D -o root -g root -m 644 /opt/htx-mexc/deploy/ops_server.py /usr/local/lib/htx-mexc/ops_server.py'
+ExecStart=/usr/bin/python3 /usr/local/lib/htx-mexc/ops_server.py
 Restart=always
 RestartSec=5
 

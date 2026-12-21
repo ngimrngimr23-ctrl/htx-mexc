@@ -21,8 +21,9 @@ main() {
     if echo "$files" | grep -q '^deploy/'; then
       install -m 644 "$APP/deploy/htx-bot.service" "$APP/deploy/htx-ops.service" "$APP/deploy/htx-update.service" \
         "$APP/deploy/htx-update.timer" /etc/systemd/system/
+      root_copies
       systemctl daemon-reload
-      echo "$files" | grep -q '^deploy/ops_server.py' && systemctl restart htx-ops
+      echo "$files" | grep -Eq '^deploy/(ops_server.py|htx-ops.service)' && systemctl restart htx-ops
     fi
     echo "код обновлён: ${old:0:7} → ${new:0:7}"
     changed=1
@@ -39,6 +40,12 @@ main() {
     if systemctl is-active -q htx-bot; then systemctl stop htx-bot && echo "бот остановлен (vps_enabled != on)"; fi
     systemctl is-enabled -q htx-bot && systemctl disable -q htx-bot
   fi
+}
+# Скрипты, которые systemd запускает от root, — копии в /usr/local/lib/htx-mexc (владелец root). Берём их из git
+# сразу после git reset --hard (он возвращает файлы к версии из GitHub, правки пользователя bot стираются).
+root_copies() {
+  install -D -o root -g root -m 755 "$APP/deploy/update.sh" /usr/local/lib/htx-mexc/update.sh
+  install -D -o root -g root -m 644 "$APP/deploy/ops_server.py" /usr/local/lib/htx-mexc/ops_server.py
 }
 # Временная диагностика сертификата больше не нужна: убираем её блок из Caddyfile и файл журнала.
 undiag() {
@@ -77,6 +84,10 @@ swap_on() {
   echo "подкачка 2 ГБ включена"
 }
 main "$@"
+# Переход на копии от root: страница логов ещё работает из папки бота — копируем и перезапускаем её один раз.
+if [ -z "${HTX_APP:-}" ] && [ ! -f /usr/local/lib/htx-mexc/ops_server.py ]; then
+  APP=/opt/htx-mexc; root_copies && systemctl restart htx-ops && echo "страница логов — из копии root"
+fi
 swap_on
 caddy_upgrade
 undiag

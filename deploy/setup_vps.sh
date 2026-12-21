@@ -95,6 +95,9 @@ fi
 echo "== 5/6 Службы"
 install -m 644 "$APP/deploy/htx-bot.service" "$APP/deploy/htx-ops.service" "$APP/deploy/htx-update.service" \
   "$APP/deploy/htx-update.timer" /etc/systemd/system/
+# Скрипты, которые работают от root, — копии с владельцем root (папку бота может менять пользователь bot).
+install -D -o root -g root -m 755 "$APP/deploy/update.sh" /usr/local/lib/htx-mexc/update.sh
+install -D -o root -g root -m 644 "$APP/deploy/ops_server.py" /usr/local/lib/htx-mexc/ops_server.py
 systemctl daemon-reload
 systemctl enable -q --now htx-ops htx-update.timer
 systemctl restart htx-ops caddy  # повторный запуск: новый токен / новое имя сервера

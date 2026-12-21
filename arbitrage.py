@@ -929,11 +929,11 @@ async def gate_trades(sym, since, until):
                            lambda r: r.get("id"))
 
 
-async def gate_sold_since(sym, since):
-    """Продажи по паре на Gate с момента since (сек.): (кол-во, выручка $ за вычетом
-    комиссии в USDT) — по истории сделок, кто бы ни продавал: бот или ты вручную."""
+async def gate_sold_since(sym, since, until=None):
+    """Продажи по паре на Gate с момента since (сек.) до until (по умолчанию — сейчас): (кол-во, выручка $ за
+    вычетом комиссии в USDT) — по истории сделок, кто бы ни продавал: бот или ты вручную."""
     qty, quote = D(0), D(0)
-    for t in await gate_trades(sym, since, time.time()):
+    for t in await gate_trades(sym, since, until or time.time()):
         if t.get("side") != "sell":
             continue
         q = D(t["amount"])
@@ -944,7 +944,7 @@ async def gate_sold_since(sym, since):
     return qty, quote
 
 
-async def gate_flash_sold_since(coin, since):
+async def gate_flash_sold_since(coin, since, until=None):
     """Продажи монеты за USDT через «Конвертацию» Gate (flash swap) с момента since: (кол-во, получено USDT).
     В истории спотовых сделок их нет — продажу в приложении через «Конвертировать» иначе бот не увидит."""
     qty, quote, page = D(0), D(0), 1
@@ -957,6 +957,8 @@ async def gate_flash_sold_since(coin, since):
             t = t / 1000 if t > 1e11 else t
             if t < since:
                 old = True
+                continue
+            if until and t > until:
                 continue
             qty += D(str(r.get("sell_amount") or 0))
             quote += D(str(r.get("buy_amount") or 0))
@@ -991,13 +993,15 @@ async def gate_flash_orders(since):
     return out
 
 
-async def deal_sales(d, since=None):
+async def deal_sales(d, since=None, until=None):
     """Сколько монет сделки продано на Gate и за сколько — по истории: спот (бот или ты вручную) +
-    «Конвертация». Если по паре продано больше, чем пришло по сделке, берём долю сделки."""
+    «Конвертация». Если по паре продано больше, чем пришло по сделке, берём долю сделки.
+    until — конец окна: у сделки, закрытой без найденных продаж, — момент закрытия (иначе при перепроверке
+    попали бы продажи следующих сделок по этой монете)."""
     since = d["started"] if since is None else since
-    sold, proceeds = await gate_sold_since(gsym(d["coin"]), since)
+    sold, proceeds = await gate_sold_since(gsym(d["coin"]), since, until)
     try:
-        fq, fu = await gate_flash_sold_since(d["coin"], since)
+        fq, fu = await gate_flash_sold_since(d["coin"], since, until)
         sold, proceeds = sold + fq, proceeds + fu
     except Exception as e:
         print(f"[arb] конвертации Gate по {d['coin']}: {_err(e)[:120]}", flush=True)
@@ -4967,6 +4971,12 @@ async def settle_from_history(d, force=False):
         sold, _ = await deal_sales(d, since=first_fwd)
     except Exception:
         return False
+    # Партий несколько, а последняя по истории депозитов ещё не зачислена — продажи могли быть только по прежним
+    # партиям, последняя едет: ждём (до 30 мин.; дольше — значит, Gate просто не показал депозит в истории).
+    last_b = max((b for b in d["batches"] if b.get("fwd_at")), key=lambda b: b["fwd_at"], default=None)
+    if len(d["batches"]) > 1 and last_b and dep < fwd - D(last_b["amount"]) * D("0.5") \
+            and time.time() - last_b["fwd_at"] < 1800:
+        return False
     if sold + out < fwd * D("0.9"):
         # Куда ушли — не видно. Закрываем (итог — когда продажа найдётся), только если монеты зачислены,
         # а на Gate этой монеты нет вовсе (не только сверх остатка до сделки) уже 30 мин. после отправки.
@@ -5113,7 +5123,8 @@ async def buy_step(d):
     # Покупаем только по цене, при которой после комиссии вывода (размазанной на
     # всю партию: уже купленное + оставшиеся деньги) чистыми остаётся заданный %.
     # buy_pct — процент докупки по «⚡» в уже идущую сделку (цель продажи остаётся от cfg["pct"]).
-    pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(cfg["pct"])
+    buy_pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(cfg["pct"])
+    pct = buy_pct
     if d.get("wd_fee") is not None:
         pct += fee_extra_pct(D(d["wd_fee"]), gbids[0][0], _dd(d, "unw_cost") + budget)
     max_price = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + pct / 100), tick)
@@ -5156,7 +5167,7 @@ async def buy_step(d):
         # Покупаем только объём, который выгодно сразу вывести: комиссию вывода
         # раскладываем на РЕАЛЬНУЮ покупку (+ уже купленное, не выведенное), а не на
         # весь баланс; цена от этого строже — пересчитываем, пока не сойдётся.
-        base_pct, unw_c = D(cfg["pct"]), _dd(d, "unw_cost")
+        base_pct, unw_c = buy_pct, _dd(d, "unw_cost")  # у докупки по «⚡» — её процент, не процент из списка
         wd_fee = D(d["wd_fee"]) if d.get("wd_fee") is not None else None
         cap_pct = base_pct
         for _ in range(5):
@@ -5308,7 +5319,7 @@ async def flush_carry(coin, cfg):
                      f"(куплено на {fmt(_dd(d, 'unw_cost'))}$).")
         deals[coin] = d
         await withdraw_batch(d)
-        if _dd(d, "unw_qty") > 0 and not d["batches"]:
+        if _dd(d, "unw_qty") > 0 and not d["batches"] and not d.get("wd_retry_at"):
             # HTX не принял (меньше минимума вывода и т.п.) — монеты остаются отложенными
             arb.setdefault("carry", {})[coin] = {"qty": d["unw_qty"], "cost": d["unw_cost"]}
             deals.pop(coin, None)
@@ -5895,6 +5906,13 @@ async def bx_stop_buying(d, why):
             mbid = D(0)
         if _worth_withdrawing(d, mbid, final=True):
             await bx_withdraw_batch(d)
+            if _dd(d, "unw_qty") > 0 and not d.get("bx_wd_retry_at"):
+                # BingX не дал вывести ни одну сумму (после торговой комиссии монетами меньше минимума вывода)
+                left_q, left_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
+                d["unw_qty"] = d["unw_cost"] = "0"
+                await notify(f"ℹ️ <b>{d['coin']}</b>: {fmt(left_q)} шт. (на {fmt(left_c)}$) вывести с BingX не вышло — "
+                             f"после комиссий меньше минимума вывода BingX ({d['bx']['min']} шт.). Лежат на BingX — "
+                             f"продай или выведи сам.")
         elif unw_c < 1:
             d["unw_qty"] = d["unw_cost"] = "0"
         else:
@@ -5917,7 +5935,8 @@ async def bx_withdraw_batch(d):
     coin, route = d["coin"], d["bx"]
     free, _ = await bx_balance(coin)
     unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
-    if d.get("bx_wd_retry_at") and free < unw_q * D("0.5"):
+    if d.get("bx_wd_retry_at") and d.get("bx_wd_tries", 0) >= 3 and free < unw_q * D("0.5"):
+        # (не раньше 3-й попытки: после отклонённого вывода BingX возвращает монеты на баланс не мгновенно)
         # Пока ждали повтора, монеты ушли с BingX мимо бота (продал / вывел сам) — больше не выводим.
         d["unw_qty"] = d["unw_cost"] = "0"
         d.pop("bx_wd_retry_at", None)
@@ -5953,6 +5972,15 @@ async def bx_withdraw_batch(d):
         # Купленное не бросаем: покупку останавливаем, вывод повторяем каждые BX_WD_RETRY_SEC (например, пока
         # ты добавляешь адрес Gate в белый список BingX). Продашь/выведешь сам — бот увидит и перестанет.
         d["buying"] = False
+        d["bx_wd_tries"] = d.get("bx_wd_tries", 0) + 1
+        if d["bx_wd_tries"] >= BX_WD_MAX_TRIES:
+            d.pop("bx_wd_retry_at", None)
+            d["unw_qty"] = d["unw_cost"] = "0"
+            await notify(f"⛔ <b>{coin}</b>: BingX {BX_WD_MAX_TRIES} раз (2 ч.) не принял вывод на Gate: "
+                         f"<code>{html.escape(errors[-1][:300])}</code>\nБольше не пробую: {fmt(unw_q)} шт. "
+                         f"(куплено на {fmt(unw_c)}$) остаются на BingX — продай или выведи сам.")
+            await save()
+            return
         d["bx_wd_retry_at"] = time.time() + BX_WD_RETRY_SEC
         await note_once(f"bxwd:{coin}", f"⛔ <b>{coin}</b>: BingX не принял вывод на Gate: <code>{html.escape(errors[-1][:300])}</code>\n"
                      f"Покупку остановил. {fmt(unw_q)} шт. (куплено на {fmt(unw_c)}$) на BingX — пробую вывести снова "
@@ -5962,6 +5990,7 @@ async def bx_withdraw_batch(d):
                         if re.search(r"white|address book|whitelist|адрес", errors[-1], re.I) else ""), every=3600)
         await save()
         return
+    d.pop("bx_wd_tries", None)
     if d.pop("bx_wd_retry_at", None):
         await notify(f"✅ <b>{coin}</b>: BingX принял вывод — вывожу.")
     got = amount - fee if inside else amount
@@ -5979,6 +6008,8 @@ async def bx_withdraw_batch(d):
 
 BX_WD_WARN_SEC = 1800
 BX_WD_RETRY_SEC = 300
+BX_WD_MAX_TRIES = 24      # 2 ч. повторов вывода с BingX — дальше монеты оставляем тебе
+BX_WD_STALE_SEC = 24 * 3600
 
 
 async def bx_check_batches(d):
@@ -6009,11 +6040,19 @@ async def bx_check_batches(d):
             st = int(rec.get("status"))
         except (TypeError, ValueError):
             st = None
-        if st in BX_WD_FAIL:
+        stale = st not in BX_WD_OK and not rec.get("txId") and time.time() - b["at"] > BX_WD_STALE_SEC
+        if st in BX_WD_FAIL or stale:
+            # Отклонён / отменён (или сутки без движения): монеты вернулись на BingX — снова «не выведены»,
+            # бот повторит вывод (с лимитом попыток, как при отказе в приёме).
             d["batches"].remove(b)
-            await notify(f"⛔ <b>{coin}</b>: BingX отклонил вывод {fmt(b.get('sent') or b['amount'])} шт. на Gate"
+            _add(d, "unw_qty", D(b.get("sent") or b["amount"]))
+            _add(d, "unw_cost", b["cost"])
+            d["bx_wd_retry_at"] = time.time() + BX_WD_RETRY_SEC
+            await notify(f"⛔ <b>{coin}</b>: BingX {'не выполнил вывод за сутки (статус ' + str(st) + ')' if stale else 'отклонил вывод'} "
+                         f"{fmt(b.get('sent') or b['amount'])} шт. на Gate"
                          + (f": {html.escape(str(rec.get('info'))[:200])}" if rec.get("info") else "")
-                         + ". Монеты должны вернуться на баланс BingX — разберись вручную.")
+                         + f". Монеты должны вернуться на баланс BingX — пробую вывести снова через "
+                           f"{BX_WD_RETRY_SEC // 60} мин.")
             continue
         if st in BX_WD_OK or (rec.get("txId") and st not in BX_WD_FAIL):
             b["ok"] = b["fwd"] = True
@@ -6353,7 +6392,8 @@ async def finish_deal(d, recheck=False):
         return True  # ничего не вывели (или вывод не прошёл — тогда итог даст аварийная продажа)
     # Продано — по истории Gate: спот (бот или ты вручную) + «Конвертация».
     try:
-        sold, proceeds = await deal_sales(d)
+        sold, proceeds = await deal_sales(d, until=(d["unsettled_since"] + 120) if recheck and d.get("unsettled_since")
+                                          else None)
         # Свои продажи бот знает точно (по ордерам). История Gate сразу после продажи бывает неполной
         # (SCR: продано 9262 шт. на 154.46$, а в истории нашлось 5966 шт. — итог вышел −52$ вместо +2.5$).
         # Поэтому берём то, где продано больше: история нужна, чтобы увидеть ещё и твои ручные продажи.
@@ -6410,9 +6450,17 @@ async def finish_deal(d, recheck=False):
     return True
 
 
+_unsettled_lock = asyncio.Lock()
+
+
 async def recheck_unsettled(force=False):
     """Сделки, закрытые без найденных продаж: перепроверка истории Gate. Возвращает монеты, по которым
-    итог найден (и отправлен)."""
+    итог найден (и отправлен). Одна перепроверка за раз: цикл и /arb_stats иначе прислали бы итог дважды."""
+    async with _unsettled_lock:
+        return await _recheck_unsettled(force)
+
+
+async def _recheck_unsettled(force):
     pend = arb.get("unsettled") or []
     done, found = [], []
     for d in list(pend):
@@ -8214,6 +8262,8 @@ async def cb_go(callback: types.CallbackQuery):
         # Монета уже в списке: раньше кнопка только говорила «бот и так её торгует» — и ничего не делала,
         # хотя её процент выше спреда сигнала (WAVES: 3.5% в списке, сигнал 1.4%). Теперь — как «⚡ Всё равно
         # отработать»: одна сделка в ближайшие FORCE_SEC с процентом кнопки; свой процент монеты не меняется.
+        if cfg0.get("auto"):
+            cfg0["auto_until"] = max(cfg0.get("auto_until", 0), time.time() + FORCE_SEC)
         if pct < float(cfg0.get("pct") or 0):
             cfg0["force_until"], cfg0["force_pct"] = time.time() + FORCE_SEC, pct
             cfg0.pop("force_ratio", None)
@@ -8249,6 +8299,8 @@ def reopen_buying(d, pct, secs):
     цель продажи (cfg["pct"]) не меняется. Продаёшь сам — не докупаем (None)."""
     if d.get("sell_manual") or d.get("manual_sold"):
         return None
+    if not d["buying"] and not is_bx(d) and any(x is not d and x.get("buying") and not is_bx(x) for x in deals.values()):
+        return False  # на HTX сейчас покупает другая сделка — весь USDT её; две покупки сразу делят одни деньги
     d["buy_pct"], d["buy_until"] = pct, time.time() + secs
     if not d["buying"]:
         d["buying"], d["idle_since"], d["probe_left"] = True, None, None
@@ -8256,8 +8308,13 @@ def reopen_buying(d, pct, secs):
 
 
 def _reopen_text(coin, d, pct, secs):
-    if reopen_buying(d, pct, secs) is None:
+    r = reopen_buying(d, pct, secs)
+    if r is None:
         return f"⚡ <b>{coin}</b>: по ней идёт сделка, где продаёшь сам — докупать в неё не буду."
+    if r is False:
+        busy = next((c for c, x in deals.items() if x is not d and x.get("buying") and not is_bx(x)), "?")
+        return (f"⚡ <b>{coin}</b>: сейчас на HTX покупает сделка по <b>{busy}</b> — деньги её, докупать {coin} "
+                f"одновременно не буду. Нажми ⚡ ещё раз, когда та покупка закончится.")
     return (f"⚡ <b>{coin}</b>: сделка по ней уже идёт — докупаю в неё {secs // 60} мин. от {pct:g}%: новые монеты "
             f"выведу отдельной партией и продам на Gate вместе с остальными.")
 
@@ -8299,6 +8356,8 @@ async def go_custom(chat_id, coin, net, pct):
     if cfg0 is not None:
         if cfg0.get("temp_until"):
             cfg0["temp_until"] = max(cfg0["temp_until"], until)
+        if cfg0.get("auto"):  # монету автоарбитража рынка чистка убирает по auto_until — продлеваем на окно «⚡»
+            cfg0["auto_until"] = max(cfg0.get("auto_until", 0), until)
         cfg0["force_until"], cfg0["force_pct"] = until, pct
         cfg0.pop("force_ratio", None)
         await save()
