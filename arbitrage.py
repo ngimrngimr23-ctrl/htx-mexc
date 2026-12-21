@@ -6024,11 +6024,13 @@ async def bx_key_rights():
         out.append(f"Баланс спота BingX виден: {fmt(usdt)} USDT.")
     except Exception as e:
         out.append(f"⚠️ Баланс спота BingX не читается: <code>{html.escape(_err(e)[:150])}</code>")
-    try:
-        perms = await bx_req("/openApi/v1/account/apiPermissions")
-        out.append(f"Права ключа (ответ BingX): <code>{html.escape(json.dumps(perms, ensure_ascii=False)[:300])}</code>")
-    except Exception:
-        pass
+    for path, title in (("/openApi/v1/account/apiPermissions", "Права ключа"),
+                        ("/openApi/v1/account/apiRestrictions", "Ограничения ключа")):
+        try:
+            got = await bx_req(path)
+            out.append(f"{title} (ответ BingX): <code>{html.escape(json.dumps(got, ensure_ascii=False)[:400])}</code>")
+        except Exception as e:
+            out.append(f"{title}: BingX не отдал (<code>{html.escape(_err(e)[:100])}</code>)")
     out.append("Для сделок BingX → Gate ключу нужны «Спот: торговля» и «Вывод»; если BingX требует белый список "
                "адресов вывода — добавь туда адреса депозита Gate.")
     return "\n".join(out)
@@ -9022,6 +9024,12 @@ async def cmd_key(message: types.Message, command: CommandObject):
         await message.answer(f"✅ Ключ BingX <code>{_mask(args[1])}</code> работает: вижу сети {len(rows or [])} монет. "
                              f"Ключ {saved}; {gone}. Теперь сигналы с BingX учитывают депозит, вывод и комиссии.\n"
                              + await bx_key_rights(), parse_mode="HTML")
+        return
+    if len(args) == 2 and args[0].lower() == "bingx" and args[1].lower() == "check":
+        if not exchanges.BINGX["key"]:
+            await message.answer("Ключ BingX не задан — /arb_key bingx КЛЮЧ СЕКРЕТ")
+            return
+        await message.answer("🔎 Ключ BingX:\n" + await bx_key_rights(), parse_mode="HTML")
         return
     if len(args) == 2 and args[0].lower() == "bingx" and args[1].lower() == "off":
         exchanges.set_bingx_key(None, None, None)
