@@ -237,7 +237,7 @@ arb = {
     # бид/аск, HTX не даёт купить у продавцов дороже своего потолка) — маленькие заявки по
     # amb_small_usd, до amb_small_max штук; «живые» (разрыв меньше live_gap_pct) — на сумму, которую
     # Gate купит с процентом монеты, до amb_live_max. Купленное — в отложенные, дальше обычный
-    # вывод и продажа; при спреде от amb_fast_wd_pct выводим сразу.
+    # вывод и продажа. Выводим сразу, как только комиссия вывода не больше amb_wd_share % прибыли купленного.
     "ambush_on": False,
     "amb_small_usd": 45.0,
     "amb_small_max": 6,
@@ -246,7 +246,7 @@ arb = {
     "mexc_check": False,    # сверка с MEXC перед покупкой — выключена, хватает медианы рынка (/arb_set mexc on|off)  # «живая» заявка (и ⚡) — не больше стольких $ (/arb_set liveusd 200)
     "live_gap_pct": 15.0,
     "band_pct": 15.0,
-    "amb_fast_wd_pct": 7.0,
+    "amb_wd_share": 15.0,
     "ambush": {},
     # Отказ «дорого только на Gate» с кнопкой ⚡: реальный спред чистыми от стольких % — сообщение как
     # сигнал (пауза /cd), ниже — раз в сутки. /arb_set forcemin 0.9
@@ -3918,7 +3918,7 @@ async def engine_loop():
 # выше потолка и ордер «купить сразу» исполняется на 0. Тогда ставим свою заявку на покупку первыми
 # среди покупателей — по самой высокой цене, при которой до Gate остаётся процент монеты (с комиссией
 # вывода) и HTX её примет. Купленное уходит в отложенные (carry) и выводится, когда заявка закончилась
-# (или сразу, если спред купленного ≥ amb_fast_wd_pct) — дальше обычные вывод и продажа.
+# (или сразу, если комиссия вывода ≤ amb_wd_share % прибыли купленного) — дальше обычные вывод и продажа.
 #   * «пустые» монеты (разрыв бид/аск ≥ live_gap_pct) — заявки по amb_small_usd, до amb_small_max;
 #   * «живые» — на сумму, которую Gate купит с процентом монеты, до amb_live_max;
 #   * пока идёт покупка в сделке, новых заявок не ставим: деньги её;
@@ -3927,7 +3927,6 @@ async def engine_loop():
 # Учёт надёжный: у заявки свой client-order-id ещё до отправки (ответ HTX мог не дойти), а из учёта
 # она уходит, только когда HTX подтвердила, что заявка закрыта.
 
-AMB_IDLE_WD_SEC = 10 * 60  # заявка купила и столько не покупает — снимаем её и выводим купленное
 AMB_ELIG_TTL = 600      # проверки монеты (сети, MEXC, медиана…) для заявки — раз в 10 мин.
 AMB_NEW_CHECKS = 2      # новых таких проверок за проход — не больше (они долгие, а стаканы стареют)
 AMB_REPRICE_SEC = 5     # поднимать цену заявки не чаще (снижать — сразу)
@@ -4122,8 +4121,24 @@ async def _amb_account(coin, o, filled, cash):
                              "price": float(dc / dq), "spread": spread})
     await notify(f"🎣 <b>{coin}</b>: заявка купила на HTX {fmt(dq)} шт. на {fmt(dc)}$ (ср. {fmt(dc / dq)}"
                  + (f", до Gate {spread:+.2f}%" if spread is not None else "") + ").")
-    if spread is not None and spread >= float(arb.get("amb_fast_wd_pct", 7)):
-        o["fast_wd"] = True  # спред большой — выводим сразу, не дожидаясь конца заявки
+    if gb and await _amb_wd_now(coin, c, gb[0][0]):
+        o["fast_wd"] = True  # комиссия вывода мала против прибыли — выводим сразу, не дожидаясь конца заявки
+
+
+async def _amb_wd_now(coin, c, gate_bid):
+    """Купленное заявками (c — отложенные: qty, cost) выводить сразу: комиссия вывода не больше
+    amb_wd_share % прибыли, которую даст продажа по лучшему покупателю Gate."""
+    res = await _amb_res(coin, arb["coins"].get(coin) or {})
+    if not res:
+        try:
+            res = await resolve_coin(coin, arb["coins"].get(coin) or {})
+        except Exception:
+            return False
+    fee = res.get("htx_fee")
+    if fee is None:
+        return False
+    profit = D(c["qty"]) * D(gate_bid) - D(c["cost"])
+    return profit > 0 and D(fee) * D(gate_bid) <= profit * D(str(arb.get("amb_wd_share", 15))) / 100
 
 
 def _amb_closed(coin, o):
@@ -4239,10 +4254,11 @@ async def _amb_sync():
         elif o.get("cancel_at") and time.time() - o["cancel_at"] > 10:
             await _amb_cancel(coin, o.get("cancel_why") or "повтор снятия")  # прошлое снятие не подтвердилось
         elif o.get("fast_wd"):
-            await _amb_cancel(coin, f"спред ≥ {arb.get('amb_fast_wd_pct', 7)}% — вывожу купленное сразу")
-        elif D(o["filled"]) > 0 and o.get("last_fill") and time.time() - o["last_fill"] > AMB_IDLE_WD_SEC:
-            # Заявка что-то купила и больше не покупает — не держим купленное на HTX часами: снимаем, выводим, продаём.
-            await _amb_cancel(coin, f"после покупки {AMB_IDLE_WD_SEC // 60} мин. новых исполнений нет — вывожу купленное")
+            await _amb_cancel(coin, "комиссия вывода мала против прибыли — вывожу купленное сразу")
+        elif D(o["filled"]) > 0 and coin in arb.get("carry", {}) and (_books.get(coin) or {}).get("gbids") \
+                and await _amb_wd_now(coin, arb["carry"][coin], _books[coin]["gbids"][0][0]):
+            # купленное раньше (до этой версии / цена Gate выросла) — тоже сразу
+            await _amb_cancel(coin, "комиссия вывода мала против прибыли — вывожу купленное сразу")
     await save()
 
 
@@ -8756,7 +8772,7 @@ async def cmd_set(message: types.Message, command: CommandObject):
             "batch": ("batch_usd", float), "topup": ("topup_usd", float),
             "small": ("amb_small_usd", float), "smallmax": ("amb_small_max", int),
             "livemax": ("amb_live_max", int), "livegap": ("live_gap_pct", float),
-            "band": ("band_pct", float), "fastwd": ("amb_fast_wd_pct", float),
+            "band": ("band_pct", float), "fastwd": ("amb_wd_share", float),
             "forcemin": ("force_note_min_pct", float), "liveusd": ("amb_live_usd", float)}
     args = (command.args or "").split()
     if len(args) in (1, 2) and args[0].lower() == "ambush":
@@ -8816,7 +8832,7 @@ def _amb_text():
              f"«живые»: на сумму, которую Gate купит с процентом, но не больше {arb.get('amb_live_usd', 200):g}$, "
              f"до {arb.get('amb_live_max', 4)}.",
              f"Потолок HTX: из её отказа, иначе последняя цена + {arb.get('band_pct', 15):g}%. "
-             f"Спред купленного от {arb.get('amb_fast_wd_pct', 7):g}% — вывод сразу."]
+             f"Купленное выводится сразу, если комиссия вывода ≤ {arb.get('amb_wd_share', 15):g}% прибыли."]
     if arb["dry_run"]:
         lines.append("🧪 Тестовый режим (/arb_live off) — заявки не ставятся.")
     for c, x in o.items():
@@ -8827,7 +8843,7 @@ def _amb_text():
         lines.append("Сейчас заявок нет.")
     lines.append("\n<code>/arb_set ambush on|off</code> · <code>small 45</code> · <code>smallmax 6</code> · "
                  "<code>livemax 4</code> · <code>liveusd 200</code> · <code>livegap 15</code> · <code>band 15</code> · "
-                 "<code>fastwd 7</code>")
+                 "<code>fastwd 15</code> (% прибыли на комиссию вывода)")
     return "\n".join(lines)
 
 
