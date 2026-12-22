@@ -5545,6 +5545,93 @@ def _worth_withdrawing(d, gate_bid, final=False):
     return fee_usd <= unw_c * limit / 100
 
 
+def hold_reason(d, bid):
+    """Почему накопленное на HTX пока не выводим и до какой суммы копим."""
+    unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
+    fee = D(d.get("wd_fee") or 0) * bid + D(d.get("gas_usd") or 0)
+    pct = D(str(d["unw_pct"] if d.get("unw_pct") is not None else d["cfg"].get("pct") or 0))
+    over = max(D(d.get("unw_ratio") or 0), unw_q * bid / unw_c) - 1 - pct / 100
+    goal = max(fee / over if over > 0 else D(0), (D(d.get("wd_min") or 0) + D(d.get("wd_fee") or 0)) * bid)
+    why = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
+           f"комиссии вывода и сети ~{fee:.2f}$ съедят твои {fmt(pct)}%")
+    return why + (f"; выведу, когда накоплю ~{goal:.0f}$" if goal > unw_c else "")
+
+
+CARRY_REMIND_SEC = 2 * 3600  # напоминание о монете, которая копится на HTX
+
+
+async def carry_reminders():
+    """Раз в 2 часа — о каждой монете, которая висит на HTX накопленной: почему не выводится и сколько за неё дадут
+    сейчас. Кнопка под сообщением отключает напоминания, пока эта партия не уйдёт с HTX."""
+    notes, carry = arb.setdefault("carry_notes", {}), arb.get("carry", {})
+    for c, n in list(notes.items()):
+        # Запись на миг пропадает, пока flush_carry её проверяет, — партия ушла, если её нет 3 проверки подряд.
+        n["gone"] = 0 if c in carry or c in deals else n.get("gone", 0) + 1
+        if n["gone"] >= 3:
+            notes.pop(c)  # о следующей партии напомним заново
+    for coin, v in list(carry.items()):
+        if coin in deals or D(v["cost"]) < 1:
+            continue
+        n = notes.setdefault(coin, {"t": time.time(), "mute": False})
+        if n["mute"] or time.time() - n["t"] < CARRY_REMIND_SEC:
+            continue
+        q, cost, cfg = D(v["qty"]), D(v["cost"]), arb["coins"].get(coin)
+        try:
+            free, frozen = await htx_balance(hcoin(coin, cfg or {}))
+            if free + frozen <= 0:
+                continue  # продал или вывел сам — запись уберёт flush_carry
+            gbids, _ = await gate_depth(gsym(coin))
+            bid = gbids[0][0]
+            if cfg is None:
+                why = "монеты нет в списке автоарбитража, сам я её не выведу — верни через /arb_add или продай"
+            else:
+                res = await resolve_coin(coin, cfg)
+                d = {"cfg": cfg, "unw_qty": str(q), "unw_cost": str(cost), "unw_ratio": v.get("ratio"),
+                     "unw_pct": v.get("pct"), "wd_fee": str(res["htx_fee"]), "wd_min": str(res["htx_min_withdraw"]),
+                     "gas_usd": str(res.get("gas_usd") or 0)}
+                if not res["htx_withdraw_ok"] or not res["gate_deposit_ok"]:
+                    why = "вывод с HTX или депозит на Gate сейчас закрыт"
+                elif _worth_withdrawing(d, bid, final=True):
+                    why = "на вывод уже хватает — выведу, как только снимется заявка или пауза по монете"
+                else:
+                    why = hold_reason(d, bid)
+        except Exception as e:
+            print(f"[arb] напоминание {coin}: {_err(e)[:120]}", flush=True)
+            continue  # нет связи — на следующем круге
+        n["t"] = time.time()
+        now = q * bid
+        await notify(f"⏰ <b>{coin}</b>: на HTX висит {fmt(q)} шт., куплено на {cost:.2f}$, на Gate сейчас "
+                     f"~{now:.2f}$ ({(now / cost - 1) * 100:+.1f}%, до комиссий).\nНе вывожу: {why}.",
+                     kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                         text="🔕 Не напоминать", callback_data=f"arbhush:{coin}")]]))
+        await save()
+
+
+async def carry_remind_loop():
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if store["loaded"] and not arb["dry_run"]:
+                await carry_reminders()
+        except Exception as e:
+            print(f"[arb] напоминания о накопленном: {_err(e)[:150]}", flush=True)
+
+
+@router.callback_query(F.data.startswith("arbhush:"))
+async def cb_carry_hush(callback: types.CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    coin = callback.data.split(":", 1)[1]
+    arb.setdefault("carry_notes", {}).setdefault(coin, {"t": time.time()})["mute"] = True
+    await save()
+    await callback.answer(f"🔕 {coin}: больше не напоминаю, пока эта партия не уйдёт с HTX")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+
 _carry_tried = {}
 
 
@@ -5669,20 +5756,12 @@ async def _stop_buying(d, why):
             d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"  # пыль после округлений — не откладываем
         else:
             # Комиссии такой партии съедят выгоду — не выводим, копим: следующие покупки добавятся сюда же.
+            why_kept = hold_reason(d, mbid)  # до обнуления партии ниже
             arb.setdefault("carry", {})[d["coin"]] = _carry_rec(d)
             d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
             if _dd(d, "bought_qty") <= 0:
                 await save()
                 return  # в этой сделке ничего не куплено — старый остаток просто лёг обратно, молча
-            fee = D(d.get("wd_fee") or 0) * mbid + D(d.get("gas_usd") or 0)
-            pct_ = D(str(d["unw_pct"] if d.get("unw_pct") is not None else d["cfg"].get("pct") or 0))
-            over = max(D(d.get("unw_ratio") or 0), unw_q * mbid / unw_c) - 1 - pct_ / 100
-            goal = max(fee / over if over > 0 else D(0),
-                       (D(d.get("wd_min") or 0) + D(d.get("wd_fee") or 0)) * mbid)
-            why_kept = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
-                        f"комиссии вывода и сети ~{fee:.2f}$ съедят твои {fmt(pct_)}%")
-            if goal > unw_c:
-                why_kept += f"; выведу, когда накоплю ~{goal:.0f}$"
             # Не чаще раза в час на монету: мелкие докупки повторяются часто, а
             # отложенное видно в /arb (📦).
             await note_once(f"carrymsg:{d['coin']}",
@@ -9972,7 +10051,7 @@ async def start():
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
              asyncio.create_task(gate_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
-             asyncio.create_task(server_sub_loop())]
+             asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop())]
     if loaded:
         tasks += await _resume()
     else:
