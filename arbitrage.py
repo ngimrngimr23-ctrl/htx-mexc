@@ -2010,6 +2010,10 @@ def _b58check(payload):
     return b58encode(payload + hashlib.sha256(hashlib.sha256(payload).digest()).digest()[:4])
 
 
+class TronNoGas(ExchangeError):
+    """На кошельке бота в сети Tron нет TRX на комиссию — повтор не поможет, пока не пополнят."""
+
+
 def tron_hex(addr):
     raw = b58decode(addr)
     return raw[:21]
@@ -2033,13 +2037,29 @@ def tron_keys():
     return _tron_keys
 
 
+TRON_SPARES = ["https://tron-rpc.publicnode.com"]  # TronGrid без API-ключа часто режет по лимиту запросов
+TRON_MIN_TRX = 30_000_000  # сан: TRX на кошельке для пересылки TRC20 (сжигание за энергию — до TRC20_FEE_LIMIT)
+
+
 async def tron_post(path, body):
-    headers = {"TRON-PRO-API-KEY": TRON_API_KEY} if TRON_API_KEY else {}
-    async with http().post(RPC_URLS["trx"] + path, json=body, headers=headers, timeout=TIMEOUT) as r:
-        data = await r.json(content_type=None)
-    if isinstance(data, dict) and data.get("Error"):
-        raise ExchangeError(f"Tron {path}: {data['Error']}")
-    return data
+    """Запрос к ноде Tron. TronGrid ответил «лимит запросов» — сразу пробуем запасную ноду."""
+    urls = [RPC_URLS["trx"]] + [u for u in TRON_SPARES if u != RPC_URLS["trx"]]
+    err = None
+    for i, base in enumerate(urls):
+        headers = {"TRON-PRO-API-KEY": TRON_API_KEY} if TRON_API_KEY and "trongrid" in base else {}
+        try:
+            async with http().post(base + path, json=body, headers=headers, timeout=TIMEOUT) as r:
+                data = await r.json(content_type=None)
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            err = e
+            continue
+        if isinstance(data, dict) and data.get("Error"):
+            err = ExchangeError(f"Tron {path}: {data['Error']}")
+            if re.search(r"rate|exceeded|suspended|limit", str(data["Error"]), re.I) and i + 1 < len(urls):
+                continue
+            raise err
+        return data
+    raise err
 
 
 def _abi_address(addr):
@@ -2083,6 +2103,10 @@ async def tron_send_all(token, to):
         amount = await tron_balance(token)
         if amount <= 0:
             raise ExchangeError("Tron: на кошельке нет токенов для пересылки")
+        trx = await tron_balance(None)
+        if trx < TRON_MIN_TRX:
+            raise TronNoGas(f"Tron: на кошельке бота {addr} {trx / 1e6:g} TRX — нечем заплатить комиссию за пересылку "
+                            f"токенов на Gate. Пополни кошелёк на {TRON_MIN_TRX // 1_000_000}+ TRX — бот перешлёт сам.")
         res = await tron_post("/wallet/triggersmartcontract", {
             "owner_address": addr, "contract_address": token, "function_selector": "transfer(address,uint256)",
             "parameter": _abi_address(to) + format(amount, "x").rjust(64, "0"),
@@ -3727,7 +3751,8 @@ def _err(e):
 def _is_net_error(e):
     """Обрыв связи / таймаут / 5xx биржи — пройдёт само, на следующем проходе."""
     return (isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, RpcUnavailable, json.JSONDecodeError))
-            or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit", str(e), re.I)))
+            or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit|credit rate exceeded",
+                              str(e), re.I)))
 
 
 async def note_once(key, text, every=1800, kb=None):
@@ -4682,6 +4707,18 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                             f"Проверить: /arb_htx {res['htx_ticker']} (раздел 4)",
                             every=DAILY)
             return False
+    if not arb["dry_run"] and cfg.get("net") == "trx" and res.get("token"):
+        # TRC20: купленное пересылать с кошелька на Gate — без TRX на комиссию монеты застрянут на кошельке.
+        try:
+            trx = await tron_balance(None)
+        except Exception:
+            trx = None
+        if trx is not None and trx < TRON_MIN_TRX:
+            await note_once(f"trxgas:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но на кошельке бота "
+                                              f"<code>{tron_keys()[1]}</code> в сети Tron {trx / 1e6:g} TRX — нечем "
+                                              f"заплатить за пересылку на Gate. Пополни на {TRON_MIN_TRX // 1_000_000}+ TRX.",
+                            every=DAILY)
+            return False
     if not arb["dry_run"] and res.get("token") == THETA_TOKEN:
         # Купленное нужно будет переслать с кошелька на Gate — без TFUEL на комиссию монеты застрянут.
         try:
@@ -4908,6 +4945,11 @@ async def run_deal(d):
             d.pop("_net_err_since", None)
             if deal_finished(d):
                 break
+        except TronNoGas as e:
+            # Нет TRX на комиссию: повтор каждые 15 сек. только жжёт лимит запросов ноды — проверяем раз в минуту.
+            await note_once(f"trxgas:{d['coin']}", f"⛽ <b>{d['coin']}</b>: {html.escape(str(e))}", every=3600)
+            await asyncio.sleep(60)
+            continue
         except Exception as e:
             print(f"[arb] сделка {d['coin']}: {traceback.format_exc()}", flush=True)
             if is_auth_error(e):
