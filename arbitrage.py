@@ -2937,6 +2937,70 @@ async def wallet_send_all(net, token, to, memo=None):
     return await evm_send_all(net, token, to)
 
 
+async def tx_gas(net, token, tx):
+    """Комиссия сети, фактически списанная с кошелька за перевод tx: (монета газа, сколько).
+    Только для токенов: у родной монеты сети комиссия уже вычтена из пересланного количества."""
+    if not token:
+        return None
+    if token == THETA_TOKEN:
+        return "TFUEL", D(THETA_FEE_WEI) / D(10) ** 18
+    if net == "trx":
+        info = await tron_post("/wallet/gettransactioninfobyid", {"value": tx})
+        if not info.get("id"):
+            raise ExchangeError(f"Tron: нет данных о переводе {tx}")
+        return "TRX", D(info.get("fee") or 0) / D(10) ** 6
+    if net == "sol":
+        r = await sol_rpc("getTransaction", [tx, {"encoding": "json", "maxSupportedTransactionVersion": 0,
+                                                  "commitment": "confirmed"}])
+        if not r:
+            raise ExchangeError(f"Solana: нет данных о переводе {tx}")
+        m = r["meta"]  # разница баланса — вместе с созданием счёта токена у получателя
+        return "SOL", D(max(int(m["fee"]), int(m["preBalances"][0]) - int(m["postBalances"][0]))) / D(10) ** 9
+    if net == "sui":
+        r = await _sui_gql(f"{{ transaction(digest: {_gq(tx)}) {{ effects {{ gasEffects {{ gasSummary "
+                           f"{{ computationCost storageCost storageRebate }} }} }} }} }}")
+        g = r["transaction"]["effects"]["gasEffects"]["gasSummary"]
+        return "SUI", D(int(g["computationCost"]) + int(g["storageCost"]) - int(g["storageRebate"])) / D(10) ** 9
+    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima"):
+        return None  # здесь бот пересылает только родную монету
+    r = await rpc(net, "eth_getTransactionReceipt", [tx])
+    if not r:
+        raise ExchangeError(f"{NET_TITLES[net]}: нет данных о переводе {tx}")
+    wei = int(r["gasUsed"], 16) * int(r.get("effectiveGasPrice") or "0x0", 16) + int(r.get("l1Fee") or "0x0", 16)
+    return NATIVE_COIN[net], D(wei) / D(10) ** 18
+
+
+async def deal_gas(d):
+    """Газ за пересылку монет сделки с кошелька бота на Gate: (сумма $, строка для итога). Каждый перевод
+    оценивается один раз; что не прочиталось — так и пишем, итог сделки из-за этого не задерживаем."""
+    usd, coins, unknown = D(0), {}, 0
+    for g in d.get("gas_tx") or []:
+        if g.get("usd") is None:
+            try:
+                got = await asyncio.wait_for(tx_gas(g["net"], g["token"], g["tx"]), 30)
+                cur, q = got or ("", D(0))
+                price = (await gate_depth(gsym(cur)))[0][0][0] if q > 0 else D(0)
+            except Exception as e:
+                print(f"[arb] газ {d['coin']} {g['tx']}: {_err(e)[:120]}", flush=True)
+                unknown += 1
+                continue
+            g.update(cur=cur, q=str(q), usd=str(q * price))
+            if q > 0:  # для /arb_stats: в истории бирж этого расхода нет
+                log = arb.setdefault("gas_log", [])
+                log.append({"t": time.time(), "c": d["coin"], "usd": g["usd"]})
+                del log[:-1000]
+        usd += D(g["usd"])
+        if D(g["q"]) > 0:
+            coins[g["cur"]] = coins.get(g["cur"], D(0)) + D(g["q"])
+    line = ""
+    if coins:
+        line = ("Комиссия сети за пересылку на Gate: " + ", ".join(f"{fmt(q)} {c}" for c, q in coins.items())
+                + f" ({fmt(usd.quantize(D('0.0001')))}$)\n")
+    if unknown:
+        line += "⚠️ Комиссию сети за пересылку на Gate узнать не удалось — в итоге её нет\n"
+    return usd, line
+
+
 address_book_errors = {}
 
 
@@ -5697,6 +5761,8 @@ async def transport_step(d):
             b["fwd"] = True
             b["fwd_at"] = time.time()
     _add(d, "forwarded", sent)
+    if d["token"]:
+        d.setdefault("gas_tx", []).append({"net": net, "token": d["token"], "tx": tx})  # газ посчитаем в итоге
     _dl_add("fill", lambda: {"c": coin, "ev": "fwd", "id": d["id"], "q": float(sent), "net": net,
                              "after": round(time.time() - waiting[0]["at"], 1)})
     await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>",
@@ -6504,24 +6570,25 @@ async def finish_deal(d, recheck=False):
         cost = cost * sold / fwd  # часть монет вывели с Gate — итог только по проданной на Gate доле
         out_note = f"\nИтог — по проданной на Gate доле (её закупка {fmt(cost)}$)." + out_note
     d["sold_qty"] = str(sold)
-    pnl = proceeds - cost
+    gas, gas_line = await deal_gas(d)
+    pnl = proceeds - cost - gas
     _dl_add("deal", lambda: {"c": d["coin"], "ex": d.get("buy_ex") or "htx", "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
                              "pct": d["cfg"].get("pct"), "net": d["cfg"].get("net"), "auto": bool(d["cfg"].get("auto")),
-                             "cost": float(cost), "proceeds": float(proceeds), "pnl": float(pnl),
+                             "cost": float(cost), "proceeds": float(proceeds), "gas": float(gas), "pnl": float(pnl),
                              "bought_q": float(_dd(d, "bought_qty")), "qty": float(_dd(d, "qty")),
                              "fwd_q": float(_dd(d, "forwarded")), "sold_q": float(sold), "credit_at": d.get("credit_at"),
                              "wd_fee": d.get("wd_fee"),
                              "batches": [{k: b.get(k) for k in ("at", "ok_at", "fwd_at", "amount", "cost", "ok")}
                                          for b in d["batches"]]})
     hist = arb.setdefault("history", [])
-    hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds)})
+    hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds), "gas": str(gas)})
     del hist[:-500]
     await notify(
         f"🏁 <b>{d['coin']}</b>: сделка завершена.\n"
         f"Куплено на {buy_ex_title(d)}: {fmt(sum(D(b.get('bought', b['qty'])) for b in d['batches'] if b['ok']))} шт. "
         f"за {fmt(full_cost)}$\n"
         f"Выведено с {buy_ex_title(d)} (после комиссий): {fmt(d['qty'])} шт., дошло до Gate: {fmt(d['forwarded'])} шт.\n"
-        f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$\n"
+        f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$\n{gas_line}"
         f"Итог: <b>{pnl:+.2f}$</b> ({(pnl / cost * 100 if cost else 0):+.2f}%)" + out_note
         + ("\n<i>Итог найден при повторной проверке истории Gate.</i>" if recheck else ""))
     return True
@@ -7876,12 +7943,16 @@ async def cmd_stats(message: types.Message):
             r = asset_period(trades, uses, since)
             if not (r["buy_n"] or r["sell_n"]):
                 continue
+            gas = sum((D(g["usd"]) for g in arb.get("gas_log") or [] if g["c"] == asset and since <= g["t"] <= now), D(0))
+            r["pnl"] -= gas
             for k in ("pnl", "cost", "buy_usd", "sell_usd"):
                 tot[k] += r[k]
             pct = f" ({r['pnl'] / r['cost'] * 100:+.2f}%)" if r["cost"] else ""
             line = (f"• <b>{asset}</b> <b>{r['pnl']:+.2f}$</b>{pct}: куплено {_qty(r['buy_q'])} шт. за "
                     f"{_money(r['buy_usd'])}$, продано {_qty(r['sell_q'])} шт. за {_money(r['sell_usd'])}$")
             notes = []
+            if gas >= D("0.01"):
+                notes.append(f"комиссия сети за пересылку −{_money(gas)}$ (уже в прибыли)")
             if r["unm_q"] > r["sell_q"] * D("0.001"):
                 notes.append(f"⚠️ {_qty(r['unm_q'])} шт. продано без покупки за {STATS_DAYS} дн. (старые) — не в прибыли")
             if r["p_left"] > r["p_bought"] * D("0.002") and r["buy_q"]:
@@ -7901,7 +7972,7 @@ async def cmd_stats(message: types.Message):
         blocks.append(block)
         blocks += [line for _, line in sorted(rows, key=lambda x: -x[0])]
     blocks.append("\n<i>Продажа (на любой бирже) списывает купленные до неё монеты по их цене, комиссия "
-                  "вывода — расход. Пары к USDT.</i>")
+                  "вывода и сети (пересылка на Gate) — расход. Пары к USDT.</i>")
 
     # Телеграм — до 4096 символов в сообщении: режем по блокам.
     msgs, cur = [], ""
