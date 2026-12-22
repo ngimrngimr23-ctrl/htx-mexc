@@ -1683,6 +1683,12 @@ def _book_gap(q):
     return (q["ask"] - q["bid"]) / q["bid"] * 100 if q.get("bid") and q["bid"] > 0 else float("inf")
 
 
+def htx_unbuyable(hpair, ask):
+    """HTX не даст купить по этой цене (потолок цены): сигнал «купи на HTX» был бы ложным."""
+    cap = arbitrage.exact_cap(hpair)
+    return cap is not None and arbitrage.D(str(ask)) > cap
+
+
 async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts):
     """Сигналы по связкам с дополнительными биржами (BingX, DigiFinex, Bybit): покупка на одной,
     продажа на другой, хотя бы одна из двух — новая. Фильтры те же, что у основного сканера:
@@ -1721,6 +1727,8 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             continue
         combos = []
         for b, qb in quotes.items():
+            if b == "htx" and htx_unbuyable(pair, qb["ask"]):
+                continue
             for sl, qs in quotes.items():
                 if b == sl or not ({b, sl} & new) or not ex_on("buy", b) or not ex_on("sell", sl):
                     continue
@@ -2157,7 +2165,8 @@ async def scanner_task():
                 if settings["scan_gate_to_htx"] and ex_on("buy", "gate") and ex_on("sell", "htx") \
                         and spread_gate_to_htx >= gate_to_htx_threshold:
                     dir_candidates.append(("Gate", "HTX", spread_gate_to_htx, m["ask"], h["bid"], gate_to_htx_threshold))
-                if ex_on("buy", "htx") and ex_on("sell", "gate") and spread_htx_to_gate >= htx_to_gate_threshold:
+                if ex_on("buy", "htx") and ex_on("sell", "gate") and spread_htx_to_gate >= htx_to_gate_threshold \
+                        and not htx_unbuyable(hpair, h["ask"]):
                     dir_candidates.append(("HTX", "Gate", spread_htx_to_gate, h["ask"], m["bid"], htx_to_gate_threshold))
 
                 # ===== САНИТИ-ОТСЕЧКА СВЕРХУ =====

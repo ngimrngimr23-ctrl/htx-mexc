@@ -504,6 +504,7 @@ async def htx_symbol(sym):
                 "max_buy_qty": D(str(row.get("lomaxba") or row.get("lomaxoa") or row.get("maxoa") or 0)) or None,
                 "max_sell_qty": D(str(row.get("lomaxsa") or row.get("lomaxoa") or row.get("maxoa") or 0)) or None,
                 "max_value": D(str(row.get("maxov") or 0)) or None,
+                "band": D(str(row.get("blmlt") or 0)) or None,  # во сколько раз дороже рынка можно купить
             }
     except Exception:
         info = None
@@ -569,26 +570,42 @@ async def without_my_asks(sym, asks):
     return [(p, q) for p, q in asks if D(p) < cut]
 
 
-htx_caps = {}   # пара HTX → (когда, потолок цены покупки из отказа HTX «Buy price cannot be higher than X»)
+htx_caps = {}   # пара HTX → (когда, потолок цены покупки из отказа HTX «Buy price cannot be higher than X», посл. цена)
 htx_last = {}   # пара HTX (BTCUSDT) → последняя цена сделки (ставит сканер раз в несколько секунд)
 
 
+HARD_BAND = D("1.3")    # дороже последней цены ×1.3 HTX купить не даёт (на деле потолок ~+10–25%; есть пары до ×2.5)
+CAP_KEEP_SEC = 6 * 3600
+
+
 def exact_cap(hpair):
-    """Потолок покупки, который HTX сама назвала за последние 2 мин. (иначе None)."""
+    """Потолок покупки на HTX, выше которого ордер точно не исполнится (None — неизвестен): названный самой HTX —
+    2 мин. или пока последняя цена пары не сменилась (по ней HTX его и считает); без него — последняя цена ×1.3.
+    Так «пустая» монета с одиноким дорогим продавцом (VERONA: 269 покупок на 0) не выглядит как «есть продавцы»."""
+    hit, last = htx_caps.get(hpair.lower()), htx_last.get(hpair.upper())
+    if hit:
+        age = time.time() - hit[0]
+        if age < 120 or (len(hit) > 2 and hit[2] and hit[2] == last and age < CAP_KEEP_SEC):
+            return hit[1]
+    if last:
+        band = (_htx_sym_cache.get(hpair.lower()) or {}).get("band") or D(0)
+        return D(str(last)) * max(HARD_BAND, band)
+    return None
+
+
+def _named_cap(hpair):
+    """Потолок, названный самой HTX, ещё действует."""
     hit = htx_caps.get(hpair.lower())
-    return hit[1] if hit and time.time() - hit[0] < 120 else None
+    return bool(hit) and exact_cap(hpair) == hit[1]
 
 
 def band_cap(hpair):
     """Потолок цены покупки на HTX: точный — из недавнего отказа биржи, иначе последняя цена + band_pct%.
     None — неизвестен."""
-    hit = htx_caps.get(hpair.lower())
-    if hit and time.time() - hit[0] < 120:
-        return hit[1]
-    last = htx_last.get(hpair.upper())
-    if last:
-        return D(str(last)) * (1 + D(str(arb.get("band_pct", 15))) / 100)
-    return None
+    cap, last = exact_cap(hpair), htx_last.get(hpair.upper())
+    if not last:
+        return cap
+    return min(cap, D(str(last)) * (1 + D(str(arb.get("band_pct", 15))) / 100)) if not _named_cap(hpair) else cap
 
 
 async def htx_place(sym, order_type, amount, price=None, client_id=None, out=None):
@@ -618,7 +635,7 @@ async def htx_place(sym, order_type, amount, price=None, client_id=None, out=Non
             raise
         limit = D(m.group(2))
         if m.group(1) == "higher":
-            htx_caps[sym.lower()] = (time.time(), limit)  # потолок покупки — для заявок и чтобы не долбить
+            htx_caps[sym.lower()] = (time.time(), limit, htx_last.get(sym.upper()))  # потолок покупки — для заявок и чтобы не долбить
         if (m.group(1) == "higher" and limit >= D(price)) or (m.group(1) == "lower" and limit <= D(price)):
             raise
         body["price"] = dstr(limit)
@@ -3740,7 +3757,7 @@ async def check_opportunity(coin, cfg):
     _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
     gate_bid = gbids[0][0]
     max_price = gate_bid * _ref_ratio(cfg) / (1 + coin_pct(cfg) / 100)
-    cap = exact_cap(hpair)  # только точный: по оценке не отсекаем — вдруг потолок выше
+    cap = exact_cap(hpair)  # названный HTX или заведомо недостижимая цена; по мягкой оценке (+15%) не отсекаем
     if cap is not None and hasks[0][0] > cap:
         # HTX не даст купить у этих продавцов (потолок цены) — ордер «купить сразу» уйдёт впустую.
         # Такие монеты ловит заявка первыми среди покупателей (ambush).
@@ -4029,8 +4046,8 @@ async def engine_loop():
                     # Покупатель занят другой монетой. Если у этой монеты сейчас реальный
                     # спред (есть продавцы) или он заметно лучше — перехватываем.
                     for spread, coin, cfg, opp in found:
-                        if not should_preempt(buyer, opp):
-                            break
+                        if not should_preempt(buyer, opp, bank, coin):
+                            continue
                         if await try_start(coin, cfg, opp, check_only=True):
                             buyer["preempt"] = (f"переключаюсь на {coin}: спред {spread:.2f}%"
                                                 + (" и есть продавцы по нужной цене" if opp["mode"] == "taker" else ""))
@@ -4606,10 +4623,18 @@ async def ambush_pass():
             free -= need  # поставлена или, может быть, поставлена (ответ не дошёл) — деньги считаем занятыми
     await save()
 
-def should_preempt(buyer, opp):
-    """Отдать деньги другой монете: покупатель сейчас ничего не выкупает (ждёт
-    продавцов), а у другой монеты продавцы по нужной цене есть."""
-    return not buyer.get("ioc") and opp["mode"] == "taker"
+ZERO_BUY_SEC = 600   # ордер по монете исполнился на 0 — столько она не перебивает чужую покупку
+_zero_buy = {}       # монета → когда ордер «купить сразу» исполнился на 0
+
+
+def should_preempt(buyer, opp, bank=D(10) ** 9, coin=None):
+    """Отдать деньги другой монете: у неё есть продавцы по нужной цене и заработать на ней сейчас можно больше,
+    чем покупатель заработал своей последней покупкой за минуту (дольше минуты без продавцов он и так кончает).
+    Монета, чей ордер недавно исполнился на 0, никого не перебивает."""
+    if buyer.get("ioc") or opp["mode"] != "taker" or time.time() - _zero_buy.get(coin, 0) < ZERO_BUY_SEC:
+        return False
+    t, usd = buyer.get("last_gain") or (0, "0")
+    return _profit_est(opp, bank) > (D(usd) if time.time() - t < 60 else D(0))
 
 
 _mexc_xcheck = {}  # монета → (время, лучший bid, лучший ask) с MEXC; кэш на несколько секунд
@@ -5401,7 +5426,10 @@ async def buy_step(d):
                                             for p_ in datalog.DEPTH_LEVELS]})
             if st["filled"] > 0:
                 d["idle_since"] = None
+                # Сколько $ принесла эта покупка — столько должна обещать другая монета, чтобы перебить нашу.
+                d["last_gain"] = [time.time(), str(st["filled"] * gbids[0][0] - st["cash"])]
             else:
+                _zero_buy[coin] = time.time()
                 # Ордер исполнился на 0 (продавцы ушли / потолок HTX) — это не покупка: таймер «нет продавцов»
                 # не сбрасываем, иначе сделка «покупает» бесконечно и держит все остальные монеты и заявки.
                 await _idle(d, "ордер «купить сразу» исполняется на 0")
