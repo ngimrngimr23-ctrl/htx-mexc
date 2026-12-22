@@ -1799,6 +1799,7 @@ async def _multi_nets(data, htx_transfer, gate_contracts):
     """Функция (биржа, монета) → сети монеты с вводом/выводом в общем виде (None — биржа не отдаёт). Из кэшей."""
     dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
     bxn = await exchanges.nets_bingx(http_session) if "bingx" in data else {}
+    byn = await exchanges.nets_bybit(http_session) if "bybit" in data else {}
 
     def nets(ex, coin):
         if ex == "htx":
@@ -1809,7 +1810,9 @@ async def _multi_nets(data, htx_transfer, gate_contracts):
             return dfx.get(coin) or None
         if ex == "bingx":
             return bxn.get(coin) or None  # только с ключом /arb_key bingx
-        return None  # Bybit без ключа сети не отдаёт
+        if ex == "bybit":
+            return byn.get(coin) or None  # только с ключом /arb_key bybit
+        return None
     return nets
 
 
@@ -2514,6 +2517,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb", "🤖 Автоарбитраж: что сейчас происходит"),
     ("arb_list", "🤖 Монеты в автоарбитраже"),
     ("arb_add", "🤖 Добавить монету: PEPE 3 bsc"),
+    ("arb_sell", "🤖 Где продавать монету: WAVES bybit · gate"),
     ("arb_pct", "🤖 Новый % у монет: PEPE 2.5 · all 3"),
     ("arb_del", "🤖 Убрать монету"),
     ("arb_on", "🤖 Включить автоторговлю"),

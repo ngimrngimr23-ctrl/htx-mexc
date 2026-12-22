@@ -24,6 +24,8 @@
 """
 import asyncio
 import base64
+import contextvars
+import functools
 import datetime
 import hashlib
 import html
@@ -832,6 +834,230 @@ async def _gate_req(method, path, params=None, body=None, signed=True):
     return data
 
 
+# ================= БИРЖА ПРОДАЖИ: Gate или Bybit =================
+#
+# Сделка продаёт там, где записано в d["venue"] (выбирается при старте: /arb_sell, arb["sell_ex"]). Весь код сделки
+# зовёт функции gate_* — внутри сделки с venue="bybit" они выполняются на Bybit (by_*), а в её сообщениях вместо
+# Gate пишется Bybit. Вне сделок (статистика, цепочка USDT, комиссии сети) — всегда Gate.
+
+VENUE = contextvars.ContextVar("venue", default=None)
+BY_TEST_USD = 20  # первая отправка монеты на Bybit — не больше: проверяем, что депозит с кошелька бота зачисляется
+
+
+def by_ready(coin):
+    """Депозит этой монеты с кошелька бота на Bybit уже зачислялся."""
+    return bool((arb.get("by_ok") or {}).get(coin.upper()))
+
+
+def venue_of(coin):
+    """Где продавать монету в новой сделке. Пока депозит на Bybit не проверен, крупное накопленное туда не шлём."""
+    c = coin.upper()
+    if (arb.get("sell_ex") or {}).get(c) != "bybit" or not exchanges.BYBIT["key"]:
+        return "gate"
+    if not by_ready(c) and D((arb.get("carry", {}).get(coin) or {}).get("cost") or 0) > BY_TEST_USD * D("1.5"):
+        return "gate"
+    return "bybit"
+
+
+def venue_text(text):
+    """В сообщениях сделки с продажей на Bybit — название настоящей биржи."""
+    return text.replace("Gate", "Bybit") if VENUE.get() == "bybit" else text
+
+
+def _in_venue(pick):
+    """Декоратор: функция выполняется с биржей продажи pick(аргументы); уже выбранную снаружи не меняет."""
+    def deco(f):
+        @functools.wraps(f)
+        async def run(x, *a, **k):
+            v = pick(x)
+            if v is None:
+                return await f(x, *a, **k)
+            token = VENUE.set(v)
+            try:
+                return await f(x, *a, **k)
+            finally:
+                VENUE.reset(token)
+        return run
+    return deco
+
+
+by_coin = _in_venue(lambda coin: None if VENUE.get() else venue_of(coin))    # функции (coin, …)
+by_deal = _in_venue(lambda d: d.get("venue") or "gate")                      # функции (d, …)
+only_gate = _in_venue(lambda _: "gate")
+
+
+def _bybit(name):
+    """Декоратор gate_*-функции: при продаже на Bybit вместо неё — функция name."""
+    def deco(f):
+        @functools.wraps(f)
+        async def run(*a, **k):
+            return await (globals()[name] if VENUE.get() == "bybit" else f)(*a, **k)
+        return run
+    return deco
+
+
+async def by_req(path, params=None, body=None):
+    try:
+        return await exchanges.bybit_req(http(), path, params, body)
+    except exchanges.BybitError as e:
+        raise ExchangeError(str(e)) from None
+
+
+def bysym(sym):
+    return sym.replace("_", "").upper()
+
+
+async def by_public(path, params):
+    async with http().get(f"{exchanges.BYBIT_URL}{path}?{urllib.parse.urlencode(params)}",
+                          timeout=aiohttp.ClientTimeout(total=10)) as r:
+        data = json.loads(await r.text())
+    if data.get("retCode") != 0:
+        raise ExchangeError(f"Bybit {path}: {data.get('retMsg')} ({data.get('retCode')})")
+    return data.get("result") or {}
+
+
+async def by_depth(sym):
+    r = await by_public("/v5/market/orderbook", {"category": "spot", "symbol": bysym(sym), "limit": 200})
+    return [(D(p), D(q)) for p, q in r.get("b") or []], [(D(p), D(q)) for p, q in r.get("a") or []]
+
+
+_by_sym_cache = {}
+
+
+async def by_symbol(sym):
+    hit = _by_sym_cache.get(sym)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    rows = (await by_public("/v5/market/instruments-info", {"category": "spot", "symbol": bysym(sym)})).get("list") or []
+    if not rows:
+        raise CoinNotOnGate(f"на Bybit нет пары {sym.replace('_', '/')}")
+    lot, pf = rows[0]["lotSizeFilter"], rows[0]["priceFilter"]
+    info = {"tick": D(pf["tickSize"]), "step": D(lot["basePrecision"]), "min_value": D(lot.get("minOrderAmt") or 1),
+            "min_qty": D(lot.get("minOrderQty") or 0),
+            "status": "tradable" if rows[0].get("status") == "Trading" else rows[0].get("status")}
+    _by_sym_cache[sym] = (time.time(), info)
+    return info
+
+
+async def by_accounts(asset):
+    """Монета на Bybit: (свободно на торговом счёте, в ордерах, на счёте Funding — туда могут падать депозиты)."""
+    a = asset.upper()
+    uni, fund = await asyncio.gather(
+        by_req("/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": a}),
+        by_req("/v5/asset/transfer/query-account-coins-balance", {"accountType": "FUND", "coin": a}))
+    rows = [c for x in uni.get("list") or [] for c in x.get("coin") or [] if c.get("coin") == a]
+    total, locked = (D(rows[0].get("walletBalance") or 0), D(rows[0].get("locked") or 0)) if rows else (D(0), D(0))
+    f = next((D(b.get("transferBalance") or 0) for b in fund.get("balance") or [] if b.get("coin") == a), D(0))
+    return total - locked, locked, f
+
+
+async def by_account(asset):
+    free, locked, fund = await by_accounts(asset)
+    return free + fund, locked
+
+
+async def by_place(sym, side, tif, qty, price):
+    coin = sym.split("_")[0]
+    if side == "sell":
+        free, _, fund = await by_accounts(coin)
+        if free < qty and fund > 0:  # депозит лежит на Funding — переводим на торговый счёт
+            await by_req("/v5/asset/transfer/inter-transfer", body={
+                "transferId": str(uuid.uuid4()), "coin": coin, "amount": dstr(min(fund, qty - free)),
+                "fromAccountType": "FUND", "toAccountType": "UNIFIED"})
+            await asyncio.sleep(1)
+    r = await by_req("/v5/order/create", body={
+        "category": "spot", "symbol": bysym(sym), "side": side.capitalize(), "orderType": "Limit",
+        "timeInForce": tif.upper(), "qty": dstr(qty), "price": dstr(price), "orderLinkId": "arb" + uuid.uuid4().hex[:24]})
+    return str(r["orderId"])
+
+
+BY_FINAL = {"Filled": "FILLED", "Cancelled": "CANCELED", "PartiallyFilledCanceled": "CANCELED", "Rejected": "CANCELED",
+            "Deactivated": "CANCELED"}
+
+
+async def by_order(sym, order_id):
+    p = {"category": "spot", "symbol": bysym(sym), "orderId": order_id}
+    rows = (await by_req("/v5/order/realtime", p)).get("list") or (await by_req("/v5/order/history", p)).get("list") or []
+    if not rows:
+        return {"status": "NEW", "filled": D(0), "quote": D(0), "missing": True}  # ещё не виден — спросим снова
+    o = rows[0]
+    fees = o.get("cumFeeDetail") or {}
+    fee = D(fees.get("USDT") or 0) if fees else D(o.get("cumExecFee") or 0)
+    return {"status": BY_FINAL.get(o.get("orderStatus"), "NEW"), "filled": D(o.get("cumExecQty") or 0),
+            "quote": D(o.get("cumExecValue") or 0) - (fee if o.get("side") == "Sell" else 0)}
+
+
+async def by_cancel(sym, order_id):
+    try:
+        await by_req("/v5/order/cancel", body={"category": "spot", "symbol": bysym(sym), "orderId": order_id})
+    except ExchangeError:
+        pass  # уже исполнен / снят
+
+
+async def by_networks(coin):
+    key = f"bybit:{coin.upper()}"
+    hit = _gate_nets_cache.get(key)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    rows = (await by_req("/v5/asset/coin/query-info", {"coin": coin.upper()})).get("rows") or []
+    nets = [{"chain": c["chain"], "name": c["type"], "contract": str(c["ca"] or "").strip(), "deposit_ok": c["deposit"],
+             "dep_min": c["dep_min"], "type": c["type"]} for r in rows for c in exchanges.bybit_chains(r)]
+    _gate_nets_cache[key] = (time.time(), nets)
+    return nets
+
+
+async def by_deposit_address(coin, net_entry):
+    r = await by_req("/v5/asset/deposit/query-address", {"coin": coin.upper(), "chainType": net_entry["chain"]})
+    want = {str(net_entry["chain"]).upper(), str(net_entry.get("type") or net_entry["chain"]).upper()}
+    for c in r.get("chains") or []:
+        if want & {str(c.get("chain")).upper(), str(c.get("chainType")).upper()} and _gate_addr_ok(c.get("addressDeposit")):
+            return c["addressDeposit"].strip(), (c.get("tagDeposit") or None)
+    raise ExchangeError(f"Bybit: не получил адрес депозита {coin} в сети {net_entry['chain']} — открой один раз "
+                        f"депозит {coin} в этой сети на сайте Bybit")
+
+
+async def _by_pages(path, params, rows_key):
+    out, cursor = [], None
+    for _ in range(50):
+        r = await by_req(path, dict(params, limit=50, cursor=cursor))
+        out += r.get(rows_key) or []
+        cursor = r.get("nextPageCursor")
+        if not cursor:
+            break
+    return out
+
+
+async def by_transfers(since, until):
+    t = max(since, until - 29 * 86400)
+    p = {"startTime": int(t * 1000), "endTime": int(until * 1000)}
+    out = [{"ex": "Bybit", "kind": "deposit", "asset": str(r.get("coin")).upper(), "t": float(r.get("successAt") or 0) / 1000,
+            "amount": D(str(r.get("amount") or 0))}
+           for r in await _by_pages("/v5/asset/deposit/query-record", p, "rows") if str(r.get("status")) == "3"]
+    out += [{"ex": "Bybit", "kind": "withdraw", "asset": str(r.get("coin")).upper(), "t": float(r.get("createTime") or 0) / 1000,
+             "amount": D(str(r.get("amount") or 0)), "fee": D(str(r.get("withdrawFee") or 0))}
+            for r in await _by_pages("/v5/asset/withdraw/query-record", dict(p, withdrawType=2), "rows")
+            if str(r.get("status")) not in ("CancelByUser", "Reject", "Fail")]
+    return out
+
+
+async def by_sold_since(sym, since, until=None):
+    qty, quote, t, until = D(0), D(0), since, until or time.time()
+    while t < until:
+        end = min(t + 6.9 * 86400, until)
+        for x in await _by_pages("/v5/execution/list", {"category": "spot", "symbol": bysym(sym), "startTime": int(t * 1000),
+                                                        "endTime": int(end * 1000)}, "list"):
+            if x.get("side") == "Sell" and x.get("execType") == "Trade":
+                qty += D(x["execQty"])
+                quote += D(x["execValue"]) - (D(x.get("execFee") or 0) if x.get("feeCurrency") in (None, "", "USDT") else 0)
+        t = end
+    return qty, quote
+
+
+async def by_flash_none(coin, since, until=None):
+    return D(0), D(0)  # «Конвертацию» Bybit бот не читает
+
+
+@_bybit("by_depth")
 async def gate_depth(sym):
     data = await gate_req("GET", "/spot/order_book", {"currency_pair": sym, "limit": 100}, signed=False)
     bids = [(D(p), D(q)) for p, q in (data or {}).get("bids", [])]
@@ -842,6 +1068,7 @@ async def gate_depth(sym):
 _gate_sym_cache = {}
 
 
+@_bybit("by_symbol")
 async def gate_symbol(sym):
     """Шаги цены/количества пары и минимальная сумма ордера. Пары нет — CoinNotOnGate."""
     hit = _gate_sym_cache.get(sym)
@@ -915,6 +1142,7 @@ async def _gate_balances(currency=None):
     return out
 
 
+@_bybit("by_account")
 async def _gate_account(asset):
     return (await _gate_balances(asset)).get(asset.upper(), (D(0), D(0)))
 
@@ -947,6 +1175,7 @@ async def gate_trades(sym, since, until):
                            lambda r: r.get("id"))
 
 
+@_bybit("by_sold_since")
 async def gate_sold_since(sym, since, until=None):
     """Продажи по паре на Gate с момента since (сек.) до until (по умолчанию — сейчас): (кол-во, выручка $ за
     вычетом комиссии в USDT) — по истории сделок, кто бы ни продавал: бот или ты вручную."""
@@ -962,6 +1191,7 @@ async def gate_sold_since(sym, since, until=None):
     return qty, quote
 
 
+@_bybit("by_flash_none")
 async def gate_flash_sold_since(coin, since, until=None):
     """Продажи монеты за USDT через «Конвертацию» Gate (flash swap) с момента since: (кол-во, получено USDT).
     В истории спотовых сделок их нет — продажу в приложении через «Конвертировать» иначе бот не увидит."""
@@ -1029,6 +1259,7 @@ async def deal_sales(d, since=None, until=None):
     return sold, proceeds
 
 
+@_bybit("by_place")
 async def gate_place(sym, side, tif, qty, price):
     """Лимитный ордер. tif: gtc — стоит в стакане, ioc — только по встречным ордерам."""
     data = await gate_req("POST", "/spot/orders", body={
@@ -1049,10 +1280,12 @@ def _gate_order_view(o):
     return {"status": status, "filled": filled, "quote": quote}
 
 
+@_bybit("by_order")
 async def gate_order(sym, order_id):
     return _gate_order_view(await gate_req("GET", f"/spot/orders/{order_id}", {"currency_pair": sym}))
 
 
+@_bybit("by_cancel")
 async def gate_cancel(sym, order_id):
     try:
         await gate_req("DELETE", f"/spot/orders/{order_id}", {"currency_pair": sym})
@@ -1072,6 +1305,7 @@ async def gate_wait_final(sym, order_id, timeout=15):
 _gate_nets_cache = {}
 
 
+@_bybit("by_networks")
 async def gate_networks(coin):
     """Сети монеты на Gate: [{chain, name, contract, deposit_ok}]. Монеты нет — []. Кэш 2 мин."""
     c = coin.upper()
@@ -1105,6 +1339,7 @@ def _gate_addr_ok(a):
     return len(a) >= 3 and not re.search(r"\s", a)  # не «New address is being generated…»
 
 
+@_bybit("by_deposit_address")
 async def gate_deposit_address(coin, net_entry):
     data = await gate_req("GET", "/wallet/deposit_address", {"currency": coin.upper()}) or {}
     rows = data.get("multichain_addresses") or []
@@ -2995,6 +3230,7 @@ EVM_TOKEN_GAS = 65000
 _gas_est = {}
 
 
+@only_gate
 async def est_gas_usd(net, token):
     """Сколько $ возьмёт сеть за пересылку токена с кошелька бота на Gate (кэш 5 мин.). Родная монета — 0:
     её комиссия — доли цента и вычитается из самих монет. Не узнали — прошлая оценка."""
@@ -3021,6 +3257,7 @@ async def est_gas_usd(net, token):
     return usd
 
 
+@only_gate
 async def deal_gas(d):
     """Газ за пересылку монет сделки с кошелька бота на Gate: (сумма $, строка для итога). Каждый перевод
     оценивается один раз; что не прочиталось — так и пишем, итог сделки из-за этого не задерживаем."""
@@ -3365,9 +3602,13 @@ async def explorer_check(net, *sources):
                    f"а у бота сеть {NET_TITLES[net]} (chain id {our_id})")
 
 
+@by_coin
 async def resolve_coin(coin, cfg):
     """Сети, комиссии и контракт монеты + оценка комиссии сети за пересылку на Gate (gas_usd)."""
     res = await _resolve_coin(coin, cfg)
+    dep_min = D((res.get("gate_net") or {}).get("dep_min") or 0)
+    if dep_min > 0:  # меньше минимума депозита Bybit не зачислит — считаем его минимумом вывода с HTX
+        res["htx_min_withdraw"] = max(D(res["htx_min_withdraw"]), dep_min * D("1.05"))
     return dict(res, gas_usd=await est_gas_usd(cfg.get("net"), res.get("token")))
 
 
@@ -3384,16 +3625,17 @@ async def _resolve_coin(coin, cfg):
     if not nets:
         raise CoinNotOnGate(f"монеты {coin} нет на Gate — проверь тикер (как в паре {coin}/USDT на бирже)")
     await gate_symbol(gsym(coin))  # пары к USDT нет — CoinNotOnGate
-    if cfg.get("gate_net"):
-        mx = [n for n in nets if cfg["gate_net"] in gate_net_names(n)]
+    nk = "bybit_net" if VENUE.get() == "bybit" else "gate_net"
+    if cfg.get(nk):
+        mx = [n for n in nets if cfg[nk] in gate_net_names(n)]
     else:
         mx = [n for n in nets if matches_net(net, *gate_net_names(n))]
     found = ", ".join(n["chain"] for n in nets) or "нет ни одной"
-    if not mx and not cfg.get("gate_net"):
+    if not mx and not cfg.get(nk):
         hit = await _gate_net_by_contract(coin, net, nets)
         if hit:
             mx = [hit]
-            cfg["gate_net"] = hit["chain"]  # запоминаем сопоставление
+            cfg[nk] = hit["chain"]  # запоминаем сопоставление
     if not mx:
         raise NetworkMissing(f"на Gate у {coin} нет сети {NET_TITLES[net]} (есть: {found})")
     if len(mx) > 1:
@@ -3542,6 +3784,7 @@ _tg_flood = {"until": 0.0}  # до какого времени Telegram прос
 
 async def notify(text, kb=None):
     global _notify_q
+    text = venue_text(text)
     _dl_add("msg", lambda: {"text": _html_to_text(text)[:1500]})
     if _notify_q is None:
         _notify_q = asyncio.Queue()
@@ -3578,13 +3821,13 @@ STOP_KB = InlineKeyboardMarkup(inline_keyboard=[[
 def alarm_start(text, pause_coin=None):
     """pause_coin — монета, на которую бот «забивает», если спам остановили."""
     aid = uuid.uuid4().hex[:8]
-    alarms[aid] = {"text": text, "acked": False, "pause_coin": pause_coin}
+    alarms[aid] = {"text": venue_text(text), "acked": False, "pause_coin": pause_coin}
     return aid
 
 
 def alarm_update(aid, text):
     if aid in alarms:
-        alarms[aid]["text"] = text
+        alarms[aid]["text"] = venue_text(text)
 
 
 def alarm_end(aid):
@@ -3659,13 +3902,20 @@ async def load():
         ctx.redis("GET", "arb:config"), ctx.redis("GET", "arb:deals"),
         ctx.redis("GET", "arb:rescues"), ctx.redis("GET", "arb:gate_key"), ctx.redis("GET", "arb:aptos_key"),
         ctx.redis("GET", "arb:evm_keys"), ctx.redis("GET", "arb:bingx_key"), ctx.redis("GET", "arb:relay_key"),
+        ctx.redis("GET", "arb:bybit_key"),
         return_exceptions=True)
     err = next((r for r in raw if isinstance(r, Exception)), None)
     if err is not None:
         store["err"] = str(err)[:200] or type(err).__name__
         print(f"[arb] Upstash не ответил, состояние не прочитано: {store['err']}", flush=True)
         return False
-    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx, raw_relay = raw
+    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx, raw_relay, raw_by = raw
+    try:
+        k = json.loads(raw_by) if isinstance(raw_by, str) else None
+        if k and k.get("key") and k.get("secret"):
+            exchanges.set_bybit_key(k["key"], k["secret"])
+    except Exception as e:
+        print(f"[arb] ключ Bybit из Upstash не разобран: {type(e).__name__}", flush=True)
     try:
         if isinstance(raw_relay, str) and raw_relay.strip():
             set_relay_key(raw_relay.strip())
@@ -3742,6 +3992,7 @@ def _dl_book(coin, pct, hasks, hbids, gasks, gbids, deal=""):
         print(f"[datalog] {coin}: {type(e).__name__} {e}", flush=True)
 
 
+@by_coin
 async def check_opportunity(coin, cfg):
     """Спред HTX→Gate по лучшим ценам. None, если ниже минимума."""
     sym = gsym(coin)
@@ -3906,7 +4157,7 @@ engine_state = {"last_pass": 0.0}
 
 # Ошибки ключа API: ключ удалён / истёк / нет прав / неверная подпись / IP не в белом
 # списке. Повтор не поможет — нужен новый ключ (или права/IP).
-_AUTH_MARKERS = ("api-signature-not-valid", "invalid-access-key", "login-required", "api-key-invalid",
+_AUTH_MARKERS = ("bybit не пускает ключ", "(10003)", "(10004)", "(10005)", "(10010)", "(33004)", "api-signature-not-valid", "invalid-access-key", "login-required", "api-key-invalid",
                  "(invalid_key)", "(invalid_signature)", "(missing_required_header)", "(forbidden)",
                  "(read_only)", "(ip_forbidden)", "не заданы gate_api_key")
 
@@ -3919,6 +4170,12 @@ def is_auth_error(e):
 async def notify_auth_error(e):
     """Один раз в час на биржу — вместо ошибки от каждой сделки каждые 5 минут."""
     t = str(e)
+    if "Bybit" in t:
+        await note_once("auth:Bybit", (
+            f"⛔ <b>Bybit не принимает ключ</b>: <code>{html.escape(t[:200])}</code>\nСделки с продажей на Bybit стоят, "
+            f"повторяю сам. Проверь на Bybit права ключа (спот-торговля, перевод между счетами) и IP сервера в белом "
+            f"списке; новый ключ — /arb_key bybit КЛЮЧ СЕКРЕТ. Об этом — раз в час."), every=3600)
+        return
     ex = "Gate" if "Gate" in t else "HTX" if "HTX" in t else "биржи"
     stuck = ", ".join(sorted(deals)) or "новые сделки не начинаются"
     ip = re.search(r"whitelist[^0-9]*(\d{1,3}(?:\.\d{1,3}){3})", t, re.I)
@@ -4183,6 +4440,8 @@ async def _amb_plan(coin, cfg, b):
     hbids = _without_my_bid(coin, b["hbids"])
     if not hasks or not gbids:
         return None
+    if venue_of(coin) == "bybit" and not by_ready(coin):
+        return None  # депозит на Bybit ещё не проверен — сначала маленькая сделка, заявок не ставим
     info = await htx_symbol(hpair)
     tick, step = info["tick"], info["step"]
     pct = coin_pct(cfg)
@@ -4794,6 +5053,7 @@ async def _sellers_enough(coin, cfg, opp, res):
     return False
 
 
+@by_coin
 async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     try:
         res = await resolve_coin(coin, cfg)
@@ -4997,6 +5257,10 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     d["wd_fee"] = str(res["htx_fee"])
     d["wd_min"] = str(res["htx_min_withdraw"])
     d["gas_usd"] = str(res.get("gas_usd") or 0)
+    if d["venue"] == "bybit" and not by_ready(coin):
+        d["by_test"] = True
+        await notify(f"🧪 <b>{coin}</b>: первая сделка с продажей на Bybit — покупаю не больше {BY_TEST_USD}$, чтобы проверить, "
+                     f"что Bybit зачисляет депозит с кошелька бота. Зачислит — дальше на весь баланс.")
     await _take_carry(d)
     deals[coin] = d
     await save()
@@ -5031,7 +5295,7 @@ def _add(d, k, v):
 def new_deal(coin, cfg, res):
     return {
         "v": 3, "id": uuid.uuid4().hex[:8], "coin": coin, "cfg": dict(cfg),
-        "started": time.time(), "token": res["token"], "decimals": None,
+        "started": time.time(), "token": res["token"], "decimals": None, "venue": VENUE.get() or "gate",
         "buying": True, "idle_since": None,
         # Проба: сколько ещё $ можно купить, пока первая партия не подтвердилась.
         "probe_left": str(cfg["probe"]) if cfg.get("probe") else None,
@@ -5052,6 +5316,7 @@ def deal_breakeven(d):
     return _dd(d, "cost") / _dd(d, "qty") if _dd(d, "qty") > 0 else None
 
 
+@by_deal
 async def run_deal(d):
     alarm = {"id": None}
     while True:
@@ -5121,6 +5386,7 @@ async def run_deal(d):
 HIST_SETTLE_SEC = 60  # как часто сделка, ждущая продажи, сверяется с историей Gate
 
 
+@by_deal
 async def settle_from_history(d, force=False):
     """Монеты сделки ушли с Gate мимо бота (продал вручную, вывел на другую биржу) — сверка по истории Gate.
     По балансу это видно не всегда: если монеты продали за секунды после зачисления, бот их на Gate
@@ -5310,6 +5576,8 @@ async def buy_step(d):
     budget = (free_usdt + locked + amb_locked_total()) * D("0.995")
     if d["probe_left"] is not None:
         budget = min(budget, D(d["probe_left"]))
+    if d.get("by_test"):
+        budget = min(budget, BY_TEST_USD - _dd(d, "bought_cost"))
 
     # Покупаем только по цене, при которой после комиссии вывода (размазанной на
     # всю партию: уже купленное + оставшиеся деньги) чистыми остаётся заданный %.
@@ -5330,8 +5598,9 @@ async def buy_step(d):
     if budget < 5:
         # Деньги кончились. Стоит ордер — ждём его исполнения; идёт проба — ждём,
         # пока подтвердится её вывод (тогда откроется весь баланс); иначе всё.
-        if not d["order"] and d["probe_left"] is None:
-            await _stop_buying(d, "весь баланс USDT на HTX потрачен")
+        if d.get("by_test") or (not d["order"] and d["probe_left"] is None):
+            await _stop_buying(d, "проверочная сумма для Bybit куплена" if d.get("by_test") else
+                               "весь баланс USDT на HTX потрачен")
         return
 
     # 1) Есть продавцы в пределах процента — выкупаем сразу (только чужих: свои ордера
@@ -5356,6 +5625,8 @@ async def buy_step(d):
         budget = free_usdt * D("0.995")
         if d["probe_left"] is not None:
             budget = min(budget, D(d["probe_left"]))
+        if d.get("by_test"):
+            budget = min(budget, BY_TEST_USD - _dd(d, "bought_cost"))
         # Запас на комиссии (вывод + сеть): по реальной покупке (+ уже купленное, не выведенное), но не больше,
         # чем нужно накопленной партии, — малый объём покупаем и копим (fee_reserve_pct). Цена от запаса
         # строже — пересчитываем, пока не сойдётся.
@@ -5538,6 +5809,8 @@ def _worth_withdrawing(d, gate_bid, final=False):
         return unw_c >= D(d.get("min_batch") or arb["batch_usd"])
     bid = D(str(gate_bid))
     fee_usd = D(d["wd_fee"]) * (bid if bid > 0 else unw_c / unw_q) + D(d.get("gas_usd") or 0)
+    if final and d.get("by_test"):
+        return True  # проверяем зачисление на Bybit — отправляем, даже если комиссия заметна
     if final and not is_bx(d):
         pct = d["unw_pct"] if d.get("unw_pct") is not None else d["cfg"].get("pct") or 0
         return batch_pays(unw_q, unw_c, d.get("unw_ratio"), pct, fee_usd, bid, wd_share(d["cfg"].get("net")))
@@ -5555,6 +5828,12 @@ def hold_reason(d, bid):
     why = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
            f"комиссии вывода и сети ~{fee:.2f}$ съедят твои {fmt(pct)}%")
     return why + (f"; выведу, когда накоплю ~{goal:.0f}$" if goal > unw_c else "")
+
+
+@by_coin
+async def _venue_bid(coin):
+    """Лучший покупатель там, где монету будем продавать."""
+    return (await gate_depth(gsym(coin)))[0][0][0]
 
 
 CARRY_REMIND_SEC = 2 * 3600  # напоминание о монете, которая копится на HTX
@@ -5580,8 +5859,7 @@ async def carry_reminders():
             free, frozen = await htx_balance(hcoin(coin, cfg or {}))
             if free + frozen <= 0:
                 continue  # продал или вывел сам — запись уберёт flush_carry
-            gbids, _ = await gate_depth(gsym(coin))
-            bid = gbids[0][0]
+            bid = await _venue_bid(coin)
             if cfg is None:
                 why = "монеты нет в списке автоарбитража, сам я её не выведу — верни через /arb_add или продай"
             else:
@@ -5600,7 +5878,7 @@ async def carry_reminders():
             continue  # нет связи — на следующем круге
         n["t"] = time.time()
         now = q * bid
-        await notify(f"⏰ <b>{coin}</b>: на HTX висит {fmt(q)} шт., куплено на {cost:.2f}$, на Gate сейчас "
+        await notify(f"⏰ <b>{coin}</b>: на HTX висит {fmt(q)} шт., куплено на {cost:.2f}$, на {'Bybit' if venue_of(coin) == 'bybit' else 'Gate'} сейчас "
                      f"~{now:.2f}$ ({(now / cost - 1) * 100:+.1f}%, до комиссий).\nНе вывожу: {why}.",
                      kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                          text="🔕 Не напоминать", callback_data=f"arbhush:{coin}")]]))
@@ -5635,6 +5913,7 @@ async def cb_carry_hush(callback: types.CallbackQuery):
 _carry_tried = {}
 
 
+@by_coin
 async def flush_carry(coin, cfg):
     """Накопленное на HTX выводим сами, как только партии хватает на все комиссии (batch_pays), —
     не дожидаясь следующей сделки по монете."""
@@ -6012,7 +6291,7 @@ async def transport_step(d):
                              "after": round(time.time() - waiting[0]["at"], 1)})
     await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>",
                  kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                     text="✋ Не продавать на Gate — продам сам", callback_data=f"arbmanual:{d['id']}")]]))
+                     text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
 
 
 # ---------- BingX: покупка и вывод напрямую на Gate ----------
@@ -6448,7 +6727,7 @@ async def bx_check_batches(d):
             await notify(f"🚚 <b>{coin}</b>: вывод с BingX выполнен — {fmt(b['amount'])} шт. едут на Gate"
                          + (f"\ntx: <code>{html.escape(str(rec['txId']))}</code>" if rec.get("txId") else ""),
                          kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-                             text="✋ Не продавать на Gate — продам сам", callback_data=f"arbmanual:{d['id']}")]]))
+                             text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
         elif time.time() - b["at"] > BX_WD_WARN_SEC and not b.get("warned"):
             b["warned"] = True
             await notify(f"⏳ <b>{coin}</b>: вывод с BingX висит 30 мин. (статус {st}) — продолжаю ждать.")
@@ -6502,7 +6781,7 @@ async def bx_start(coin, pct, secs=0, auto=False):
                        + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb_live on")
     cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto)}
     d = new_deal(coin, cfg, {"token": None})
-    d.update(buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
+    d.update(venue="gate", buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
     if secs:
         d["buy_pct"], d["buy_until"] = float(pct), time.time() + secs
     deals[coin] = d
@@ -6623,8 +6902,18 @@ async def sell_step(d, alarm):
     enough = lambda q, p: q > 0 and q >= info["min_qty"] and q * p >= info["min_value"]
 
     # 1) Новое зачисление — сразу по ордерам на покупку, пока держится процент.
+    if d.get("venue") == "bybit" and not d.get("credit_at") and not d.get("by_late") and d["batches"] \
+            and all(b.get("fwd_at") and time.time() - b["fwd_at"] > 3 * 3600 for b in d["batches"]):
+        d["by_late"] = True
+        await notify(f"⚠️ <b>{coin}</b>: за 3 часа после отправки Bybit не зачислил монеты. Проверь депозиты на Bybit; если их "
+                     f"там нет — напиши в поддержку Bybit, tx из сообщения «🚚». Вернуть продажу на Gate: "
+                     f"<code>/arb_sell {coin} gate</code> (для новых сделок).")
     if enough(new, breakeven) and not d.get("credit_at"):
         d["credit_at"] = time.time()
+        if d.get("venue") == "bybit" and not by_ready(coin):
+            arb.setdefault("by_ok", {})[coin.upper()] = time.time()
+            await notify(f"✅ <b>{coin}</b>: Bybit зачислил депозит с кошелька бота за "
+                         f"{(time.time() - max(b.get('fwd_at') or d['started'] for b in d['batches'])) / 60:.0f} мин. — следующие сделки на весь баланс.")
         _dl_add("fill", lambda: {"c": coin, "ev": "credit", "id": d["id"], "q": float(new),
                                  "after": round(d["credit_at"] - d["started"], 1)})
     if enough(new, breakeven):
@@ -6772,6 +7061,7 @@ UNSETTLED_CHECK_SEC = 300       # сделки без найденных про�
 UNSETTLED_GIVE_UP_SEC = 2 * 86400  # и сколько всего ждать
 
 
+@by_deal
 async def finish_deal(d, recheck=False):
     """Итог сделки. True — итог отправлен (или считать нечего). False — продаж в истории Gate пока нет:
     сделка ждёт в arb["unsettled"], история перепроверяется каждые 5 мин. (и в /arb_stats)."""
@@ -6825,6 +7115,11 @@ async def finish_deal(d, recheck=False):
                              "wd_fee": d.get("wd_fee"),
                              "batches": [{k: b.get(k) for k in ("at", "ok_at", "fwd_at", "amount", "cost", "ok")}
                                          for b in d["batches"]]})
+    if d.get("venue") == "bybit":  # для /arb_stats: продажи на Bybit в истории HTX/Gate не видны
+        log = arb.setdefault("by_sells", [])
+        log.append({"t": time.time(), "c": d["coin"], "q": str(sold), "usd": str(proceeds)})
+        del log[:-1000]
+        out_note += "\n💵 USDT от продажи лежат на Bybit — на HTX их переводишь сам."
     hist = arb.setdefault("history", [])
     hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds), "gas": str(gas)})
     del hist[:-500]
@@ -7628,6 +7923,7 @@ async def mexc_transfers(since, until):
     return out
 
 
+@_bybit("by_transfers")
 async def gate_transfers(since, until):
     """Депозиты и выводы Gate (по всем монетам) за [since, until]: Gate отдаёт окнами ≤30 дней."""
     out = []
@@ -7894,6 +8190,10 @@ async def usdt_capital():
             free, locked = await bx_balance("USDT")
             return free + locked
         jobs.append(one("BingX", bx_usdt()))
+    if exchanges.BYBIT["key"]:
+        async def by_usdt():
+            return sum(await by_accounts("USDT"))
+        jobs.append(one("Bybit", by_usdt()))
     await asyncio.gather(*jobs)
     return sum((v for _, v in parts), D(0)), parts, errs
 
@@ -8069,6 +8369,8 @@ async def cmd_stats(message: types.Message):
     assets |= {x["asset"] for x in transfers if x["asset"] not in STABLES}
     bx_buys = [b for b in arb.get("bx_buys") or [] if b["t"] >= since_all]
     assets |= {b["c"] for b in bx_buys}
+    by_sells = [b for b in arb.get("by_sells") or [] if b["t"] >= since_all]
+    assets |= {b["c"] for b in by_sells}
     assets = sorted(a for a in assets if a)
 
     step = 48 * 3600
@@ -8101,6 +8403,7 @@ async def cmd_stats(message: types.Message):
         ev = _trade_events(asset, hrows, hc, grows, mrows)
         ev += [(t, "Gate", side, q, usd, D(0)) for t, c, side, q, usd in flash or [] if c == asset]
         ev += [(b["t"], "BingX", "buy", D(b["q"]), D(b["usd"]), D(0)) for b in bx_buys if b["c"] == asset]
+        ev += [(b["t"], "Bybit", "sell", D(b["q"]), D(b["usd"]), D(0)) for b in by_sells if b["c"] == asset]
         return asset, ev
 
     async def progress():
@@ -8354,6 +8657,7 @@ async def cmd_add(message: types.Message, command: CommandObject):
     await message.answer(await add_coin(coin, cfg), parse_mode="HTML")
 
 
+@by_coin
 async def add_coin(coin, cfg):
     """Добавляет монету в автоарбитраж (или обновляет её настройки) и возвращает
     отчёт: пара на HTX, сети, контракт, адресная книга. Общая для /arb_add и
@@ -9064,6 +9368,115 @@ async def cmd_markets(message: types.Message, command: CommandObject):
         parse_mode="HTML")
 
 
+async def by_key_rights():
+    """Что умеет ключ Bybit: строки для сообщения и список того, чего не хватает для сделок."""
+    r = await by_req("/v5/user/query-api")
+    perm = r.get("permissions") or {}
+    need = {"спот-торговля (Spot trade)": "SpotTrade" in (perm.get("Spot") or []) and not int(r.get("readOnly") or 0),
+            "перевод между счетами (Wallet → Account Transfer)": "AccountTransfer" in (perm.get("Wallet") or [])}
+    free, locked, fund = await by_accounts("USDT")
+    lines = [f"Баланс Bybit: {fmt(free + locked + fund)} USDT."] + [f"{'✅' if ok else '❌'} {n}" for n, ok in need.items()]
+    if set(r.get("ips") or ["*"]) == {"*"}:
+        lines.append("⚠️ у ключа нет привязки к IP — такой ключ Bybit отключит через 3 мес.; добавь IP сервера")
+    return "\n".join(lines), [n for n, ok in need.items() if not ok]
+
+
+async def _cmd_bybit_key(message, args):
+    """/arb_key bybit КЛЮЧ СЕКРЕТ | check | off"""
+    a = args[0].lower() if len(args) == 1 else ""
+    if a == "off":
+        exchanges.set_bybit_key(None, None)
+        if ctx.redis:
+            try:
+                await ctx.redis("DEL", "arb:bybit_key")
+            except Exception:
+                pass
+        await message.answer("🗑 Ключ Bybit удалён — новые сделки продают на Gate.")
+        return
+    if a == "check" and exchanges.BYBIT["key"]:
+        try:
+            text = (await by_key_rights())[0]
+        except Exception as e:
+            text = f"❌ {html.escape(_err(e)[:250])}"
+        await message.answer("🔎 Ключ Bybit:\n" + text, parse_mode="HTML")
+        return
+    if len(args) != 2:
+        await message.answer("🔑 Bybit: " + (f"<code>{_mask(exchanges.BYBIT['key'])}</code>" if exchanges.BYBIT["key"]
+                                             else "не задан")
+                             + "\nЗадать: <code>/arb_key bybit КЛЮЧ СЕКРЕТ</code> · проверить: <code>/arb_key bybit check</code>"
+                             "\nПрава: спот-торговля и перевод между счетами; вывод не нужен.", parse_mode="HTML")
+        return
+    try:
+        await message.delete()
+        gone = "сообщение с ключом удалил"
+    except Exception:
+        gone = "⚠️ сообщение с ключом удалить не смог — удали его сам"
+    old = dict(exchanges.BYBIT)
+    exchanges.set_bybit_key(args[0], args[1])
+    try:
+        text, lack = await by_key_rights()
+    except Exception as e:
+        exchanges.set_bybit_key(old["key"], old["secret"])
+        await message.answer(f"❌ Bybit этот ключ не принял: <code>{html.escape(_err(e)[:250])}</code>\nНе сохранил ({gone}).",
+                             parse_mode="HTML")
+        return
+    if ctx.redis:
+        try:
+            await ctx.redis("SET", "arb:bybit_key", json.dumps({"key": args[0], "secret": args[1]}))
+        except Exception:
+            text += "\n⚠️ в Upstash не сохранился — после перезапуска задай снова"
+    if not lack:
+        arb.setdefault("sell_ex", {}).setdefault("WAVES", "bybit")
+        await save()
+        text += "\n🌊 WAVES теперь продаю на Bybit (первая сделка — проверочная). Другие монеты: /arb_sell МОНЕТА bybit"
+    else:
+        text += "\nДобавь ключу эти права — без них продавать на Bybit не буду."
+    await message.answer(f"Ключ Bybit <code>{_mask(args[0])}</code> сохранён; {gone}.\n{text}", parse_mode="HTML")
+
+
+@router.message(Command("arb_sell"))
+async def cmd_arb_sell(message: types.Message, command: CommandObject):
+    """/arb_sell — где продаются монеты; /arb_sell WAVES bybit | gate"""
+    if not await _guard(message):
+        return
+    args = (command.args or "").split()
+    venues = arb.setdefault("sell_ex", {})
+    if len(args) != 2 or args[1].lower() not in ("bybit", "gate"):
+        lines = [f"• <b>{c}</b> — Bybit" + ("" if by_ready(c) else " (первая сделка — проверочная)") for c, v in venues.items()
+                 if v == "bybit"]
+        await message.answer("💱 Где продавать монеты (остальные — на Gate):\n" + ("\n".join(lines) or "• все на Gate")
+                             + ("" if exchanges.BYBIT["key"] else "\n⚠️ Ключ Bybit не задан — всё продаётся на Gate (/arb_key bybit)")
+                             + "\n\n<code>/arb_sell WAVES bybit</code> · <code>/arb_sell WAVES gate</code>", parse_mode="HTML")
+        return
+    coin, where = re.sub(r"[^A-Z0-9]", "", args[0].upper()), args[1].lower()
+    note = ""
+    if where == "bybit":
+        if not exchanges.BYBIT["key"]:
+            await message.answer("Сначала ключ: /arb_key bybit КЛЮЧ СЕКРЕТ (права: спот-торговля, перевод между счетами)")
+            return
+        try:
+            await by_symbol(gsym(coin))
+            nets = await by_networks(coin)
+            cfg = arb["coins"].get(coin)
+            hit = [n for n in nets if not cfg or matches_net(cfg["net"], *gate_net_names(n))]
+            if not hit:
+                raise ExchangeError(f"на Bybit у {coin} нет сети {NET_TITLES[cfg['net']]}" if cfg else f"монеты {coin} нет на Bybit")
+            if not any(n["deposit_ok"] for n in hit):
+                note = "\n⚠️ Депозит на Bybit сейчас закрыт — пока не откроют, покупать не буду."
+        except Exception as e:
+            await message.answer(f"❌ {html.escape(_err(e)[:250])}")
+            return
+        venues[coin] = "bybit"
+        note += "" if by_ready(coin) else f"\n🧪 Первая сделка — не больше {BY_TEST_USD}$: проверю зачисление на Bybit."
+    else:
+        venues[coin] = "gate"
+    _amb_elig.clear()
+    _books.pop(coin, None)
+    await save()
+    await message.answer(f"✅ <b>{coin}</b>: новые сделки продаю на {'Bybit' if where == 'bybit' else 'Gate'}."
+                         + (" Идущая сделка закончится там, где началась." if coin in deals else "") + note, parse_mode="HTML")
+
+
 @router.message(Command("arb_pct"))
 async def cmd_pct(message: types.Message, command: CommandObject):
     """/arb_pct PEPE 3 · /arb_pct PEPE DKA 3 · /arb_pct all 3 — новый % арбитража у монет из списка."""
@@ -9587,6 +10000,9 @@ async def cmd_key(message: types.Message, command: CommandObject):
             except Exception:
                 pass
         await message.answer("🗑 Ключ BingX удалён — сети BingX в сигналах снова неизвестны.")
+        return
+    if args and args[0].lower() == "bybit":
+        await _cmd_bybit_key(message, args[1:])
         return
     if len(args) == 2 and args[0].lower() == "gate" and args[1].lower() == "off":
         set_gate_key(None, None, None)
@@ -10309,6 +10725,7 @@ BOT_COMMANDS = [
     ("server", "Сервер: до какого числа оплачен, напоминания"),
     ("arb_add", "Добавить монету: PEPE 3 bsc [проба$]"),
     ("arb_del", "Убрать монету из автоарбитража"),
+    ("arb_sell", "Где продавать монету: WAVES bybit | gate"),
     ("arb_pct", "Новый % у монет: PEPE 3 · all 3"),
     ("arb_auto", "Автоарбитраж всего рынка: on/off, порог"),
     ("arb_markets", "Сверка с медианой рынка: допуск (pct 50)"),

@@ -140,7 +140,8 @@ async def book(session, ex, pair):
 
 # ---------- сети и комиссии вывода ----------
 
-_nets_cache = {"digifinex": {"ts": 0.0, "data": {}}, "bingx": {"ts": 0.0, "data": {}, "err": None}}
+_nets_cache = {"digifinex": {"ts": 0.0, "data": {}}, "bingx": {"ts": 0.0, "data": {}, "err": None},
+               "bybit": {"ts": 0.0, "data": {}, "err": None}}
 
 # Ключ BingX только на чтение — нужен лишь для сетей, депозита/вывода и комиссий (/arb_key bingx).
 BINGX = {"key": os.environ.get("BINGX_API_KEY", "").strip(), "secret": os.environ.get("BINGX_API_SECRET", "").strip(),
@@ -184,6 +185,74 @@ class BingxError(RuntimeError):
     def __init__(self, code, msg):
         self.code = code
         super().__init__(f"BingX {code}: {str(msg)[:200]}")
+
+
+# Ключ Bybit (/arb_key bybit): сети для сигналов, адрес депозита, баланс и продажа. Вывод боту не нужен.
+BYBIT = {"key": "", "secret": ""}
+BYBIT_URL = os.environ.get("BYBIT_API_URL") or "https://api.bybit.com"
+
+
+class BybitError(RuntimeError):
+    """Bybit ответил отказом (код и текст), а не обрыв связи."""
+
+    def __init__(self, path, code, msg):
+        self.code = code
+        super().__init__(f"Bybit {path}: {str(msg)[:200]} ({code})")
+
+
+def set_bybit_key(key, secret):
+    BYBIT.update(key=(key or "").strip(), secret=(secret or "").strip())
+    _nets_cache["bybit"].update(ts=0.0, data={}, err=None)
+
+
+async def bybit_req(session, path, params=None, body=None):
+    """Запрос Bybit v5 с подписью: HMAC-SHA256(время + ключ + окно + строка запроса | тело JSON). Поле result."""
+    import json
+    if not BYBIT["key"] or not BYBIT["secret"]:
+        raise RuntimeError("ключ Bybit не задан")
+    ts, window = str(int(time.time() * 1000)), "10000"
+    qs = urllib.parse.urlencode([(k, str(v)) for k, v in (params or {}).items() if v is not None])
+    payload = json.dumps(body) if body is not None else qs
+    sign = hmac.new(BYBIT["secret"].encode(), (ts + BYBIT["key"] + window + payload).encode(), hashlib.sha256).hexdigest()
+    head = {"X-BAPI-API-KEY": BYBIT["key"], "X-BAPI-TIMESTAMP": ts, "X-BAPI-RECV-WINDOW": window,
+            "X-BAPI-SIGN": sign, "Content-Type": "application/json"}
+    url = BYBIT_URL + path + (f"?{qs}" if qs else "")
+    async with session.request("GET" if body is None else "POST", url, headers=head,
+                               data=payload if body is not None else None, timeout=TIMEOUT) as r:
+        text = await r.text()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise RuntimeError(f"Bybit {path}: HTTP {r.status}: {text[:120]}")
+    if data.get("retCode") != 0:
+        raise BybitError(path, data.get("retCode"), data.get("retMsg"))
+    return data.get("result") or {}
+
+
+def bybit_chains(row):
+    """Сети монеты из /v5/asset/coin/query-info → общий вид + то, что нужно для депозита ботом."""
+    return [{"names": [c.get("chain") or "", c.get("chainType") or ""], "withdraw": str(c.get("chainWithdraw")) == "1",
+             "deposit": str(c.get("chainDeposit")) == "1",
+             "fee": _f(c.get("withdrawFee")) if c.get("withdrawFee") not in (None, "") else None,
+             "ca": c.get("contractAddress") or None, "chain": c.get("chain") or "", "type": c.get("chainType") or "",
+             "dep_min": c.get("depositMin") or "0"} for c in row.get("chains") or []]
+
+
+async def nets_bybit(session):
+    """Сети Bybit по ключу: {МОНЕТА: [...]} или {} без ключа / при ошибке."""
+    c = _nets_cache["bybit"]
+    if not BYBIT["key"]:
+        return {}
+    if time.time() - c["ts"] > NETS_TTL or not c["data"]:
+        if time.time() - c.get("try", 0) < 120:
+            return c["data"]
+        c["try"] = time.time()
+        try:
+            rows = (await bybit_req(session, "/v5/asset/coin/query-info")).get("rows") or []
+            c.update(ts=time.time(), data={str(r.get("coin", "")).upper(): bybit_chains(r) for r in rows}, err=None)
+        except Exception as e:
+            c.update(err=str(e)[:150])
+    return c["data"]
 
 
 async def nets_bingx(session):
