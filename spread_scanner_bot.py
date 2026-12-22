@@ -1670,7 +1670,12 @@ def _send_bg(chat, text, markup):
     t.add_done_callback(_background_tasks.discard)
 
 
-MULTI_MAX_CANDIDATES = 10  # сколько связок с новыми биржами за проход догружаем стаканами
+# Связки с доп. биржами проверяем ВСЕ: закрытые (вывод/депозит) отсеиваются до загрузки стаканов, остаётся ~8,
+# максимум за 10 дней — 20 за проход. Предел — только страховка от сбоя данных; если его достигли, первыми идут
+# те, что дольше не проверялись (никто не остаётся непроверенным навсегда).
+MULTI_MAX_CANDIDATES = 60
+_multi_checked = {}      # связка → когда последний раз грузили её стаканы
+_multi_closed_log = {}   # связка → когда последний раз писали «закрыта» в данные (/arb_data) — раз в 10 мин.
 
 
 def _book_gap(q):
@@ -1692,8 +1697,18 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     gap = float(settings.get("max_book_gap_pct", 15) or 0)
     debug_stats["multi_candidates"] = debug_stats["multi_alerts"] = debug_stats["multi_median_blocked"] = 0
 
+    nets = await _multi_nets(data, htx_transfer, gate_contracts)
     pairs = set().union(*[set(data[k]) for k in new if k in data])
-    cands, seen = [], set()
+    cands, seen, dead = [], set(), []
+
+    def dead_route(pair, b, sl):
+        """Связка, по которой монету не перевести (или это разные монеты) при включённых фильтрах /tr и /ca."""
+        r = sq.find_route_any(nets(b, pair[:-4]), nets(sl, pair[:-4]))
+        if settings["check_contracts"] and r["contract"] == "mismatch":
+            return "contract", r
+        if settings["require_transferable"] and r["state"] == "closed":
+            return "closed", r
+        return None, r
     for pair in pairs:
         if pair in blacklist:
             continue
@@ -1704,15 +1719,23 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
                   and not (gap > 0 and _book_gap(d[pair]) > gap)}
         if len(quotes) < 2 or not (set(quotes) & new):
             continue
-        best = None
+        combos = []
         for b, qb in quotes.items():
             for sl, qs in quotes.items():
                 if b == sl or not ({b, sl} & new) or not ex_on("buy", b) or not ex_on("sell", sl):
                     continue
                 sp = (qs["bid"] - qb["ask"]) / qb["ask"] * 100
-                if best is None or sp > best[0]:
-                    best = (sp, b, sl)
-        if not best or best[0] < thr or (smax > 0 and best[0] > smax):
+                if sp >= thr and not (smax > 0 and sp > smax):
+                    combos.append((sp, b, sl))
+        # Лучшая связка монеты — из тех, где перевод открыт: закрытая с бо́льшим спредом не заслоняет рабочую.
+        best = None
+        for c in sorted(combos, reverse=True):
+            why, r = dead_route(pair, c[1], c[2])
+            if why is None:
+                best = c
+                break
+            dead.append((c, pair, why, r))
+        if not best:
             continue
         sp, b, sl = best
         key = f"{pair}|{b}>{sl}"
@@ -1727,9 +1750,10 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         cands.append((sp, pair, b, sl, prev))
     for k in [k for k in spread_track if "|" in k and k not in seen]:
         spread_track.pop(k, None)  # спред по связке упал ниже порога — отсчёт /ss заново
-    if not cands:
+    dead = [x for x in dead if now - _multi_closed_log.get((x[1], x[0][1], x[0][2]), 0) > 600]
+    if not cands and not dead:
         return []
-    cands.sort(reverse=True)
+    cands.sort(reverse=True, key=lambda c: c[0])
     names_ = {"htx": "HTX", "gate": "Gate", **exchanges.TITLES}
     log = {}  # (pair, b, sl) → запись для данных (/arb_data): связка доп. бирж и чем кончилась
 
@@ -1739,12 +1763,22 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
                                    "bp": qb["ask"], "spp": qs["bid"], "thr": thr, "usd": None, "avg": None, "net": None,
                                    "fee": None, "route": None, "ca": None, "wu": None, "hv": round(qb["vol"]),
                                    "gv": round(qs["vol"]), "first": None, "out": out, "auto": None}, **kw)
-    for sp, pair, b, sl, _ in cands[MULTI_MAX_CANDIDATES:]:
-        _log(pair, b, sl, sp, "top")  # не вошла в число связок, по которым за проход грузим стаканы
-    cands = cands[:MULTI_MAX_CANDIDATES]
+    for (sp, b, sl), pair, why, r in dead:
+        _log(pair, b, sl, sp, why, route=r.get("state"), ca=r.get("contract"))
+        _multi_closed_log[(pair, b, sl)] = now
+    if len(cands) > MULTI_MAX_CANDIDATES:
+        cands.sort(key=lambda c: (_multi_checked.get(c[1:4], 0), -c[0]))
+        for sp, pair, b, sl, _ in cands[MULTI_MAX_CANDIDATES:]:
+            _log(pair, b, sl, sp, "top")  # не вошла в число связок, по которым за проход грузим стаканы
+        cands = sorted(cands[:MULTI_MAX_CANDIDATES], reverse=True, key=lambda c: c[0])
+    for c in cands:
+        _multi_checked[c[1:4]] = now
+    for memo in (_multi_checked, _multi_closed_log):
+        for k in [k for k, t in memo.items() if now - t > 3600]:
+            memo.pop(k)
     debug_stats["multi_candidates"] = len(cands)
     try:
-        return await _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, gate_contracts, now)
+        return await _multi_finish(cands, data, names, fees, thr, _log, log, nets, now)
     finally:
         try:
             for row in log.values():
@@ -1753,9 +1787,8 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             print(f"[datalog] сигналы доп. бирж: {type(e).__name__} {e}", flush=True)
 
 
-async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, gate_contracts, now):
-    """Стаканы, сети, чистый спред, халяль, медиана и текст сигнала по связкам с доп. биржами."""
-
+async def _multi_nets(data, htx_transfer, gate_contracts):
+    """Функция (биржа, монета) → сети монеты с вводом/выводом в общем виде (None — биржа не отдаёт). Из кэшей."""
     dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
     bxn = await exchanges.nets_bingx(http_session) if "bingx" in data else {}
 
@@ -1769,6 +1802,11 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, htx_transfer, 
         if ex == "bingx":
             return bxn.get(coin) or None  # только с ключом /arb_key bingx
         return None  # Bybit без ключа сети не отдаёт
+    return nets
+
+
+async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
+    """Стаканы, чистый спред, халяль, медиана и текст сигнала по связкам с доп. биржами."""
 
     async def get_book(ex, pair):
         if ex == "htx":
