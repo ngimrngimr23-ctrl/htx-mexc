@@ -7061,6 +7061,11 @@ UNSETTLED_CHECK_SEC = 300       # сделки без найденных про�
 UNSETTLED_GIVE_UP_SEC = 2 * 86400  # и сколько всего ждать
 
 
+def _px(usd, qty):
+    """Средняя цена: 5 значащих цифр без экспоненты (у NFT цена 0.00000015771)."""
+    return dstr(D(f"{D(usd) / D(qty):.4e}")) if D(qty) > 0 else "?"
+
+
 @by_deal
 async def finish_deal(d, recheck=False):
     """Итог сделки. True — итог отправлен (или считать нечего). False — продаж в истории Gate пока нет:
@@ -7120,15 +7125,16 @@ async def finish_deal(d, recheck=False):
         log.append({"t": time.time(), "c": d["coin"], "q": str(sold), "usd": str(proceeds)})
         del log[:-1000]
         out_note += "\n💵 USDT от продажи лежат на Bybit — на HTX их переводишь сам."
+    bought = sum(D(b.get("bought", b["qty"])) for b in d["batches"] if b["ok"])
     hist = arb.setdefault("history", [])
     hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds), "gas": str(gas)})
     del hist[:-500]
     await notify(
         f"🏁 <b>{d['coin']}</b>: сделка завершена.\n"
-        f"Куплено на {buy_ex_title(d)}: {fmt(sum(D(b.get('bought', b['qty'])) for b in d['batches'] if b['ok']))} шт. "
-        f"за {fmt(full_cost)}$\n"
+        f"Куплено на {buy_ex_title(d)}: {fmt(bought)} шт. "
+        f"за {fmt(full_cost)}$ (по {_px(full_cost, bought)})\n"
         f"Выведено с {buy_ex_title(d)} (после комиссий): {fmt(d['qty'])} шт., дошло до Gate: {fmt(d['forwarded'])} шт.\n"
-        f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$\n{gas_line}"
+        f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$ (по {_px(proceeds, sold)})\n{gas_line}"
         f"Итог: <b>{pnl:+.2f}$</b> ({(pnl / cost * 100 if cost else 0):+.2f}%)" + out_note
         + ("\n<i>Итог найден при повторной проверке истории Gate.</i>" if recheck else ""))
     return True
