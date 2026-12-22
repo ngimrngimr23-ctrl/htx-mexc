@@ -247,6 +247,7 @@ arb = {
     "live_gap_pct": 15.0,
     "band_pct": 15.0,
     "amb_wd_share": 15.0,
+    "wd_share_trx": 25.0,   # то же для сети Tron: комиссия сети там дорогая (/arb_set fastwdtrx 25)
     "ambush": {},
     # Отказ «дорого только на Gate» с кнопкой ⚡: реальный спред чистыми от стольких % — сообщение как
     # сигнал (пауза /cd), ниже — раз в сутки. /arb_set forcemin 0.9
@@ -2970,6 +2971,39 @@ async def tx_gas(net, token, tx):
     return NATIVE_COIN[net], D(wei) / D(10) ** 18
 
 
+# Комиссия сети за перевод токена, пока своего перевода этой монеты ещё не было (дальше — по факту прошлого).
+GAS_DEFAULT = {"trx": D("6.5"), "sol": D("0.0021"), "sui": D("0.004")}
+GAS_KNOWN = {"trx:TFczxzPhnThNSqr5by8tvxsdCFRRz6cPNq": D("2.9309")}  # NFT: перевод 22.12
+EVM_TOKEN_GAS = 65000
+_gas_est = {}
+
+
+async def est_gas_usd(net, token):
+    """Сколько $ возьмёт сеть за пересылку токена с кошелька бота на Gate (кэш 5 мин.). Родная монета — 0:
+    её комиссия — доли цента и вычитается из самих монет. Не узнали — прошлая оценка."""
+    if not token or not net:
+        return D(0)
+    key = f"{net}:{token}"
+    hit = _gas_est.get(key)
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    usd = hit[1] if hit else D(0)
+    try:
+        if token == THETA_TOKEN:
+            cur, q = "TFUEL", D(THETA_FEE_WEI) / D(10) ** 18
+        elif net in GAS_DEFAULT:
+            cur = NATIVE_COIN[net]
+            q = D((arb.get("gas_seen") or {}).get(key) or GAS_KNOWN.get(key) or GAS_DEFAULT[net])
+        else:
+            cur = NATIVE_COIN[net]
+            q = D(int(await rpc(net, "eth_gasPrice", []), 16) * EVM_TOKEN_GAS) / D(10) ** 18
+        usd = q * (await gate_depth(gsym(cur)))[0][0][0]
+    except Exception as e:
+        print(f"[arb] оценка комиссии сети {key}: {_err(e)[:120]}", flush=True)
+    _gas_est[key] = (time.time(), usd)
+    return usd
+
+
 async def deal_gas(d):
     """Газ за пересылку монет сделки с кошелька бота на Gate: (сумма $, строка для итога). Каждый перевод
     оценивается один раз; что не прочиталось — так и пишем, итог сделки из-за этого не задерживаем."""
@@ -2985,6 +3019,8 @@ async def deal_gas(d):
                 unknown += 1
                 continue
             g.update(cur=cur, q=str(q), usd=str(q * price))
+            if q > 0 and g["net"] in GAS_DEFAULT:
+                arb.setdefault("gas_seen", {})[f"{g['net']}:{g['token']}"] = str(q)  # для расчёта следующих покупок
             if q > 0:  # для /arb_stats: в истории бирж этого расхода нет
                 log = arb.setdefault("gas_log", [])
                 log.append({"t": time.time(), "c": d["coin"], "usd": g["usd"]})
@@ -3313,6 +3349,12 @@ async def explorer_check(net, *sources):
 
 
 async def resolve_coin(coin, cfg):
+    """Сети, комиссии и контракт монеты + оценка комиссии сети за пересылку на Gate (gas_usd)."""
+    res = await _resolve_coin(coin, cfg)
+    return dict(res, gas_usd=await est_gas_usd(cfg.get("net"), res.get("token")))
+
+
+async def _resolve_coin(coin, cfg):
     """Находит монету и её сеть на обеих биржах и сверяет контракт.
     Тикер на HTX бот находит сам: если под тем же тикером на HTX другая монета
     (другой контракт или нет нужной сети), ищет её по контракту / по сети и
@@ -4133,7 +4175,7 @@ async def _amb_plan(coin, cfg, b):
     gap = (best_ask - best_bid) / best_bid * 100 if best_bid > 0 else D(10) ** 6
     live = gap < D(str(arb.get("live_gap_pct", 15)))
     res = await _amb_res(coin, cfg)
-    wd_fee = res["htx_fee"] if res else None
+    wd_fee = full_fee(res["htx_fee"], res.get("gas_usd"), gate_bid) if res else None  # вывод + сеть
     cap = band_cap(hpair)
     usd = D(str(arb.get("amb_small_usd", 45)))
     ref = gate_bid
@@ -4162,7 +4204,7 @@ async def _amb_plan(coin, cfg, b):
         tradable, _, _ = _sellers_tradable(hasks, gate_bid * _ref_ratio(cfg), pct, gbids, exact_cap(hpair),
                                            info["min_value"], need_q, D(carry["qty"]) if carry else D(0),
                                            fee=wd_fee, carry_cost=D(carry["cost"]) if carry else D(0),
-                                           bank=await _bank())
+                                           bank=await _bank(), accum=not cfg.get("probe"), share=wd_share(cfg.get("net")))
         if tradable:
             return None
     qty = clamp_qty(info, round_down(usd / price, step), price)  # больше лимита HTX на ордер не поставить
@@ -4210,8 +4252,13 @@ async def _amb_account(coin, o, filled, cash):
     if o.get("kind") == "live":
         arb.setdefault("amb_active", {})[coin] = time.time()  # по живой монете идут исполнения — ей деньги первой
     c = arb.setdefault("carry", {}).setdefault(coin, {"qty": "0", "cost": "0"})
-    c["qty"], c["cost"] = str(D(c["qty"]) + dq), str(D(c["cost"]) + dc)
     gb = (_books.get(coin) or {}).get("gbids")
+    if gb and dc > 0:
+        c["ratio"] = _mix(c.get("ratio"), D(c["cost"]), str(gb[0][0] * dq / dc), dc)
+    if coin in arb["coins"]:
+        p_ = float(coin_pct(arb["coins"][coin]))
+        c["pct"] = p_ if c.get("pct") is None else min(c["pct"], p_)
+    c["qty"], c["cost"] = str(D(c["qty"]) + dq), str(D(c["cost"]) + dc)
     spread = float((gb[0][0] * dq / dc - 1) * 100) if gb and dc > 0 else None
     _dl_add("fill", lambda: {"c": coin, "ev": "amb_fill", "kind": o["kind"], "q": float(dq), "usd": float(dc),
                              "price": float(dc / dq), "spread": spread})
@@ -4223,7 +4270,7 @@ async def _amb_account(coin, o, filled, cash):
             o["fast_wd"] = True  # комиссия вывода мала против прибыли — выводим сразу, не дожидаясь конца заявки
         elif why:
             await note_once(f"ambhold:{coin}", f"⏸ <b>{coin}</b>: купленное заявкой пока не вывожу — {why}. "
-                                               f"Выведу, как только условие выполнится или заявка закроется.",
+                                               f"Коплю на HTX: выведу, как только накопится на выгодный вывод.",
                             every=3600)
 
 
@@ -4256,13 +4303,16 @@ async def _amb_wd_now(coin, c, gbids):
         left -= take
         if left <= 0:
             break
-    profit = proceeds * (1 - AMB_TRADE_FEE) - cost
+    gas = D(res.get("gas_usd") or 0)
+    profit = proceeds * (1 - AMB_TRADE_FEE) - cost - gas
     if profit <= 0:
         return False, ""  # по нынешнему стакану Gate прибыли нет — ждём
-    fee_usd = fee * D(gbids[0][0])
-    share = D(str(arb.get("amb_wd_share", 15)))
-    if fee_usd > profit * share / 100:
-        return False, (f"комиссия вывода ~{fmt(fee_usd)}$ больше {fmt(share)}% прибыли (~{fmt(profit)}$ "
+    fee_usd = fee * D(gbids[0][0]) + gas
+    share = wd_share((arb["coins"].get(coin) or {}).get("net"))
+    pct = c["pct"] if c.get("pct") is not None else (arb["coins"].get(coin) or {}).get("pct") or 10 ** 6
+    keeps_pct = left <= 0 and (proceeds - gas - cost) / cost * 100 >= D(str(pct))  # процент монеты после комиссий
+    if fee_usd > profit * share / 100 and not keeps_pct:
+        return False, (f"комиссии вывода и сети ~{fmt(fee_usd)}$ больше {fmt(share)}% прибыли (~{fmt(profit)}$ "
                        f"после торговых комиссий)")
     return True, ""
 
@@ -4599,26 +4649,28 @@ async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
 
 
 def _sellers_tradable(asks, ref_bid, base_pct, gbids, cap, min_value, need_qty, have_q=D(0),
-                      fee=None, carry_cost=D(0), bank=D(10) ** 9):
+                      fee=None, carry_cost=D(0), bank=D(10) ** 9, accum=True, share=D(15)):
     """Хватает ли продавцов HTX на настоящую покупку — РОВНО по правилам покупки в сделке (buy_step):
-    цена с процентом монеты И комиссией вывода, размазанной на реальную покупку (+ отложенное), не больше
-    денег; не меньше минимальной суммы ордера HTX и одного вывода (минимум + комиссия). Общая проверка для
+    цена с процентом монеты И запасом на комиссии (fee_reserve_pct: малое копим), не больше денег; не меньше
+    минимальной суммы ордера HTX; до минимума вывода можно докопить (accum). fee — все комиссии. Общая проверка для
     старта сделки и для заявки: что сделка считает «мало продавцов», то заявка — «продавцов нет» и ставится.
     Иначе сделка стартует, минуту ничего не находит, тихо кончается и стартует снова (PRO, DKA)."""
     if cap is not None:
         asks = [(p_, q_) for p_, q_ in asks if p_ <= cap]  # выше потолка HTX купить не даст
     cap_pct, qty, cost = D(base_pct), D(0), D(0)
+    limit = accum_limit(carry_cost + bank, asks, gbids, base_pct) if accum else D(0)
     for _ in range(5):
         maxp = ref_bid / (1 + cap_pct / 100)
         qty, cost, _ = plan_buy(asks, maxp, bank, gbids if arb.get("book_depth", True) else None, cap_pct)
-        need_pct = D(base_pct) + (fee_extra_pct(D(fee), gbids[0][0], carry_cost + cost)
+        need_pct = D(base_pct) + (fee_reserve_pct(D(fee), gbids[0][0], carry_cost + cost, base_pct, limit, share)
                                   if fee and carry_cost + cost > 0 else D(0))
         if need_pct <= cap_pct + D("0.0001"):
             break
         cap_pct = need_pct
     else:
         qty, cost = D(0), D(0)
-    return (cost > 0 and cost >= min_value and have_q + qty * D("0.997") >= need_qty), qty, cost
+    enough = have_q + qty * D("0.997") >= need_qty or need_qty * gbids[0][0] <= limit  # до минимума вывода докопим
+    return (cost > 0 and cost >= min_value and enough), qty, cost
 
 
 _opp_since = {}  # монета → с какого момента у неё непрерывно есть спред (для «держится N сек», как /ss у сигналов)
@@ -4644,7 +4696,7 @@ async def _refusal_note(key, coin, opp, res, ref, text):
             free = (await htx_balance("usdt"))[0] + amb_locked_total()
             carry = arb.get("carry", {}).get(coin)
             have = free * D("0.995") + (D(carry["cost"]) if carry else 0)
-            net = real - fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
+            net = real - fee_extra_pct(full_fee(res["htx_fee"], res.get("gas_usd"), opp["gate_bid"]), opp["gate_bid"], have)
             ratio = min(D(str(ref)) / D(str(opp["gate_bid"])), D(1))
             kb = _force_kb(coin, net, ratio)
             if net >= D(str(arb.get("force_note_min_pct", FORCE_NOTE_MIN_PCT))):
@@ -4706,12 +4758,14 @@ async def _sellers_enough(coin, cfg, opp, res):
         bank = min(bank, D(str(cfg["probe"])))  # проба купит не больше суммы пробы
     ok, qty, cost = _sellers_tradable(opp["asks"], D(str(opp["gate_bid"])) * _ref_ratio(cfg), coin_pct(cfg),
                                       opp["bids"], exact_cap(hsym(coin, cfg)), min_value, need, have_q,
-                                      fee=res.get("htx_fee"), carry_cost=D(carry["cost"]) if carry else D(0),
-                                      bank=bank)
+                                      fee=full_fee(res.get("htx_fee"), res.get("gas_usd"), opp["gate_bid"]),
+                                      carry_cost=D(carry["cost"]) if carry else D(0),
+                                      bank=bank, accum=not cfg.get("probe"), share=wd_share(cfg.get("net")))
     if ok:
         return True
-    why_not[coin] = (time.time(), f"продавцов по нужной цене мало: {fmt(qty)} шт. на {fmt(cost)}$, а вывести с HTX "
-                                  f"можно от {fmt(need)} шт. (минимум + комиссия) — не начинаю")
+    why_not[coin] = (time.time(), f"продавцов по цене с твоим % после всех комиссий мало: {fmt(qty)} шт. на "
+                                  f"{fmt(cost)}$ (ордер HTX — от {fmt(min_value)}$, вывод — от {fmt(need)} шт.) — "
+                                  f"не начинаю")
     return False
 
 
@@ -4852,7 +4906,8 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
 
     # Комиссия вывода фиксированная: даже если выкупить на весь баланс, заданный %
     # должен остаться ЧИСТЫМИ, после комиссии вывода. Иначе покупать нет смысла.
-    fee_usd = res["htx_fee"] * opp["gate_bid"]
+    fees_q = full_fee(res["htx_fee"], res.get("gas_usd"), opp["gate_bid"])  # вывод с HTX + сеть до Gate
+    fee_usd = fees_q * D(str(opp["gate_bid"]))
     try:
         usdt_free = (await htx_balance("usdt"))[0]
     except Exception:
@@ -4868,12 +4923,12 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                               f"{fmt(usdt_free)} USDT (деньги в другой сделке или ждут пополнения) — "
                                               f"пропускаю.", every=DAILY)
         return False
-    extra = fee_extra_pct(res["htx_fee"], opp["gate_bid"], have)
+    extra = fee_extra_pct(fees_q, opp["gate_bid"], have)
     pct_eff = coin_pct(cfg)
     forced = pct_eff != D(str(cfg["pct"]))
     if D(str(opp["spread"])) < pct_eff + extra:
         if not check_only:
-            await note_once(f"fee:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но комиссия вывода с HTX "
+            await note_once(f"fee:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но комиссии (вывод с HTX и сеть) "
                                            f"~{fmt(fee_usd)}$ даже на весь баланс {fmt(have)}$ съест {extra:.2f}% — "
                                            f"чистыми меньше {cfg['pct']}%. Не покупаю.", every=DAILY,
                             kb=_force_kb(coin, D(str(opp["spread"])) - extra))
@@ -4916,6 +4971,7 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         c_.pop("force_ratio", None)
     d["wd_fee"] = str(res["htx_fee"])
     d["wd_min"] = str(res["htx_min_withdraw"])
+    d["gas_usd"] = str(res.get("gas_usd") or 0)
     await _take_carry(d)
     deals[coin] = d
     await save()
@@ -5235,8 +5291,9 @@ async def buy_step(d):
     # buy_pct — процент докупки по «⚡» в уже идущую сделку (цель продажи остаётся от cfg["pct"]).
     buy_pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(cfg["pct"])
     pct = buy_pct
-    if d.get("wd_fee") is not None:
-        pct += fee_extra_pct(D(d["wd_fee"]), gbids[0][0], _dd(d, "unw_cost") + budget)
+    fees_q = full_fee(d["wd_fee"], d.get("gas_usd"), gbids[0][0]) if d.get("wd_fee") is not None else None
+    if fees_q is not None:
+        pct += fee_extra_pct(fees_q, gbids[0][0], _dd(d, "unw_cost") + budget)
     max_price = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + pct / 100), tick)
 
     # Партия набралась и вывод окупается — выводим, покупка продолжается.
@@ -5274,11 +5331,12 @@ async def buy_step(d):
         budget = free_usdt * D("0.995")
         if d["probe_left"] is not None:
             budget = min(budget, D(d["probe_left"]))
-        # Покупаем только объём, который выгодно сразу вывести: комиссию вывода
-        # раскладываем на РЕАЛЬНУЮ покупку (+ уже купленное, не выведенное), а не на
-        # весь баланс; цена от этого строже — пересчитываем, пока не сойдётся.
+        # Запас на комиссии (вывод + сеть): по реальной покупке (+ уже купленное, не выведенное), но не больше,
+        # чем нужно накопленной партии, — малый объём покупаем и копим (fee_reserve_pct). Цена от запаса
+        # строже — пересчитываем, пока не сойдётся.
         base_pct, unw_c = buy_pct, _dd(d, "unw_cost")  # у докупки по «⚡» — её процент, не процент из списка
         wd_fee = D(d["wd_fee"]) if d.get("wd_fee") is not None else None
+        limit = accum_limit(unw_c + budget, hasks, gbids, base_pct) if d["probe_left"] is None else D(0)
         cap_pct = base_pct
         for _ in range(5):
             cap = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + cap_pct / 100), tick)
@@ -5286,8 +5344,8 @@ async def buy_step(d):
                 qty, cost, last = plan_buy(hasks, cap, budget, gbids, cap_pct)
             else:
                 qty, cost, last = plan_buy(hasks, cap, budget)
-            need_pct = base_pct + (fee_extra_pct(wd_fee, gbids[0][0], unw_c + cost)
-                                   if wd_fee is not None and unw_c + cost > 0 else D(0))
+            need_pct = base_pct + (fee_reserve_pct(fees_q, gbids[0][0], unw_c + cost, base_pct, limit, wd_share(cfg["net"]))
+                                   if fees_q is not None and unw_c + cost > 0 else D(0))
             if need_pct <= cap_pct + D("0.0001"):
                 break
             cap_pct = need_pct
@@ -5295,10 +5353,11 @@ async def buy_step(d):
             qty = D(0)
         # Вывести можно не меньше минимума HTX (плюс комиссия сверху); торговая
         # комиссия монетами съест ~0.2% — берём с запасом.
+        # До минимума можно докопить, если он не больше предела накопления.
         wd_min = D(d.get("wd_min") or 0) + (wd_fee or D(0))
-        if qty <= 0 or cost <= 0 or (_dd(d, "unw_qty") + qty * D("0.997")) < wd_min:
-            # Объём у продавцов по цене, дающей твой % ПОСЛЕ комиссии вывода, слишком мал
-            # (или меньше минимума вывода HTX) — не покупаем, ждём.
+        if qty <= 0 or cost <= 0 or ((_dd(d, "unw_qty") + qty * D("0.997")) < wd_min
+                                     and wd_min * gbids[0][0] > limit):
+            # Продавцов по цене, дающей твой % после всех комиссий, нет — не покупаем, ждём.
             await _idle(d, "продавцов по цене, выгодной с учётом комиссии вывода, нет")
             return
         price = min(cap, round_up(last, tick)) if (last is not None and arb.get("book_depth", True)) else cap
@@ -5321,6 +5380,7 @@ async def buy_step(d):
             st = await htx_wait_final(d["ioc"])
             d["ioc"] = None
             if st["filled"] > 0:
+                _note_buy(d, st["filled"], st["cash"], gbids[0][0], buy_pct)
                 _add(d, "unw_qty", st["filled"])
                 _add(d, "unw_cost", st["cash"])
                 _add(d, "bought_qty", st["filled"])
@@ -5365,6 +5425,69 @@ async def _idle(d, why):
         await _stop_buying(d, why)
 
 
+# Накопление. Комиссии партии (вывод с HTX + сеть за пересылку на Gate) фиксированные: малую партию они съедают,
+# большую — почти нет. Поэтому покупаем и понемногу, по цене с запасом на комиссии НАКОПЛЕННОЙ партии, держим на
+# HTX (carry) и выводим, когда после всех комиссий у партии остаётся процент монеты.
+
+def wd_share(net):
+    """Какую долю прибыли (%) могут взять комиссии вывода и сети, чтобы партию выводить; у Tron — своя."""
+    v = arb.get("wd_share_trx", 25) if net == "trx" else arb.get("amb_wd_share", 15)
+    return min(max(D(str(v)), D(0)), D(90))
+
+
+def full_fee(fee_q, gas_usd, bid):
+    """Все фиксированные комиссии партии в монетах: вывод с HTX + сеть за пересылку на Gate."""
+    return D(fee_q or 0) + (D(gas_usd or 0) / D(bid) if D(bid) > 0 else D(0))
+
+
+def accum_limit(bank, asks, gbids, pct):
+    """До скольких $ можно копить монету: не больше половины денег и не больше, чем Gate сейчас купит с процентом."""
+    if not asks or not gbids:
+        return D(0)
+    return min(D(bank) / 2, _gate_absorb_usd(gbids, asks[0][0], D(pct)))
+
+
+def fee_reserve_pct(fee_q, bid, batch_cost, base_pct, limit, share):
+    """Запас в цене на комиссии: по самой партии, но не больше, чем нужно накопленной партии — той, у которой
+    комиссии ≤ share % прибыли (если до неё не накопить — партии размером limit)."""
+    own = fee_extra_pct(D(fee_q), bid, batch_cost)
+    if limit <= 0:
+        return own
+    return min(own, max(D(base_pct) * share / (100 - share), fee_extra_pct(D(fee_q), bid, limit)))
+
+
+def batch_pays(qty, cost, ratio, pct, fees_usd, bid, share):
+    """Партии хватает на комиссии: чистыми остаётся процент монеты или комиссии ≤ share % прибыли.
+    ratio — стоимость на Gate к закупке на момент покупки: упала цена позже — достаточную партию не держим."""
+    if cost <= 0:
+        return False
+    r = max(D(ratio or 0), D(qty) * D(bid) / cost)
+    left = (r - 1) * cost - fees_usd
+    return (left / cost * 100 >= D(str(pct)) - D("0.05")
+            or (left > 0 and fees_usd <= left * share / 100))
+
+
+def _mix(r0, c0, r1, c1):
+    """Средняя наценка двух партий (по закупке); у одной неизвестна — берём известную."""
+    if not r0 or c0 <= 0:
+        return r1
+    if not r1 or c1 <= 0:
+        return r0
+    return str((D(r0) * c0 + D(r1) * c1) / (c0 + c1))
+
+
+def _note_buy(d, qty, cost, bid, pct):
+    """Запоминает наценку и процент купленного (вызывать ДО прибавления к unw_*)."""
+    c0 = _dd(d, "unw_cost")
+    if cost > 0:
+        d["unw_ratio"] = _mix(d.get("unw_ratio"), c0, str(D(qty) * D(bid) / cost), cost)
+        d["unw_pct"] = float(pct) if c0 <= 0 or d.get("unw_pct") is None else min(d["unw_pct"], float(pct))
+
+
+def _carry_rec(d):
+    return {"qty": d["unw_qty"], "cost": d["unw_cost"], "ratio": d.get("unw_ratio"), "pct": d.get("unw_pct")}
+
+
 FEE_NEGLIGIBLE_PCT = D("0.1")  # пока покупка идёт: вывод частями, только если комиссия ≤ 0.1% партии
 FEE_SANE_PCT = D("10")          # после покупки: выводим всё, если комиссия не съедает > 10% партии
 
@@ -5374,8 +5497,8 @@ def _worth_withdrawing(d, gate_bid, final=False):
     условия по % нет — монеты выводим, чтобы продать по той выгоде, что есть:
       * пока покупка идёт (final=False) — частями, только если комиссия мизерная (иначе
         платили бы её за каждую мелкую партию, а покупка рассчитана на один вывод);
-      * покупка закончилась (final=True) — всё разом, если комиссия не абсурдная
-        (≤ FEE_SANE_PCT партии; на HTX остаётся только совсем мелочь)."""
+      * покупка закончилась (final=True) — всё разом, если партии хватает на комиссии (batch_pays);
+        иначе копим на HTX. BingX (копить там негде) — если комиссия ≤ FEE_SANE_PCT партии."""
     unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
     # Пока покупка идёт — частями от batch_usd; после покупки — любой объём, который
     # HTX даст вывести (выгодность с комиссией уже проверена при покупке).
@@ -5386,7 +5509,10 @@ def _worth_withdrawing(d, gate_bid, final=False):
     if d.get("wd_fee") is None:  # сделка из старой версии
         return unw_c >= D(d.get("min_batch") or arb["batch_usd"])
     bid = D(str(gate_bid))
-    fee_usd = D(d["wd_fee"]) * (bid if bid > 0 else unw_c / unw_q)
+    fee_usd = D(d["wd_fee"]) * (bid if bid > 0 else unw_c / unw_q) + D(d.get("gas_usd") or 0)
+    if final and not is_bx(d):
+        pct = d["unw_pct"] if d.get("unw_pct") is not None else d["cfg"].get("pct") or 0
+        return batch_pays(unw_q, unw_c, d.get("unw_ratio"), pct, fee_usd, bid, wd_share(d["cfg"].get("net")))
     limit = FEE_SANE_PCT if final else FEE_NEGLIGIBLE_PCT
     return fee_usd <= unw_c * limit / 100
 
@@ -5395,8 +5521,8 @@ _carry_tried = {}
 
 
 async def flush_carry(coin, cfg):
-    """Отложенные на HTX монеты выводим сами, как только вывод имеет смысл (комиссия
-    не съедает больше FEE_SANE_PCT), — не дожидаясь следующей сделки по монете."""
+    """Накопленное на HTX выводим сами, как только партии хватает на все комиссии (batch_pays), —
+    не дожидаясь следующей сделки по монете."""
     if time.time() - _carry_tried.get(coin, 0) < 300 or arb["dry_run"]:
         return
     _carry_tried[coin] = time.time()
@@ -5417,15 +5543,16 @@ async def flush_carry(coin, cfg):
         d = new_deal(coin, cfg, res)
         d["wd_fee"] = str(res["htx_fee"])
         d["wd_min"] = str(res["htx_min_withdraw"])
+        d["gas_usd"] = str(res.get("gas_usd") or 0)
         d["buying"] = False
         await _take_carry(d)
         bid = gbids[0][0]
         if not _worth_withdrawing(d, bid, final=True):
             # комиссия всё ещё заметна — кладём обратно и ждём следующей сделки
             if _dd(d, "unw_qty") > 0:
-                arb.setdefault("carry", {})[coin] = {"qty": d["unw_qty"], "cost": d["unw_cost"]}
+                arb.setdefault("carry", {})[coin] = _carry_rec(d)
             return
-        await notify(f"📦 <b>{coin}</b>: вывожу отложенные на HTX {fmt(_dd(d, 'unw_qty'))} шт. "
+        await notify(f"📦 <b>{coin}</b>: вывожу накопленное на HTX {fmt(_dd(d, 'unw_qty'))} шт. "
                      f"(куплено на {fmt(_dd(d, 'unw_cost'))}$).")
         deals[coin] = d
         try:
@@ -5436,13 +5563,13 @@ async def flush_carry(coin, cfg):
                 spawn(run_deal(d))  # вывод подан / ждёт подтверждения депозита — цикл сделки доведёт
             else:
                 if _dd(d, "unw_qty") > 0:
-                    arb.setdefault("carry", {})[coin] = {"qty": d["unw_qty"], "cost": d["unw_cost"]}
+                    arb.setdefault("carry", {})[coin] = _carry_rec(d)
                 deals.pop(coin, None)
             await save()
             raise
         if _dd(d, "unw_qty") > 0 and not d["batches"] and not d.get("wd_retry_at"):
             # HTX не принял (меньше минимума вывода и т.п.) — монеты остаются отложенными
-            arb.setdefault("carry", {})[coin] = {"qty": d["unw_qty"], "cost": d["unw_cost"]}
+            arb.setdefault("carry", {})[coin] = _carry_rec(d)
             deals.pop(coin, None)
             await save()
             return
@@ -5468,6 +5595,7 @@ async def _take_carry(d):
     if free < q:
         cost, q = (cost * free / q if q > 0 else D(0)), free
     if q > 0:
+        d["unw_ratio"], d["unw_pct"] = c.get("ratio"), c.get("pct")
         _add(d, "unw_qty", q)
         _add(d, "unw_cost", cost)
 
@@ -5501,29 +5629,38 @@ async def _stop_buying(d, why):
             await withdraw_batch(d)
             if _dd(d, "unw_qty") > 0 and len(d["batches"]) == n_before and not d.get("wd_retry_at") and not rescues_for(d):
                 # HTX не дал вывести (после торговой комиссии монетами меньше минимума) — не теряем: в отложенные.
-                c = arb.setdefault("carry", {}).setdefault(d["coin"], {"qty": "0", "cost": "0"})
-                c["qty"], c["cost"] = str(D(c["qty"]) + _dd(d, "unw_qty")), str(D(c["cost"]) + _dd(d, "unw_cost"))
+                old = arb.setdefault("carry", {}).get(d["coin"])
+                rec = _carry_rec(d)
+                if old:
+                    rec["ratio"] = _mix(old.get("ratio"), D(old["cost"]), rec["ratio"], D(rec["cost"]))
+                    rec["qty"], rec["cost"] = str(D(old["qty"]) + D(rec["qty"])), str(D(old["cost"]) + D(rec["cost"]))
+                arb["carry"][d["coin"]] = rec
                 d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
                 await save()
         elif unw_c < 1:
             d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"  # пыль после округлений — не откладываем
         else:
-            # Вывод такой партии съест выгоду — не выводим, копим до следующей сделки.
-            arb.setdefault("carry", {})[d["coin"]] = {"qty": str(unw_q), "cost": str(unw_c)}
+            # Комиссии такой партии съедят выгоду — не выводим, копим: следующие покупки добавятся сюда же.
+            arb.setdefault("carry", {})[d["coin"]] = _carry_rec(d)
             d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
             if _dd(d, "bought_qty") <= 0:
                 await save()
                 return  # в этой сделке ничего не куплено — старый остаток просто лёг обратно, молча
-            fee = D(d.get("wd_fee") or 0) * mbid
+            fee = D(d.get("wd_fee") or 0) * mbid + D(d.get("gas_usd") or 0)
+            pct_ = D(str(d["unw_pct"] if d.get("unw_pct") is not None else d["cfg"].get("pct") or 0))
+            over = max(D(d.get("unw_ratio") or 0), unw_q * mbid / unw_c) - 1 - pct_ / 100
+            goal = max(fee / over if over > 0 else D(0),
+                       (D(d.get("wd_min") or 0) + D(d.get("wd_fee") or 0)) * mbid)
             why_kept = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
-                        f"комиссия вывода ~{fmt(fee)}$ — больше {FEE_SANE_PCT}% от суммы")
+                        f"комиссии вывода и сети ~{fee:.2f}$ съедят твои {fmt(pct_)}%")
+            if goal > unw_c:
+                why_kept += f"; выведу, когда накоплю ~{goal:.0f}$"
             # Не чаще раза в час на монету: мелкие докупки повторяются часто, а
             # отложенное видно в /arb (📦).
             await note_once(f"carrymsg:{d['coin']}",
                             f"ℹ️ <b>{d['coin']}</b>: покупка закончена ({why}). {fmt(unw_q)} шт. на {fmt(unw_c)}$ "
-                            f"не вывожу: {why_kept}. Лежат на HTX, следующая сделка по {d['coin']} докупит "
-                            f"и выведет всё одной партией. (Дальше по {d['coin']} об этом — не чаще раза в час, "
-                            f"отложенное видно в /arb.)", every=3600)
+                            f"коплю на HTX, пока не вывожу: {why_kept}. (Дальше по {d['coin']} об этом — не чаще "
+                            f"раза в час, накопленное видно в /arb.)", every=3600)
             await save()
             return
     if _dd(d, "bought_qty") > 0:
@@ -5550,6 +5687,7 @@ async def _absorb_htx_rest(d):
     if c and D(c["qty"]) > 0:
         cq = min(D(c["qty"]), extra)
         cost = D(c["cost"]) * cq / D(c["qty"]) + (extra - cq) * unw_c / unw_q
+        d["unw_ratio"] = _mix(d.get("unw_ratio"), unw_c, c.get("ratio"), D(c["cost"]) * cq / D(c["qty"]))
     _add(d, "unw_qty", extra)
     _add(d, "unw_cost", cost)
     _add(d, "htx_rest", extra)
@@ -7067,7 +7205,7 @@ async def cmd_arb(message: types.Message):
         arb["carry"].pop(c)  # пыль — не показываем и не храним
     for c, v in arb.get("carry", {}).items():
         lines.append(f"📦 {c}: на HTX лежит {fmt(D(v['qty']))} шт. (куплено на {fmt(D(v['cost']))}$) — "
-                     f"вывод пока не окупается, уйдёт со следующей сделкой")
+                     f"коплю: выведу одной партией, когда комиссии вывода и сети перестанут съедать твой процент")
     now_paused = {c: u for c, u in arb.get("paused", {}).items() if u > time.time()}
     if now_paused:
         lines.append("⏸ На паузе: " + ", ".join(f"{c} (ещё {int((u - time.time()) // 60) + 1} мин.)"
@@ -9054,7 +9192,7 @@ async def cmd_set(message: types.Message, command: CommandObject):
             "batch": ("batch_usd", float), "topup": ("topup_usd", float),
             "small": ("amb_small_usd", float), "smallmax": ("amb_small_max", int),
             "livemax": ("amb_live_max", int), "livegap": ("live_gap_pct", float),
-            "band": ("band_pct", float), "fastwd": ("amb_wd_share", float),
+            "band": ("band_pct", float), "fastwd": ("amb_wd_share", float), "fastwdtrx": ("wd_share_trx", float),
             "forcemin": ("force_note_min_pct", float), "liveusd": ("amb_live_usd", float)}
     args = (command.args or "").split()
     if len(args) in (1, 2) and args[0].lower() == "ambush":
@@ -9114,7 +9252,8 @@ def _amb_text():
              f"«живые»: на сумму, которую Gate купит с процентом, но не больше {arb.get('amb_live_usd', 200):g}$, "
              f"до {arb.get('amb_live_max', 4)}.",
              f"Потолок HTX: из её отказа, иначе последняя цена + {arb.get('band_pct', 15):g}%. "
-             f"Купленное выводится сразу, если комиссия вывода ≤ {arb.get('amb_wd_share', 15):g}% прибыли."]
+             f"Купленное копится на HTX и выводится, когда после всех комиссий остаётся процент монеты или комиссии "
+             f"≤ {arb.get('amb_wd_share', 15):g}% прибыли (Tron — {arb.get('wd_share_trx', 25):g}%)."]
     if arb["dry_run"]:
         lines.append("🧪 Тестовый режим (/arb_live off) — заявки не ставятся.")
     for c, x in o.items():
@@ -9125,7 +9264,7 @@ def _amb_text():
         lines.append("Сейчас заявок нет.")
     lines.append("\n<code>/arb_set ambush on|off</code> · <code>small 45</code> · <code>smallmax 6</code> · "
                  "<code>livemax 4</code> · <code>liveusd 200</code> · <code>livegap 15</code> · <code>band 15</code> · "
-                 "<code>fastwd 15</code> (% прибыли на комиссию вывода)")
+                 "<code>fastwd 15</code> (% прибыли на комиссии вывода и сети) · <code>fastwdtrx 25</code> (то же для Tron)")
     return "\n".join(lines)
 
 
