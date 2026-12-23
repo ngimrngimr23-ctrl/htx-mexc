@@ -11,7 +11,7 @@ Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/htx-mexc/venv/bin/python spread_scanner_bot.py
 Restart=always
 RestartSec=5
-TimeoutStopSec=30
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target

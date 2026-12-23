@@ -323,6 +323,36 @@ def http():
 _tasks = set()
 
 
+# Остановка (обновление, перезапуск): отправку монет и покупку, которые уже начались, доводим до ответа — убитая
+# посередине пересылка WAVES 23.12 потеряла партию и время отправки. Новых в это время не начинаем.
+_stopping = {"on": False}
+_sending = set()
+
+
+class sending:
+    """with sending("что"): — перевод, который нельзя обрывать."""
+    def __init__(self, what):
+        self.what = (what, uuid.uuid4().hex)
+
+    def __enter__(self):
+        _sending.add(self.what)
+
+    def __exit__(self, *_):
+        _sending.discard(self.what)
+
+
+async def quiet_stop(timeout=70):
+    _stopping["on"] = True
+    end = time.time() + timeout
+    busy = lambda: _sending or any(d.get("ioc") for d in deals.values())
+    if busy():
+        print(f"[arb] остановка: жду {', '.join(w for w, _ in _sending) or 'ответ биржи на покупку'}", flush=True)
+    while busy() and time.time() < end:
+        await asyncio.sleep(0.2)
+    while _notify_q is not None and not _notify_q.empty() and time.time() < end:
+        await asyncio.sleep(0.2)
+
+
 def spawn(coro):
     t = asyncio.create_task(coro)
     _tasks.add(t)
@@ -5835,6 +5865,9 @@ def deal_breakeven(d):
 @by_deal
 async def run_deal(d):
     alarm = {"id": None}
+    for u in arb.get("unsettled") or []:
+        if u.get("coin") == d["coin"] and u.get("id") != d["id"]:
+            u.setdefault("until_cap", d["started"])  # дальше продажи этой монеты — уже этой сделки
     while True:
         if d.get("abandoned"):
             # По /stop аварии бот «забил» на монету: ордера не трогаем, сделку бросаем.
@@ -5899,6 +5932,7 @@ async def run_deal(d):
     await save()
 
 
+GONE_SEC = 30 * 60    # столько монет сделки не должно быть на Gate при зачисленном депозите, чтобы считать их ушедшими
 HIST_SETTLE_SEC = 60  # как часто сделка, ждущая продажи, сверяется с историей Gate
 
 
@@ -5924,6 +5958,7 @@ async def settle_from_history(d, force=False):
     coin = d["coin"].upper()
     left = await gate_total(coin) - D(d["gate_baseline"])
     if left > fwd * D("0.03"):
+        d.pop("gone_since", None)
         return False  # монеты сделки ещё лежат на Gate — их продают (бот или ты)
     # Монет сделки на балансе Gate не видно. Одного этого мало: баланс мог прочитаться не с того счёта или
     # монеты «спрятались» под остатком, бывшим до сделки (так DKA «ушли», хотя лежали на месте). Закрываем,
@@ -5953,10 +5988,14 @@ async def settle_from_history(d, force=False):
     if sold + out < fwd * D("0.9"):
         # Куда ушли — не видно. Закрываем (итог — когда продажа найдётся), только если монеты зачислены,
         # а на Gate этой монеты нет вовсе (не только сверх остатка до сделки) уже 30 мин. после отправки.
-        if dep < fwd * D("0.9") or time.time() - max(fwd_ts or [d["started"]]) < 1800:
+        if dep < fwd * D("0.9") or await gate_total(coin) > fwd * D("0.03"):
+            d.pop("gone_since", None)
             return False
-        if await gate_total(coin) > fwd * D("0.03"):
+        # Депозит появляется в истории Gate раньше, чем монеты на балансе (WAVES 23.12: сделку бросили в момент
+        # зачисления, 7700 шт. остались непроданными) — «зачислено, а монет нет» должно держаться полчаса подряд.
+        if time.time() - d.setdefault("gone_since", time.time()) < GONE_SEC:
             return False
+    d["closed_by_hist"] = not d.get("sell_manual")  # не кнопка ✋: найдутся монеты на Gate — продадим
     d["sell_manual"] = True
     d["manual_sold"] = True
     if out > 0:
@@ -6182,6 +6221,8 @@ async def buy_step(d):
             return
         price = min(cap, round_up(last, tick)) if (last is not None and arb.get("book_depth", True)) else cap
         qty = clamp_qty(info, round_down(qty, info["step"]), price)  # лимит HTX на ордер; остальное — следующим
+        if _stopping["on"]:
+            return
         if qty > 0 and qty >= info["min_qty"] and qty * price >= info["min_value"]:
             d["ioc"] = "pending"
             d["ioc_cid"], d["ioc_cid2"], d["ioc_at"] = "ioc" + uuid.uuid4().hex[:20], None, time.time()
@@ -6764,11 +6805,15 @@ async def transport_step(d):
     if d["forwarding"]:
         # Рестарт посреди пересылки: монет на кошельке почти нет — значит ушли.
         oldest = D(waiting[0]["amount"]) if waiting else D(0)
-        if bal < oldest * D("0.1"):
+        gone_q = D(d.pop("forwarding_q", None) or 0)  # сколько было на кошельке перед отправкой — уходит всё
+        if bal < max(oldest, gone_q) * D("0.1"):
             for b in waiting:
                 b["fwd"] = True
-                _add(d, "forwarded", b["amount"])
+                b["fwd_at"] = time.time()
+            # Могла уехать и партия, чья проверка вывода ещё не прошла, — её закроет излишек (extra ниже).
+            _add(d, "forwarded", max(gone_q, sum((D(b["amount"]) for b in waiting), D(0))))
             d["forwarding"] = False
+            await save()
             return
         d["forwarding"] = False
 
@@ -6779,6 +6824,7 @@ async def transport_step(d):
     for b in list(waiting):
         if extra >= D(b["amount"]) * D("0.9"):
             b["fwd"] = True
+            b["fwd_at"] = time.time()
             extra -= D(b["amount"])
             waiting.remove(b)
     if not waiting:
@@ -6792,15 +6838,21 @@ async def transport_step(d):
                          f"<code>{wallet_address(net)}</code> ({NET_TITLES[net]}). Продолжаю ждать.")
         return
 
+    if _stopping["on"]:
+        return  # бот останавливается — отправит после запуска
     res = await resolve_coin(coin, d["cfg"])
     address, memo = await gate_deposit_address(coin, res["gate_net"])
     if memo and net not in MEMO_NETS:
         raise ExchangeError(f"Gate требует memo для {coin} в сети {NET_TITLES[net]} — эта сеть memo не поддерживает")
-    d["forwarding"] = True
-    await save()
-    tx, sent_raw = await wallet_send_all(net, d["token"], address, memo)
+    if _stopping["on"]:
+        return
+    with sending(f"пересылку {coin}"):
+        d["forwarding"], d["forwarding_q"] = True, str(bal)
+        await save()
+        tx, sent_raw = await wallet_send_all(net, d["token"], address, memo)
     sent = D(sent_raw) / scale
     d["forwarding"] = False
+    d.pop("forwarding_q", None)
     # Помечаем партии, которые покрывает эта отправка (могли прийти сразу несколько).
     covered = D(0)
     for b in waiting:
@@ -7618,8 +7670,8 @@ async def finish_deal(d, recheck=False):
         return True  # ничего не вывели (или вывод не прошёл — тогда итог даст аварийная продажа)
     # Продано — по истории Gate: спот (бот или ты вручную) + «Конвертация».
     try:
-        sold, proceeds = await deal_sales(d, until=(d["unsettled_since"] + 120) if recheck and d.get("unsettled_since")
-                                          else None)
+        sold, proceeds = await deal_sales(d, until=(d.get("until_cap") or (deals.get(d["coin"]) or {}).get("started"))
+                                          if recheck else None)
         # Свои продажи бот знает точно (по ордерам). История Gate сразу после продажи бывает неполной
         # (SCR: продано 9262 шт. на 154.46$, а в истории нашлось 5966 шт. — итог вышел −52$ вместо +2.5$).
         # Поэтому берём то, где продано больше: история нужна, чтобы увидеть ещё и твои ручные продажи.
@@ -7633,6 +7685,9 @@ async def finish_deal(d, recheck=False):
     out_q = D(d.get("gate_withdrawn") or 0)
     out_note = (f"\n{fmt(out_q)} шт. выведено с Gate — их продажу (на другой бирже) бот не видит."
                 if out_q > 0 else "")
+    if recheck and sold and sold + out_q < _dd(d, "forwarded") * D("0.9") and not d.get("until_cap") \
+            and time.time() - d.get("unsettled_since", 0) < UNSETTLED_GIVE_UP_SEC / 2:
+        return False  # продаёшь частями — итог, когда продашь всё
     if not sold or sold <= 0:
         if out_q >= _dd(d, "forwarded") * D("0.9") > 0:
             await notify(f"ℹ️ <b>{d['coin']}</b>: монеты сделки выведены с Gate — продажу на другой бирже бот "
@@ -7693,6 +7748,28 @@ async def recheck_unsettled(force=False):
         return await _recheck_unsettled(force)
 
 
+@by_deal
+async def _coins_back(d):
+    """Сделку закрыли сами («монеты ушли с Gate»), а они лежат на Gate — продолжаем её: продаём. True — продолжена."""
+    coin = d["coin"]
+    if not d.get("closed_by_hist") or coin in deals or d.get("until_cap"):
+        return False
+    try:
+        free = await gate_free(coin) - D(d.get("gate_baseline") or 0)
+    except Exception:
+        return False
+    if free < _dd(d, "forwarded") * D("0.5"):
+        return False
+    x = json.loads(json.dumps(d, default=_json_default))
+    x.update(sell_manual=False, sell=None, hist_check_at=time.time())
+    for k in ("manual_sold", "manual_seen", "closed_by_hist", "gone_since", "unsettled_since", "unsettled_at", "gate_withdrawn"):
+        x.pop(k, None)
+    deals[coin] = x
+    await notify(f"🔎 <b>{coin}</b>: монеты сделки нашлись на Gate — {fmt(free)} шт., продаю.")
+    spawn(run_deal(x))
+    return True
+
+
 async def _recheck_unsettled(force):
     pend = arb.get("unsettled") or []
     done, found = [], []
@@ -7700,7 +7777,9 @@ async def _recheck_unsettled(force):
         if not force and time.time() - d.get("unsettled_at", 0) < UNSETTLED_CHECK_SEC:
             continue
         d["unsettled_at"] = time.time()
-        if await finish_deal(d, recheck=True):
+        if await _coins_back(d):
+            done.append(d)
+        elif await finish_deal(d, recheck=True):
             done.append(d)
             found.append(d["coin"])
         elif time.time() - d.get("unsettled_since", 0) > UNSETTLED_GIVE_UP_SEC:
@@ -11004,6 +11083,8 @@ async def topup_step():
     amount = min(need, bal)
     amount = amount.quantize(D("0.01"), rounding=ROUND_DOWN)
     address, chain = await htx_usdt_deposit_address(net, token)
+    if _stopping["on"]:
+        return
     t_send = time.time()
     # Отметка — до отправки: если перевод ушёл, а ответ потерялся (сбой, таймаут ожидания
     # подтверждения), пауза не даст отправить ту же сумму второй раз.
@@ -11014,11 +11095,13 @@ async def topup_step():
     try:
         if net == "apt":
             title = "Aptos"
-            tx = await aptos_send_usdt(address, int(amount * D(10) ** dec))
+            with sending("перевод USDT на HTX"):
+                tx = await aptos_send_usdt(address, int(amount * D(10) ** dec))
             sent = amount
         else:
             title = NET_TITLES[net]
-            tx, sent_raw = await evm_send_all(net, token, address, int(amount * D(10) ** dec))
+            with sending("перевод USDT на HTX"):
+                tx, sent_raw = await evm_send_all(net, token, address, int(amount * D(10) ** dec))
             sent = D(sent_raw) / D(10) ** dec
     except Exception:
         # Перевод мог уйти, а сломалась только проверка подтверждения: 30 мин. не шлём снова —

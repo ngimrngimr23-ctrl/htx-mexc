@@ -2699,6 +2699,10 @@ async def main():
             scanner.cancel()
         if state_retry is not None:
             state_retry.cancel()
+        try:
+            await arbitrage.quiet_stop()  # начатую пересылку / покупку — до конца
+        except Exception as e:
+            print(f"[arb] остановка: {type(e).__name__} {e}", flush=True)
         for t in arb_tasks:
             t.cancel()
         await save_state()
