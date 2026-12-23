@@ -4448,6 +4448,7 @@ def ladder_price(breakeven, k, step_pct, floor_pct, best_other_ask, tick):
 
 
 _skip_notes = {}
+NOTE_KEEP_SEC = 300  # паузу сообщения от стольких секунд помним и после перезапуска
 
 
 # Почему бот сейчас не покупает монету: {монета: (когда, текст)} — для /arb.
@@ -4473,7 +4474,7 @@ class _WhyNot(dict):
 
 
 why_not = _WhyNot()
-_INFO_KEYS = ("addr1", "carrymsg", "ambhold", "bxwd", "dealerr", "auth", "forceok", "forceerr")  # это не отказ по монете, а пояснение
+_INFO_KEYS = ("addr1", "carrymsg", "ambhold", "bxwd", "dealerr", "auth", "forceok", "forceerr", "resume")  # это не отказ по монете, а пояснение
 
 
 def _html_to_text(t):
@@ -4503,8 +4504,8 @@ def _is_net_error(e):
 
 async def note_once(key, text, every=1800, kb=None):
     """Сообщение не чаще раза в every секунд на ключ (чтобы не засыпать чат).
-    Суточные отказы по монете — одно сообщение на монету, какой бы ни была причина;
-    время запоминаем в Upstash, чтобы перезапуск бота не слал их заново."""
+    Суточные отказы по монете — одно сообщение на монету, какой бы ни была причина.
+    Время запоминаем в Upstash, чтобы перезапуск бота (обновление) не слал всё заново."""
     now = time.time()
     kind, _, coin = key.partition(":")
     if coin and kind not in _INFO_KEYS:
@@ -4513,7 +4514,7 @@ async def note_once(key, text, every=1800, kb=None):
         why_not["*"] = (now, _html_to_text(text).split("\n")[0])
     daily = every >= DAILY
     slot = f"day:{coin}" if daily and coin and kind not in _INFO_KEYS else key
-    sent = arb.setdefault("notes_sent", {}) if daily else None
+    sent = arb.setdefault("notes_sent", {}) if every >= NOTE_KEEP_SEC else None
     last = max(_skip_notes.get(slot, 0), sent.get(slot, 0) if sent is not None else 0)
     if now - last >= every:
         _skip_notes[slot] = now
@@ -11288,7 +11289,8 @@ async def _resume():
                          f"проверь HTX/кошелёк/Gate вручную.")
             deals.pop(coin)
             continue
-        await notify(f"♻️ Бот перезапущен посреди сделки <b>{coin}</b> — продолжаю.")
+        await note_once(f"resume:{d.get('id')}", f"♻️ Бот перезапущен посреди сделки <b>{coin}</b> — продолжаю.",
+                        every=DAILY)  # об одной сделке — раз, сколько бы обновлений за это время ни вышло
         tasks.append(spawn(run_deal(d)))
     await save()
     for r in list(rescues):

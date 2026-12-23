@@ -1439,6 +1439,12 @@ def schedule_save():
     task.add_done_callback(_background_tasks.discard)
 
 
+def _recent_alerts():
+    """Недавние сигналы — чтобы после перезапуска (обновления) бот не слал их заново: пауза /cd продолжается."""
+    now = time.time()
+    return {k: a for k, a in list(alert_memory.items()) if now - a["last_msg"] < max(settings["cooldown_min"] * 60, 3600)}
+
+
 async def save_state():
     """Сохраняет settings/blacklist/muted_until/халяль в Upstash. Вызывается сразу
     после любого изменения (fire-and-forget из команд и проверок)."""
@@ -1450,6 +1456,7 @@ async def save_state():
         redis_cmd("SET", "spread_bot:muted", json.dumps(muted_until)),
         redis_cmd("SET", "spread_bot:halal", json.dumps({"ignore": sorted(halal_ignore),
                                                           "cache": halal_checker.export_cache()})),
+        redis_cmd("SET", "spread_bot:alerts", json.dumps(_recent_alerts())),
         return_exceptions=True,
     )
 
@@ -1515,6 +1522,13 @@ async def load_state():
             halal_checker.import_cache(data.get("cache"))
     except Exception as e:
         print(f"Upstash: не удалось разобрать halal: {e}", flush=True)
+    try:
+        raw_alerts = await redis_cmd("GET", "spread_bot:alerts")
+        if isinstance(raw_alerts, str):
+            for k, a in json.loads(raw_alerts).items():
+                alert_memory.setdefault(k, a)
+    except Exception as e:  # без этого — лишь повтор сигналов, запуску не мешаем
+        print(f"Upstash: недавние сигналы не прочитал: {type(e).__name__} {e}", flush=True)
     state_loaded["ok"] = True
     print("--- Состояние восстановлено из Upstash ---", flush=True)
 
