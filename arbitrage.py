@@ -10368,8 +10368,10 @@ async def topup_step():
     # Деньги прошлого перевода ещё не зачислились на HTX (зачисление бывает дольше паузы) — считаем их уже
     # пришедшими, иначе та же сумма ушла бы второй раз. Ждём до TOPUP_INFLIGHT_SEC.
     prev = arb.get("topup_sent") or {}
-    if prev and time.time() - prev.get("t", 0) < TOPUP_INFLIGHT_SEC and have < D(prev["base"]) + D(prev["amount"]) * D("0.9"):
-        have += D(prev["amount"])
+    if prev and time.time() - prev.get("t", 0) < 24 * 3600 and have < D(prev["base"]) + D(prev["amount"]) * D("0.9"):
+        _topup_say(f"на HTX {fmt(have)} USDT; перевод {fmt(D(prev['amount']))} USDT {_ago(prev['t'])} назад "
+                   f"ещё не зачислился — ничего не шлю")
+        return
     need = need_level - have
     if need < TOPUP_MIN:
         if prev and have != free + frozen:
