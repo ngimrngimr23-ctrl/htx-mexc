@@ -38,6 +38,7 @@ import traceback
 import urllib.parse
 import uuid
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
+from types import SimpleNamespace
 
 import aiohttp
 
@@ -9883,6 +9884,9 @@ async def cmd_set(message: types.Message, command: CommandObject):
         arb[key] = abs(conv(float(args[1].replace(",", "."))))
         if key == "poll_sec":
             arb[key] = max(0.5, arb[key])
+        if key == "topup_usd":  # задали заново — больше не ждём зачисления прошлых переводов
+            for k in ("topup_wait", "topup_sent"):
+                arb.pop(k, None)
     except Exception:
         await message.answer("Пример: /arb_set step 0.3 · /arb_set interval 120 · "
                              "/arb_set floor 1.2 · /arb_set check 60 · /arb_set spam 1 · /arb_set poll 1")
@@ -10293,7 +10297,7 @@ TOPUP_NETS = [
 EVM_KEY_NETS = {"avax": (43114, "avax")}
 TOPUP_MIN = D(10)            # меньше не переводим
 TOPUP_COOLDOWN = 2 * 60      # после перевода столько не переводим снова (деньги в пути)
-TOPUP_INFLIGHT_SEC = 30 * 60  # перевод не зачислился на HTX — до стольких минут считаем его в пути
+TOPUP_LATE_SEC = 15 * 60     # перевод не зачислился на HTX за столько — пишем в чат
 TOPUP_HOLD_AFTER_ERROR = 30 * 60  # перевод ушёл, а подтверждение не получили — столько не шлём снова
 
 
@@ -10339,6 +10343,66 @@ def _topup_say(text):
     topup_status.update(t=time.time(), text=text)
 
 
+def _tx_norm(tx):
+    return str(tx or "").lower().removeprefix("0x")
+
+
+async def _topup_waiting():
+    """Есть ли наш перевод, который HTX ещё не зачислил (по истории депозитов HTX). Не узнали — считаем, что есть."""
+    old = arb.pop("topup_sent", None)  # запись прежних версий: только последний перевод и без хеша
+    if old:
+        arb.setdefault("topup_wait", []).append({"t": old["t"], "amount": old["amount"], "tx": "", "title": ""})
+        await save()
+    wait = arb.get("topup_wait") or []
+    if not wait:
+        return False
+    try:
+        rows = await htx_req("GET", "/v1/query/deposit-withdraw",
+                             {"type": "deposit", "currency": "usdt", "size": 100, "direct": "next"}) or []
+    except Exception as e:
+        _topup_say(f"HTX не отдал историю депозитов — не шлю: {_err(e)[:100]}")
+        return True
+    rows = [r for r in rows if str(r.get("state", "")).lower() in ("confirmed", "safe")]
+
+    def credited(w):
+        tx = _tx_norm(w["tx"])
+        for r in rows:
+            got = _tx_norm(r.get("tx-hash"))
+            if tx and got:
+                if tx == got:
+                    return True
+            elif D(str(r.get("amount") or 0)) == D(w["amount"]) and r.get("created-at", 0) / 1000 >= w["t"] - 60:
+                return True
+        return False
+
+    left = [w for w in wait if not credited(w)]
+    if not left and any(not w["tx"] for w in wait):
+        # Прежняя версия могла отправить несколько переводов, а помнила один: пока на адресе депозита
+        # лежат деньги, которые HTX не забрал, зачислены не все.
+        try:
+            net = await _evm_net_by_chain_id(42161, "Arbitrum One")
+            address, _ = await htx_usdt_deposit_address(net, ARB_USDT)
+            if D(await evm_balance(net, ARB_USDT, SimpleNamespace(address=address))) / D(10) ** 6 >= TOPUP_MIN:
+                left = wait
+        except Exception as e:
+            _topup_say(f"не проверил адрес депозита HTX — не шлю: {str(e)[:100]}")
+            return True
+    if left != wait:
+        arb["topup_wait"] = left
+        await save()
+    if not left:
+        return False
+    first = min(left, key=lambda w: w["t"])
+    total = sum(D(w["amount"]) for w in left)
+    _topup_say(f"HTX ещё не зачислил перевод {fmt(total)} USDT ({_ago(first['t'])} назад) — новых не шлю")
+    if time.time() - first["t"] > TOPUP_LATE_SEC:
+        await note_once("topup_late", f"⏳ HTX не зачисляет перевод {fmt(total)} USDT, отправлен {_ago(first['t'])} назад. "
+                                      f"Новых переводов на HTX не делаю, пока не зачислит."
+                        + (f"\ntx: <code>{html.escape(first['tx'])}</code>" if first["tx"] else "")
+                        + f"\nСнять ожидание вручную: <code>/arb_set topup {arb.get('topup_usd'):g}</code>", every=6 * 3600)
+    return True
+
+
 async def topup_step():
     """USDT на HTX меньше порога — переводим недостающее с кошелька бота (BNB / Arbitrum / Avalanche / Aptos)."""
     if not store["loaded"]:
@@ -10348,11 +10412,14 @@ async def topup_step():
     if need_level <= 0 or not arb["enabled"] or arb["dry_run"]:
         _topup_say("выключено: нужно /arb_on и /arb_live on, и порог /arb_set topup > 0")
         return
+    # Пока HTX не зачислил прошлый перевод, новых не шлём: зачисление может встать на часы, а баланс
+    # HTX за это время меняется сам (покупки, продажи) — по нему не понять, дошли деньги или нет.
+    # Сначала зачисление, потом баланс: зачисленное в нём уже точно есть.
+    if await _topup_waiting():
+        return
     free, frozen = await htx_balance("usdt")
     have = free + frozen
     _topup_say(f"на HTX {fmt(have)} USDT — пополнять не нужно")
-    # Зачисление на HTX не отслеживаем — только пауза после перевода, чтобы, пока
-    # деньги идут по сети, не отправить ту же сумму второй раз.
     arb.pop("topup_inflight", None)
     arb.pop("topup_pending", None)
     last = arb.get("topup_last") or 0
@@ -10365,18 +10432,8 @@ async def topup_step():
         _topup_say(f"на HTX {fmt(have)} USDT; перевёл {_ago(last)} назад — пауза {TOPUP_COOLDOWN // 60} мин., "
                    f"пока деньги идут")
         return
-    # Деньги прошлого перевода ещё не зачислились на HTX (зачисление бывает дольше паузы) — считаем их уже
-    # пришедшими, иначе та же сумма ушла бы второй раз. Ждём до TOPUP_INFLIGHT_SEC.
-    prev = arb.get("topup_sent") or {}
-    if prev and time.time() - prev.get("t", 0) < 24 * 3600 and have < D(prev["base"]) + D(prev["amount"]) * D("0.9"):
-        _topup_say(f"на HTX {fmt(have)} USDT; перевод {fmt(D(prev['amount']))} USDT {_ago(prev['t'])} назад "
-                   f"ещё не зачислился — ничего не шлю")
-        return
     need = need_level - have
     if need < TOPUP_MIN:
-        if prev and have != free + frozen:
-            _topup_say(f"на HTX {fmt(free + frozen)} USDT; перевод {fmt(D(prev['amount']))} USDT {_ago(prev['t'])} назад "
-                       f"ещё не зачислился — повторно не шлю")
         return
     # Где на кошельке есть USDT: сначала сеть, где его больше.
     options = []
@@ -10429,6 +10486,7 @@ async def topup_step():
     # Отметка — до отправки: если перевод ушёл, а ответ потерялся (сбой, таймаут ожидания
     # подтверждения), пауза не даст отправить ту же сумму второй раз.
     arb["topup_last"] = t_send
+    arb["topup_hold_until"] = t_send + TOPUP_HOLD_AFTER_ERROR  # перезапуск посреди отправки — тоже пауза
     await save()
     try:
         if net == "apt":
@@ -10446,7 +10504,8 @@ async def topup_step():
         await save()
         raise
     arb["topup_last"] = t_send
-    arb["topup_sent"] = {"t": t_send, "amount": str(sent), "base": str(free + frozen)}
+    arb.pop("topup_hold_until", None)
+    arb.setdefault("topup_wait", []).append({"t": t_send, "amount": str(sent), "tx": str(tx), "title": title})
     await save()
     _topup_say(f"перевёл {fmt(sent)} USDT ({title})")
     await notify(f"💵 На HTX {fmt(have)} USDT — меньше {fmt(need_level)}. Перевёл {fmt(sent)} USDT "
