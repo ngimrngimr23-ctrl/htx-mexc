@@ -4217,6 +4217,38 @@ async def spike_refresh(coin, ttl=10):
     return found
 
 
+SPIKE_IDLE_SEC = 60        # цена Gate стоит — свечи монеты для заявок освежаем раз в столько
+_spike_bid = {}            # монета → (покупатель Gate, при котором смотрели свечи)
+
+
+def _spike_known(coin, cfg):
+    """Про рывки монеты знаем достаточно свежо, чтобы решать о заявке."""
+    return (_spike_ok(cfg) or float(arb.get("spike_pct", 6) or 0) <= 0
+            or time.time() - (_spike.get(coin) or (0,))[0] < 120)
+
+
+async def spike_prefetch(coins):
+    """Свечи для заявок: по всем монетам разом, а не по очереди внутри прохода (стаканы за это время устарели бы).
+    Рывок двигает лучшего покупателя Gate, поэтому пока он не вырос на 2%, хватает свечей минутной давности."""
+    gate = asyncio.Semaphore(8)
+
+    async def one(coin, bid):
+        async with gate:
+            try:
+                await spike_refresh(coin, ttl=3)
+                _spike_bid[coin] = bid
+            except Exception as e:
+                print(f"[spike] {coin}: свечи не получил: {_err(e)[:120]}", flush=True)
+    now, todo = time.time(), []
+    for coin, bid in coins:
+        age, was = now - (_spike.get(coin) or (0,))[0], _spike_bid.get(coin)
+        if age >= SPIKE_IDLE_SEC or (age >= 3 and (was is None or bid > was * D("1.02"))):
+            todo.append((-age, coin, bid))
+    todo.sort(key=lambda x: x[0])  # давно не смотрели — первыми; остальные — в следующий проход
+    if todo:
+        await asyncio.wait([asyncio.ensure_future(one(c, b)) for _, c, b in todo[:40]], timeout=2.5)
+
+
 def _spike_ok(cfg):
     """Покупка по ⚡: рывок ты видел в предупреждении, правило рывков не применяем."""
     return _forced(cfg) or bool(cfg.get("spike_ok")) or (cfg.get("spike_ok_until") or 0) > time.time()
@@ -4464,6 +4496,22 @@ async def note_once(key, text, every=1800, kb=None):
 
 
 engine_state = {"last_pass": 0.0}
+_pass_log = {"t": 0.0, "all": [], "amb": []}  # сколько секунд идёт проход движка — раз в 10 мин. в лог
+
+
+def _note_pass(total, amb):
+    p = _pass_log
+    p["all"].append(total)
+    p["amb"].append(amb)
+    if not p["t"]:
+        p["t"] = time.time()
+    if time.time() - p["t"] >= 600 or (len(p["all"]) == 20 and not p.get("first")):
+        p["first"] = True
+        a, m = sorted(p["all"]), sorted(p["amb"])
+        print(f"[arb] проход: обычно {a[len(a) // 2]:.1f} с, самый долгий {a[-1]:.1f} с; из них заявки — "
+              f"{m[len(m) // 2]:.1f} / {m[-1]:.1f} с; проходов {len(a)}", flush=True)
+        p.update(t=time.time(), all=[], amb=[])
+
 
 # Ошибки ключа API: ключ удалён / истёк / нет прав / неверная подпись / IP не в белом
 # списке. Повтор не поможет — нужен новый ключ (или права/IP).
@@ -4640,6 +4688,7 @@ async def engine_loop():
         except Exception as e:
             await note_once("engine_err", f"⚠️ Автоарбитраж: ошибка цикла: <code>{e}</code>", every=600)
             print(f"[arb] engine: {traceback.format_exc()}", flush=True)
+        t_amb = time.time()
         try:
             await ambush_pass()
         except Exception as e:
@@ -4648,6 +4697,7 @@ async def engine_loop():
             elif not _is_net_error(e):
                 await note_once("amb_err", f"⚠️ Заявки: ошибка: <code>{html.escape(_err(e))}</code>", every=1800)
                 print(f"[amb] {traceback.format_exc()}", flush=True)
+        _note_pass(time.time() - engine_state["last_pass"], time.time() - t_amb)
         await asyncio.sleep(arb["poll_sec"])
 
 
@@ -4822,16 +4872,13 @@ async def _amb_plan(coin, cfg, b):
         tradable, _, _ = _sellers_tradable(hasks, gate_bid * _ref_ratio(cfg), pct, gbids, exact_cap(hpair),
                                            info["min_value"], need_q, D(carry["qty"]) if carry else D(0),
                                            fee=wd_fee, carry_cost=D(carry["cost"]) if carry else D(0),
-                                           bank=await _bank(), accum=not cfg.get("probe"), share=wd_share(cfg.get("net")))
+                                           bank=await _bank(), accum=not cfg.get("probe") and not spike_need(coin, cfg),
+                                           share=wd_share(cfg.get("net")))
         if tradable:
             return None
     qty = clamp_qty(info, round_down(usd / price, step), price)  # больше лимита HTX на ордер не поставить
     if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
         return None
-    if await spike_floor(coin, cfg, pct) > pct:
-        if spike_need(coin, cfg) <= pct:
-            return None  # про рывки узнать не вышло
-        return await _amb_plan(coin, cfg, b)  # был рывок на Gate — цена заявки ниже, под больший спред
     return {"kind": "live" if live else "small", "pct": pct, "price": price, "qty": qty, "usd": qty * price,
             "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
             "info": info, "fee_known": wd_fee is not None}
@@ -5240,6 +5287,9 @@ async def ambush_pass():
         return
     await _amb_sync()
     buying = any(d.get("buying") and not is_bx(d) for d in deals.values())  # идёт покупка в сделке — деньги её
+    await spike_prefetch([(c, _books[c]["gbids"][0][0]) for c, cfg in list(arb["coins"].items())
+                          if c not in deals and not coin_paused(c) and not _spike_ok(cfg) and (amb_on or c in forced)
+                          and time.time() - (_books.get(c) or {"t": 0})["t"] <= AMB_BOOK_FRESH and _books[c]["gbids"]])
     now = time.time()
     plans, seen = [], set()
     for coin, cfg in list(arb["coins"].items()):
@@ -5253,6 +5303,8 @@ async def ambush_pass():
             continue  # купленное прошлой заявкой сначала выводим (иначе вывод не начнётся), потом новая заявка
         if not amb_on and coin not in forced:
             continue
+        if not _spike_known(coin, cfg):
+            continue  # свечей Gate ещё нет — был ли рывок, не знаем; стоящую заявку не трогаем, новую не ставим
         seen.add(coin)
         try:
             pl = await _amb_plan(coin, cfg, b)
@@ -5505,7 +5557,8 @@ async def _sellers_enough(coin, cfg, opp, res):
                                       opp["bids"], exact_cap(hsym(coin, cfg)), min_value, need, have_q,
                                       fee=full_fee(res.get("htx_fee"), res.get("gas_usd"), opp["gate_bid"]),
                                       carry_cost=D(carry["cost"]) if carry else D(0),
-                                      bank=bank, accum=not cfg.get("probe"), share=wd_share(cfg.get("net")))
+                                      bank=bank, accum=not cfg.get("probe") and not spike_need(coin, cfg),
+                                      share=wd_share(cfg.get("net")))
     if ok:
         return True
     why_not[coin] = (time.time(), f"продавцов по цене с твоим % после всех комиссий мало: {fmt(qty)} шт. на "
@@ -6050,6 +6103,7 @@ async def buy_step(d):
     # buy_pct — процент докупки по «⚡» в уже идущую сделку (цель продажи остаётся от cfg["pct"]).
     buy_pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(cfg["pct"])
     by_button = d.get("buy_pct") and d.get("buy_until", 0) > time.time()
+    own_pct = buy_pct  # процент монеты: по нему решаем, выводить ли купленное (спред рывка — только условие покупки)
     if not by_button and hasks and hasks[0][0] <= gbids[0][0] * _ref_ratio(cfg) / (1 + buy_pct / 100):
         buy_pct = await spike_floor(coin, cfg, buy_pct)  # рывок на Gate — нужен спред больше
     pct = buy_pct
@@ -6101,7 +6155,8 @@ async def buy_step(d):
         # строже — пересчитываем, пока не сойдётся.
         base_pct, unw_c = buy_pct, _dd(d, "unw_cost")  # у докупки по «⚡» — её процент, не процент из списка
         wd_fee = D(d["wd_fee"]) if d.get("wd_fee") is not None else None
-        limit = accum_limit(unw_c + budget, hasks, gbids, base_pct) if d["probe_left"] is None else D(0)
+        # На рывке не копим: цена Gate, скорее всего, откатится, пока партия ждёт следующую, — только на вывод сразу.
+        limit = accum_limit(unw_c + budget, hasks, gbids, base_pct) if d["probe_left"] is None and buy_pct == own_pct else D(0)
         cap_pct = base_pct
         for _ in range(5):
             cap = round_down(gbids[0][0] * _ref_ratio(cfg) / (1 + cap_pct / 100), tick)
@@ -6145,7 +6200,7 @@ async def buy_step(d):
             st = await htx_wait_final(d["ioc"])
             d["ioc"] = None
             if st["filled"] > 0:
-                _note_buy(d, st["filled"], st["cash"], gbids[0][0], buy_pct)
+                _note_buy(d, st["filled"], st["cash"], gbids[0][0], own_pct)
                 _add(d, "unw_qty", st["filled"])
                 _add(d, "unw_cost", st["cash"])
                 _add(d, "bought_qty", st["filled"])
@@ -10282,7 +10337,7 @@ async def cmd_set(message: types.Message, command: CommandObject):
         if key == "poll_sec":
             arb[key] = max(0.5, arb[key])
         if key == "topup_usd":  # задали заново — больше не ждём зачисления прошлых переводов
-            for k in ("topup_wait", "topup_sent"):
+            for k in ("topup_wait", "topup_sent", "topup_try"):
                 arb.pop(k, None)
     except Exception:
         await message.answer("Пример: /arb_set step 0.3 · /arb_set interval 120 · "
@@ -10850,6 +10905,24 @@ async def _topup_waiting():
     return True
 
 
+async def _topup_try_done():
+    """Прошлая отправка закончилась ошибкой или перезапуском: ушли ли деньги, видно по кошельку. Ушли — ждём
+    зачисления, как обычный перевод. False — сейчас ничего не слать."""
+    w = arb["topup_try"]
+    try:
+        raw = await aptos_usdt_balance() if w["net"] == "apt" else await evm_balance(w["net"], w["token"])
+        left = D(raw) / D(10) ** int(w["dec"])
+    except Exception as e:
+        _topup_say(f"не узнал, ушёл ли прошлый перевод ({_err(e)[:80]}) — не шлю")
+        return False
+    arb.pop("topup_try")
+    gone = left <= D(w["bal"]) - D(w["amount"]) * D("0.9")
+    if gone:
+        arb.setdefault("topup_wait", []).append({"t": w["t"], "amount": w["amount"], "tx": "", "title": ""})
+    await save()
+    return not gone
+
+
 async def topup_step():
     """USDT на HTX меньше порога — переводим недостающее с кошелька бота (BNB / Arbitrum / Avalanche / Aptos)."""
     if not store["loaded"]:
@@ -10874,6 +10947,8 @@ async def topup_step():
     if time.time() < hold:
         _topup_say(f"на HTX {fmt(have)} USDT; прошлый перевод не подтвердился — жду зачисления ещё "
                    f"{int((hold - time.time()) // 60) + 1} мин., повторно не шлю")
+        return
+    if arb.get("topup_try") and not await _topup_try_done():
         return
     if time.time() - last < TOPUP_COOLDOWN:
         _topup_say(f"на HTX {fmt(have)} USDT; перевёл {_ago(last)} назад — пауза {TOPUP_COOLDOWN // 60} мин., "
@@ -10934,6 +11009,7 @@ async def topup_step():
     # подтверждения), пауза не даст отправить ту же сумму второй раз.
     arb["topup_last"] = t_send
     arb["topup_hold_until"] = t_send + TOPUP_HOLD_AFTER_ERROR  # перезапуск посреди отправки — тоже пауза
+    arb["topup_try"] = {"t": t_send, "net": net, "token": token, "dec": dec, "amount": str(amount), "bal": str(bal)}
     await save()
     try:
         if net == "apt":
@@ -10952,6 +11028,7 @@ async def topup_step():
         raise
     arb["topup_last"] = t_send
     arb.pop("topup_hold_until", None)
+    arb.pop("topup_try", None)
     arb.setdefault("topup_wait", []).append({"t": t_send, "amount": str(sent), "tx": str(tx), "title": title})
     await save()
     _topup_say(f"перевёл {fmt(sent)} USDT ({title})")

@@ -1795,8 +1795,13 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             print(f"[datalog] сигналы доп. бирж: {type(e).__name__} {e}", flush=True)
 
 
-MEDIAN_RECHECK_SEC = 120  # сигнал не прошёл сверку с медианой — столько монету не сверяем снова
-_median_blocked = {}      # пара → когда не прошла
+MEDIAN_RECHECK_SEC = 600  # сигнал не прошёл сверку с медианой — столько монету не сверяем снова (каждая сверка —
+_median_blocked = {}      # вопрос @SpreaderApp с твоего аккаунта); раньше — если спред вырос. Пара → (когда, спред)
+
+
+def median_blocked(pair, spread, now):
+    t, was = _median_blocked.get(pair) or (0, 0)
+    return now - t < MEDIAN_RECHECK_SEC and spread < was + 1
 
 
 async def market_gate(pair, coin, buy_price, sell_price, spread, sell_ex, fees_pct, thr):
@@ -1822,7 +1827,7 @@ async def market_gate(pair, coin, buy_price, sell_price, spread, sell_ex, fees_p
         return True, "⚠️ 📊 Рынок: " + html.escape(why.replace("к Gate", f"к {sell_ex}"))
     if real is not None and real - fees_pct >= thr:
         return True, "⚠️ " + line
-    _median_blocked[pair] = time.time()
+    _median_blocked[pair] = (time.time(), spread)
     return False, line
 
 
@@ -2388,7 +2393,7 @@ async def scanner_task():
                         c["out"] = "mp"
                         continue
 
-                if now - _median_blocked.get(pair, 0) < MEDIAN_RECHECK_SEC:
+                if median_blocked(pair, best_spread, now):
                     c["out"] = "median"
                     continue
 
