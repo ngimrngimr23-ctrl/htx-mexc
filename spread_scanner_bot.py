@@ -1,4 +1,5 @@
 import asyncio
+import collections
 import aiohttp
 import json
 import re
@@ -1445,6 +1446,44 @@ def _recent_alerts():
     return {k: a for k, a in list(alert_memory.items()) if now - a["last_msg"] < max(settings["cooldown_min"] * 60, 3600)}
 
 
+seen_updates = collections.deque(maxlen=200)  # номера обработанных сообщений и нажатий Telegram
+
+
+@dp.update.outer_middleware()
+async def once_only(handler, event, data):
+    """После перезапуска Telegram может отдать последнее нажатие ещё раз — второй раз его не выполняем."""
+    if event.update_id in seen_updates:
+        return None
+    seen_updates.append(event.update_id)
+    return await handler(event, data)
+
+
+async def save_session():
+    """При остановке: что ждали от тебя (процент, порог) и что уже обработали."""
+    now = time.time()
+    fresh = lambda d, ts: {str(k): v for k, v in d.items() if now - ts(v) < 600}
+    await redis_cmd("SET", "spread_bot:session", json.dumps({
+        "t": now, "updates": list(seen_updates), "menu": fresh(menu_pending, lambda v: v[1]),
+        "add": fresh(arbitrage.pending_add, lambda v: v["ts"]), "go": fresh(arbitrage.pending_go, lambda v: v["ts"])}))
+
+
+async def load_session():
+    """Возвращает, выбрасывать ли накопившиеся нажатия: бот не работал дольше 3 минут — ⚡ за это время устарели."""
+    try:
+        raw = await redis_cmd("GET", "spread_bot:session")
+        x = json.loads(raw) if isinstance(raw, str) else None
+        if not x:
+            return True
+        seen_updates.extend(x.get("updates") or [])
+        menu_pending.update({int(k): tuple(v) for k, v in (x.get("menu") or {}).items()})
+        arbitrage.pending_add.update({int(k): v for k, v in (x.get("add") or {}).items()})
+        arbitrage.pending_go.update({int(k): v for k, v in (x.get("go") or {}).items()})
+        return time.time() - x["t"] > 180
+    except Exception as e:
+        print(f"[старт] прошлый сеанс не прочитал: {type(e).__name__} {e}", flush=True)
+        return True
+
+
 async def save_state():
     """Сохраняет settings/blacklist/muted_until/халяль в Upstash. Вызывается сразу
     после любого изменения (fire-and-forget из команд и проверок)."""
@@ -2699,7 +2738,8 @@ async def main():
         # всплывает меню с подсказками, без этого вызова Telegram о командах не знает.
         await bot.set_my_commands(BOT_COMMANDS)
 
-        await bot.delete_webhook(drop_pending_updates=True)
+        # Нажатия и команды, пришедшие за время обновления, выполняем, а не теряем.
+        await bot.delete_webhook(drop_pending_updates=await load_session() if UPSTASH_REDIS_REST_URL else True)
         ub_task = asyncio.create_task(ub.keep_connected())  # не задерживает старт; не вышло — повторит
         _background_tasks.add(ub_task)
         ub_task.add_done_callback(_background_tasks.discard)
@@ -2721,6 +2761,11 @@ async def main():
             t.cancel()
         await save_state()
         await arbitrage.save()
+        try:
+            if UPSTASH_REDIS_REST_URL:
+                await save_session()
+        except Exception as e:
+            print(f"[стоп] сеанс не сохранил: {type(e).__name__} {e}", flush=True)
         try:
             await datalog.log.flush()  # не терять данные последних минут при перезапуске
         except Exception:

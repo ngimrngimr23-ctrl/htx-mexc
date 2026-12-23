@@ -349,7 +349,7 @@ async def quiet_stop(timeout=70):
         print(f"[arb] остановка: жду {', '.join(w for w, _ in _sending) or 'ответ биржи на покупку'}", flush=True)
     while busy() and time.time() < end:
         await asyncio.sleep(0.2)
-    while _notify_q is not None and not _notify_q.empty() and time.time() < end:
+    while _notify_q is not None and (not _notify_q.empty() or _notify_busy["on"]) and time.time() < end:
         await asyncio.sleep(0.2)
 
 
@@ -3822,6 +3822,7 @@ def _contract_line(coin, cfg, res):
 # Сообщения уходят через очередь отдельной задачей: если Telegram включил флуд-лимит
 # («retry after 283»), ждёт только отправка, а покупка/вывод/продажа идут дальше.
 _notify_q = None
+_notify_busy = {"on": False}  # сообщение взято из очереди и ещё отправляется
 _tg_flood = {"until": 0.0}  # до какого времени Telegram просил не слать (общий и для спама)
 
 
@@ -3927,7 +3928,9 @@ def _with_px(text):
 
 async def _notify_worker():
     while True:
+        _notify_busy["on"] = False
         text, kb, px = await _notify_q.get()
+        _notify_busy["on"] = True
         if px:
             try:
                 await _px_fresh(px)
@@ -3957,10 +3960,12 @@ STOP_KB = InlineKeyboardMarkup(inline_keyboard=[[
     InlineKeyboardButton(text="🛑 Остановить спам", callback_data="arb_stop_spam")]])
 
 
-def alarm_start(text, pause_coin=None):
-    """pause_coin — монета, на которую бот «забивает», если спам остановили."""
+def alarm_start(text, pause_coin=None, deal=None):
+    """pause_coin — монета, на которую бот «забивает», если спам остановили. deal — сделка, о продаже которой спам:
+    в ней помним, что его остановили (иначе перезапуск бота начинал бы его заново)."""
     aid = uuid.uuid4().hex[:8]
-    alarms[aid] = {"text": _with_px(venue_text(text)), "acked": False, "pause_coin": pause_coin}
+    alarms[aid] = {"text": _with_px(venue_text(text)), "acked": bool(deal and deal.get("spam_off")),
+                   "pause_coin": pause_coin, "deal": deal and deal["coin"]}
     return aid
 
 
@@ -7543,6 +7548,7 @@ async def sell_step(d, alarm):
         if d["ladder_since"] is not None or d.get("sell_pause_until"):
             d["ladder_since"] = None
             d["sell_pause_until"] = None
+            d.pop("spam_off", None)
             if alarm["id"]:
                 alarm_end(alarm["id"])
                 alarm["id"] = None
@@ -7648,7 +7654,7 @@ async def _sell_alarm(d, alarm, target, breakeven, floor):
             f"({(price / breakeven - 1) * 100:+.2f}% к безубытку {fmt(breakeven)})"
             + (" — это пол, ниже не опускаю." if price <= floor else "."))
     if alarm["id"] is None:
-        alarm["id"] = alarm_start(text)
+        alarm["id"] = alarm_start(text, deal=d)
     else:
         alarm_update(alarm["id"], text)
 
@@ -7836,7 +7842,7 @@ async def run_rescue(r):
     не торгует ею PAUSE_SEC сек. или до /arb_resume."""
     coin, sym = r["coin"], r.get("symbol") or f"{r['coin']}usdt"
     mcoin = r.get("sell_coin") or r.get("mexc_coin") or coin
-    aid = None
+    aid, stopped = None, False
     try:
         info = await htx_symbol(sym)
         free, _ = await htx_balance(coin)
@@ -7904,12 +7910,16 @@ async def run_rescue(r):
             alarm_update(aid, text)
         while aid in alarms and not alarms[aid]["acked"]:
             await asyncio.sleep(1)
+    except asyncio.CancelledError:
+        stopped = True  # бот останавливается — продажа не закончена, продолжим после запуска
+        raise
     finally:
         if aid:
             alarm_end(aid)
-        if r in rescues:
-            rescues.remove(r)
-        await save()
+        if not stopped:
+            if r in rescues:
+                rescues.remove(r)
+            await save()
 
 
 # ================= ПОИСК НОД (RPC) =================
@@ -10765,13 +10775,15 @@ async def _stop_spam():
         if not a["acked"]:
             a["acked"] = True
             n += 1
+            if a.get("deal") in deals:
+                deals[a["deal"]]["spam_off"] = True
             c = a.get("pause_coin")
             if c:
                 arb.setdefault("paused", {})[c] = time.time() + PAUSE_SEC
                 paused.append(c)
                 if c in deals:
                     deals[c]["abandoned"] = True
-    if paused:
+    if n:
         await save()
     return n, sorted(set(paused))
 
