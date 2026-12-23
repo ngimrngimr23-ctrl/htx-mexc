@@ -254,7 +254,7 @@ arb = {
     "wd_share_trx": 25.0,   # то же для сети Tron: комиссия сети там дорогая (/arb_set fastwdtrx 25)
     "ambush": {},
     # Отказ «дорого только на Gate» с кнопкой ⚡: реальный спред чистыми от стольких % — сообщение как
-    # сигнал (пауза /cd), ниже — раз в сутки. /arb_set forcemin 0.9
+    # сигнал (пауза /cd), ниже — не пишем (видно в /arb). /arb_set forcemin 0.9
     "force_note_min_pct": 0.9,
     # Биржи для сверки цены (/arb_markets): ключи вроде binance, okx; пусто — весь рынок.
     "auto_markets": [],
@@ -5426,8 +5426,8 @@ def _stable_enough(coin):
 
 async def _refusal_note(key, coin, opp, res, ref, text):
     """Отказ «дорого только на Gate» с реальным спредом к рынку (ref — цена MEXC / медиана): кнопка
-    «⚡ Всё равно отработать» на этот спред за вычетом комиссии вывода. Реальный спред чистыми от 0.5% —
-    сообщение как обычный сигнал (пауза /cd), меньше — раз в сутки."""
+    «⚡ Всё равно отработать» на этот спред за вычетом комиссии вывода. Реальный спред чистыми от forcemin —
+    сообщение как обычный сигнал (пауза /cd), меньше — в чат не пишем, причина видна в /arb."""
     if not _stable_enough(coin):
         return  # спред держится меньше /ss секунд — такой сигнал сканер тоже не прислал бы
     kb, every = None, DAILY
@@ -5443,6 +5443,9 @@ async def _refusal_note(key, coin, opp, res, ref, text):
             kb = _force_kb(coin, net, ratio)
             if net >= D(str(arb.get("force_note_min_pct", FORCE_NOTE_MIN_PCT))):
                 every = ctx.signal_cooldown() if getattr(ctx, "signal_cooldown", None) else 600
+            else:
+                why_not[coin] = (time.time(), _html_to_text(text).split("\n")[0])
+                return
     except Exception:
         kb = None
     await note_once(key, text, every=every, kb=kb)

@@ -1795,6 +1795,37 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             print(f"[datalog] сигналы доп. бирж: {type(e).__name__} {e}", flush=True)
 
 
+MEDIAN_RECHECK_SEC = 120  # сигнал не прошёл сверку с медианой — столько монету не сверяем снова
+_median_blocked = {}      # пара → когда не прошла
+
+
+async def market_gate(pair, coin, buy_price, sell_price, spread, sell_ex, fees_pct, thr):
+    """Сверка сигнала с медианой рынка (@SpreaderApp): (слать ли, строка для сигнала). Медиана ниже цены продажи больше
+    допуска (/arb_markets pct) — задрана одна биржа: шлём, только если и до медианы чистыми остаётся порог сигнала."""
+    if not ub.is_configured():
+        return True, ""
+    try:
+        spr = await spreader_checker.check(coin, ref=buy_price)  # цена покупки, а не проверяемая цена продажи
+    except Exception as e:
+        spr = {"status": "unknown", "note": f"{type(e).__name__} {e}"}
+    if spr["status"] != "ok":
+        return True, f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
+    ok, why = spreader.verdict(spr, sell_price, spread, None, float(arbitrage.arb.get("auto_median_share", 50)))
+    median = spr.get("median")
+    real = (float(median) / buy_price - 1) * 100 if median else None
+    line = "📊 Рынок: " + html.escape(why.replace("к Gate", f"к {sell_ex}"))
+    if real is not None and (spr.get("n") or 0) > 2:
+        line += f"\n📊 Спред до медианы рынка: <b>{real:+.2f}%</b>"
+    if ok:
+        return True, line
+    if median and not 0.5 < float(median) / sell_price < 1.5:  # под этим тикером в Spreader другая монета
+        return True, "⚠️ 📊 Рынок: " + html.escape(why.replace("к Gate", f"к {sell_ex}"))
+    if real is not None and real - fees_pct >= thr:
+        return True, "⚠️ " + line
+    _median_blocked[pair] = time.time()
+    return False, line
+
+
 async def _multi_nets(data, htx_transfer, gate_contracts):
     """Функция (биржа, монета) → сети монеты с вводом/выводом в общем виде (None — биржа не отдаёт). Из кэшей."""
     dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
@@ -2357,6 +2388,10 @@ async def scanner_task():
                         c["out"] = "mp"
                         continue
 
+                if now - _median_blocked.get(pair, 0) < MEDIAN_RECHECK_SEC:
+                    c["out"] = "median"
+                    continue
+
                 # ============ ХАЛЯЛЬ (после всех дешёвых фильтров, прямо перед отправкой) ============
                 send, halal_line, halal_verdict = await halal_gate(base_coin, pair)
                 if send is None:
@@ -2369,6 +2404,16 @@ async def scanner_task():
                     # а как обычный сигнал — не чаще кулдауна /cd (и без спама в логе).
                     alert_memory[pair] = {"time": prev["time"] if prev else now, "last_msg": now,
                                           "spread": best_spread}
+                    continue
+
+                # ============ СВЕРКА С МЕДИАНОЙ РЫНКА ============
+                fee_pct = (c["withdraw_fee_usd"] / tradable_usd * 100) if c["withdraw_fee_usd"] and tradable_usd else 0
+                send, market_line = await market_gate(pair, base_coin, buy_price, sell_price, best_spread, sell_ex,
+                                                      settings["fee_htx_pct"] + settings["fee_gate_pct"] + fee_pct,
+                                                      c["threshold"])
+                if not send:
+                    debug_stats["blocked_by_median"] = debug_stats.get("blocked_by_median", 0) + 1
+                    c["out"] = "median"
                     continue
 
                 if avg_spread is None:
@@ -2457,6 +2502,8 @@ async def scanner_task():
                     contract_line,
                     "<i>Статусы перевода — со слов бирж (HTX часто неточен), сверяй перед крупным переводом.</i>",
                 ]
+                if market_line:
+                    lines.append(market_line)
                 if halal_line:
                     lines.append(halal_line)
                 # Автоарбитраж всего рынка (/arb_auto): только HTX→Gate и только подтверждённые халяль.
