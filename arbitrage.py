@@ -4388,16 +4388,28 @@ async def _amb_res(coin, cfg):
     return None
 
 
-def _amb_checked(coin, cfg=None):
+AMB_RECHECK_UP = D("1.01")    # Gate подорожал с прошлой проверки больше чем на 1% — сверяем с рынком заново
+AMB_RECHECK_DOWN = D("0.97")  # отказали на скачке, а цена вернулась — проверяем раньше, чем через 10 мин.
+
+
+def _elig_hit(coin, cfg, gate_bid):
+    """Прошлая проверка монеты, если она ещё годится: не старше 10 мин. и цена Gate с тех пор не ушла. Иначе бот
+    поднимал бы заявку вслед за скачком одной Gate по старому «рынок подтвердил» (MLK: 0.026 → 0.053 → 0.028)."""
     hit = _amb_elig.get(_elig_key(coin, cfg))
-    return bool(hit and time.time() - hit[0] < AMB_ELIG_TTL)
+    if not hit or time.time() - hit[0] >= AMB_ELIG_TTL:
+        return None
+    was = hit[3] if len(hit) > 3 else None
+    if was and gate_bid and (gate_bid > was * AMB_RECHECK_UP if hit[1] else gate_bid < was * AMB_RECHECK_DOWN):
+        return None
+    return hit
 
 
 async def _amb_eligible(coin, cfg, plan, gbids):
-    """Те же проверки, что перед покупкой (сети, вывод/депозит, адрес, контракт, MEXC, медиана), раз в 10 мин."""
+    """Те же проверки, что перед покупкой (сети, вывод/депозит, адрес, контракт, MEXC, медиана): раз в 10 мин. и при
+    каждом подорожании Gate больше чем на 1%."""
     key = _elig_key(coin, cfg)
-    hit = _amb_elig.get(key)
-    if hit and time.time() - hit[0] < AMB_ELIG_TTL:
+    hit = _elig_hit(coin, cfg, plan["gate_bid"])
+    if hit:
         return hit[1]
     opp = {"gate_bid": plan["gate_bid"], "max_price": plan["price"], "asks": [(plan["price"], D(10) ** 9)],
            "bids": gbids, "pct": coin_pct(cfg), "mode": "taker", "spread": plan["spread"]}
@@ -4406,7 +4418,7 @@ async def _amb_eligible(coin, cfg, plan, gbids):
         res = await resolve_coin(coin, cfg) if ok else None
     except Exception:
         ok, res = False, None
-    _amb_elig[key] = (time.time(), bool(ok), res)
+    _amb_elig[key] = (time.time(), bool(ok), res, plan["gate_bid"])
     return bool(ok)
 
 
@@ -4538,8 +4550,19 @@ async def _amb_account(coin, o, filled, cash):
     spread = float((gb[0][0] * dq / dc - 1) * 100) if gb and dc > 0 else None
     _dl_add("fill", lambda: {"c": coin, "ev": "amb_fill", "kind": o["kind"], "q": float(dq), "usd": float(dc),
                              "price": float(dc / dq), "spread": spread})
-    await notify(f"🎣 <b>{coin}</b>: заявка купила на HTX {fmt(dq)} шт. на {fmt(dc)}$ (ср. {fmt(dc / dq)}"
-                 + (f", до Gate {spread:+.2f}%" if spread is not None else "") + ").")
+    # Пылинки (0.0004 шт. на 0.00001$) учитываем молча: сообщение — когда их набралось на 1$.
+    mq, mc = D(o.get("quiet_q") or 0) + dq, D(o.get("quiet_c") or 0) + dc
+    if mc < 1:
+        o["quiet_q"], o["quiet_c"] = str(mq), str(mc)
+    else:
+        o.pop("quiet_q", None)
+        o.pop("quiet_c", None)
+        planned = o.get("spread")
+        now_ = float((gb[0][0] * mq / mc - 1) * 100) if gb else None
+        await notify(f"🎣 <b>{coin}</b>: заявка купила на HTX {fmt(mq)} шт. на {fmt(mc)}$ (ср. {fmt(mc / mq)}"
+                     + (f", до Gate сейчас {now_:+.2f}%" if now_ is not None else "")
+                     + (f", при постановке было {planned:+.2f}%" if planned is not None and now_ is not None
+                        and now_ < planned - 0.3 else "") + ").")
     if gb and time.time() - (_books.get(coin) or {}).get("t", 0) <= AMB_BOOK_FRESH:  # иначе решит синхронизация
         ok, why = await _amb_wd_now(coin, c, gb)
         if ok:
@@ -4813,7 +4836,7 @@ async def ambush_pass():
     first = [x for x in plans if x[0] in forced]  # ⚡ — вне лимитов и первыми
     plans = [x for x in plans if x[0] not in forced]
     for coin, cfg, pl in first + pick("live", int(arb.get("amb_live_max", 4))) + pick("small", int(arb.get("amb_small_max", 6))):
-        if not _amb_checked(coin, cfg):
+        if not _elig_hit(coin, cfg, pl["gate_bid"]):
             if new_checks >= AMB_NEW_CHECKS:
                 if coin in orders and pl["price"] >= D(orders[coin]["price"]):
                     seen.discard(coin)  # проверим на следующем проходе — пока не трогаем (ниже — снимаем сразу)
