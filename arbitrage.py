@@ -530,11 +530,19 @@ async def htx_symbol(sym):
     return info
 
 
+_seen_px = {}  # (биржа, пара) → (когда, лучший покупатель, лучший продавец): цены для строки в уведомлениях
+
+
+def _seen_book(ex, pair, bids, asks):
+    _seen_px[(ex, pair)] = (time.time(), bids[0][0] if bids else None, asks[0][0] if asks else None)
+
+
 async def htx_depth(sym):
     tick = await htx_req("GET", "/market/depth",
                          {"symbol": sym.lower(), "type": "step0"}, signed=False)
     asks = [(D(p), D(q)) for p, q in (tick or {}).get("asks", [])]
     bids = [(D(p), D(q)) for p, q in (tick or {}).get("bids", [])]
+    _seen_book("htx", sym.lower(), bids, asks)
     return bids, asks
 
 
@@ -920,7 +928,9 @@ async def by_public(path, params):
 
 async def by_depth(sym):
     r = await by_public("/v5/market/orderbook", {"category": "spot", "symbol": bysym(sym), "limit": 200})
-    return [(D(p), D(q)) for p, q in r.get("b") or []], [(D(p), D(q)) for p, q in r.get("a") or []]
+    bids, asks = [(D(p), D(q)) for p, q in r.get("b") or []], [(D(p), D(q)) for p, q in r.get("a") or []]
+    _seen_book("bybit", sym, bids, asks)
+    return bids, asks
 
 
 _by_sym_cache = {}
@@ -1064,6 +1074,7 @@ async def gate_depth(sym):
     data = await gate_req("GET", "/spot/order_book", {"currency_pair": sym, "limit": 100}, signed=False)
     bids = [(D(p), D(q)) for p, q in (data or {}).get("bids", [])]
     asks = [(D(p), D(q)) for p, q in (data or {}).get("asks", [])]
+    _seen_book("gate", sym, bids, asks)
     return bids, asks
 
 
@@ -3791,12 +3802,108 @@ async def notify(text, kb=None):
     if _notify_q is None:
         _notify_q = asyncio.Queue()
         spawn(_notify_worker())
-    _notify_q.put_nowait((text, kb))
+    _notify_q.put_nowait((text, kb, None if "сделка завершена" in text else _px_snap(text)))
+
+
+# ---------- цены покупки и продажи в каждом уведомлении о монете ----------
+
+_EX_TITLE = {"htx": "HTX", "bingx": "BingX", "gate": "Gate", "bybit": "Bybit"}
+
+
+def _px_snap(text):
+    """О какой монете сообщение и почём по ней куплено / продано — на момент сообщения (сделка может закончиться
+    раньше, чем оно уйдёт). None — сообщение не о монете."""
+    for coin in re.findall(r"<b>([A-Z0-9]{1,20})</b>", text):
+        d, cfg = deals.get(coin), arb["coins"].get(coin)
+        carry = arb.get("carry", {}).get(coin)
+        res = next((x for x in rescues if (x.get("sell_coin") or x.get("mexc_coin") or x.get("coin")) == coin), None)
+        if not (d or cfg or carry or res):
+            continue
+        c = d["cfg"] if d else cfg or {}
+        venue = (d.get("venue") if d else None) or venue_of(coin)
+        x = {"coin": coin, "buy": None, "sell": None, "sold": False,
+             "buy_at": ("bingx", coin.upper()) if is_bx(d) else ("htx", hsym(coin, c)), "sell_at": (venue, gsym(coin))}
+        if res:
+            x["buy"] = D(str(res.get("breakeven") or 0)) or None
+            sold, cash = D(str(res.get("sold") or 0)), D(str(res.get("sold_cash") or 0))
+            x["sell_at"] = ("htx", hsym(coin, c) if c else f"{res['coin']}usdt".lower())
+            if sold > 0 and cash > 0:
+                x["sell"], x["sold"] = cash / sold, True
+            elif res.get("price"):
+                x["sell"] = D(str(res["price"]))
+        elif d and _dd(d, "bought_qty") > 0:
+            x["buy"] = _dd(d, "bought_cost") / _dd(d, "bought_qty")
+        elif d and _dd(d, "unw_qty") > 0:
+            x["buy"] = _dd(d, "unw_cost") / _dd(d, "unw_qty")
+        elif d and _dd(d, "qty") > 0:
+            x["buy"] = _dd(d, "cost") / _dd(d, "qty")
+        elif carry and D(carry["qty"]) > 0:
+            x["buy"] = D(carry["cost"]) / D(carry["qty"])
+        if d and _dd(d, "sold_qty") > 0:
+            x["sell"], x["sold"] = _dd(d, "proceeds") / _dd(d, "sold_qty"), True
+        return x
+    return None
+
+
+def _px_line(x):
+    """«💱 Покупка HTX 0.3126 (куплено) → продажа Gate 0.287 (сейчас): -8.19%». Чего не знаем — «?»."""
+    buy, sell = x["buy"], x["sell"]
+    if buy is None:
+        buy = (_seen_px.get(x["buy_at"]) or (0, None, None))[2]
+    if sell is None:
+        sell = (_seen_px.get(x["sell_at"]) or (0, None, None))[1]
+    if buy is None and sell is None:
+        return ""
+    return (f"\n💱 Покупка {_EX_TITLE[x['buy_at'][0]]} <b>{_px(buy, 1) if buy else '?'}</b>"
+            f" ({'куплено' if x['buy'] is not None else 'сейчас'}) → продажа {_EX_TITLE[x['sell_at'][0]]} "
+            f"<b>{_px(sell, 1) if sell else '?'}</b> ({'продано' if x['sold'] else 'сейчас'})"
+            + (f": {(sell / buy - 1) * 100:+.2f}%" if buy and sell else ""))
+
+
+async def _px_fresh(x):
+    """Обновить цены, которых в сообщении ещё нет, если виденные старше 10 сек. Не вышло — покажем последние."""
+    async def ask(ex, pair):
+        if time.time() - (_seen_px.get((ex, pair)) or (0,))[0] < 10:
+            return
+        if ex == "htx":
+            await htx_depth(pair)
+        elif ex == "bingx":
+            await bx_depth(pair)
+        elif ex == "bybit":
+            await by_depth(pair)
+        else:
+            await gate_depth(pair)
+    todo = ([x["buy_at"]] if x["buy"] is None else []) + ([x["sell_at"]] if x["sell"] is None else [])
+    try:
+        await asyncio.wait_for(asyncio.gather(*[ask(*t) for t in todo], return_exceptions=True), 4)
+    except Exception:
+        pass
+
+
+async def price_text(coin):
+    """Строка с ценами по монете для ответов на кнопки."""
+    x = _px_snap(f"<b>{coin}</b>")
+    if not x:
+        return ""
+    await _px_fresh(x)
+    return _px_line(x)
+
+
+def _with_px(text):
+    """Для спама об аварии: цены по последним стаканам, без запросов (их обновляет сама сделка)."""
+    x = _px_snap(text)
+    return text + (_px_line(x) if x else "")
 
 
 async def _notify_worker():
     while True:
-        text, kb = await _notify_q.get()
+        text, kb, px = await _notify_q.get()
+        if px:
+            try:
+                await _px_fresh(px)
+                text += _px_line(px)
+            except Exception as e:  # без цен, но сообщение уйти должно
+                print(f"[arb] цены в сообщении: {type(e).__name__} {e}", flush=True)
         # Чат не известен (настройки сканера не прочитались) — пишем админу напрямую.
         chat = ctx.chat_get() or next(iter(ADMIN_IDS), None)
         if not chat:
@@ -3823,13 +3930,13 @@ STOP_KB = InlineKeyboardMarkup(inline_keyboard=[[
 def alarm_start(text, pause_coin=None):
     """pause_coin — монета, на которую бот «забивает», если спам остановили."""
     aid = uuid.uuid4().hex[:8]
-    alarms[aid] = {"text": venue_text(text), "acked": False, "pause_coin": pause_coin}
+    alarms[aid] = {"text": _with_px(venue_text(text)), "acked": False, "pause_coin": pause_coin}
     return aid
 
 
 def alarm_update(aid, text):
     if aid in alarms:
-        alarms[aid]["text"] = venue_text(text)
+        alarms[aid]["text"] = _with_px(venue_text(text))
 
 
 def alarm_end(aid):
@@ -4164,13 +4271,14 @@ async def spike_floor(coin, cfg, pct):
 
 
 async def spike_warn(coin):
-    """Предупреждение к ответу на ⚡: был рывок."""
+    """К ответу на ⚡: цены покупки и продажи и предупреждение, если был рывок."""
+    px = await price_text(coin)
     try:
         await asyncio.wait_for(spike_refresh(coin), 4)
     except Exception:
-        return ""
+        return px
     t = spike_text(coin)
-    return f"\n⚠️ {t}. По ⚡ покупаю всё равно." if t else ""
+    return px + (f"\n⚠️ {t}. По ⚡ покупаю всё равно." if t else "")
 
 
 @by_coin
@@ -6021,7 +6129,7 @@ async def buy_step(d):
                 if d["probe_left"] is not None:
                     d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
                 await notify(f"🟢 <b>{coin}</b>: выкупил на HTX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
-                             f"(ср. {fmt(st['cash'] / st['filled'])}, Gate bid {fmt(gbids[0][0])})")
+                             f"(ср. {fmt(st['cash'] / st['filled'])})")
             # Сколько было в стаканах при этом проценте без ограничения деньгами — отсюда видно,
             # сколько недокупили из-за баланса HTX.
             _dl_add("fill", lambda: {"c": coin, "ev": "buy", "id": d["id"], "q": float(st["filled"]),
@@ -6695,7 +6803,9 @@ async def bx_depth(coin):
     d = data.get("data") or {}
     bids = sorted(((D(str(p)), D(str(q))) for p, q, *_ in d.get("bids") or []), key=lambda x: -x[0])
     asks = sorted(((D(str(p)), D(str(q))) for p, q, *_ in d.get("asks") or []), key=lambda x: x[0])
-    return [x for x in bids if x[0] > 0 and x[1] > 0], [x for x in asks if x[0] > 0 and x[1] > 0]
+    bids, asks = [x for x in bids if x[0] > 0 and x[1] > 0], [x for x in asks if x[0] > 0 and x[1] > 0]
+    _seen_book("bingx", coin.upper(), bids, asks)
+    return bids, asks
 
 
 async def bx_place_ioc(coin, qty, price, cid):
@@ -6878,7 +6988,7 @@ async def bx_buy_step(d):
     if st["filled"] > 0:
         d["idle_since"] = None
         await notify(f"🟢 <b>{coin}</b>: выкупил на BingX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
-                     f"(ср. {fmt(st['cash'] / st['filled'])}, Gate bid {fmt(gbids[0][0])})")
+                     f"(ср. {fmt(st['cash'] / st['filled'])})")
     else:
         await _idle(d, "ордер на BingX исполняется на 0")
 
@@ -9292,7 +9402,7 @@ async def cb_force(callback: types.CallbackQuery):
     await save()
     await _alert(callback, f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю от {pct:g}% после комиссии вывода (вместо "
                            f"{cfg['pct']:g}%): продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. "
-                           f"Сверки с рынком больше не делаю." + await spike_warn(coin))
+                           f"Сверки с рынком больше не делаю." + _html_to_text(await spike_warn(coin)))
 
 
 async def _alert(callback, text):
@@ -9328,7 +9438,7 @@ async def cb_go(callback: types.CallbackQuery):
     if coin in deals:
         text = _reopen_text(coin, deals[coin], pct, FORCE_SEC)
         await save()
-        await _alert(callback, _html_to_text(text))
+        await _alert(callback, _html_to_text(text + await spike_warn(coin)))
         return
     cfg0 = arb["coins"].get(coin)
     if cfg0 is not None:
@@ -9354,7 +9464,7 @@ async def cb_go(callback: types.CallbackQuery):
             msg += " ⚠️ Автоарбитраж выключен — /arb_on"
         elif arb["dry_run"]:
             msg += " 🧪 Тестовый режим (/arb_live on)."
-        await _alert(callback, msg + await spike_warn(coin))
+        await _alert(callback, msg + _html_to_text(await spike_warn(coin)))
         return
     await callback.answer("⚡ Беру в работу")
     cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,
@@ -9429,7 +9539,7 @@ async def go_custom(chat_id, coin, net, pct):
     if coin in deals:
         text = _reopen_text(coin, deals[coin], pct, CUSTOM_GO_SEC)
         await save()
-        return text
+        return text + await spike_warn(coin)
     cfg0 = arb["coins"].get(coin)
     if cfg0 is not None:
         if cfg0.get("temp_until"):
