@@ -4618,9 +4618,105 @@ async def _amb_wd_now(coin, c, gbids):
 
 def _amb_closed(coin, o):
     """Заявка закрыта на HTX: убираем из учёта; купленное по ней — выводить при первой возможности."""
-    _amb_orders().pop(coin, None)
+    if _amb_orders().get(coin) is o:  # пока закрывали эту, могла встать новая — её не трогаем
+        _amb_orders().pop(coin)
     if D(o["filled"]) > 0:
         _carry_tried[coin] = 0
+
+
+# ---------- сторож заявок: цена Gate вживую ----------
+#
+# Проход движка — раз в ~5 сек., а пока идёт сверка с рынком (до 20+ сек.), стоящие заявки он не видит: MLK рухнула
+# быстрее, и в заявку успели продать. Сторож отдельно от прохода получает лучшего покупателя Gate по WebSocket
+# (доли секунды) и снимает заявку сразу, как только её цена перестаёт давать процент монеты.
+
+GATE_WS = "wss://api.gateio.ws/ws/v4/"
+GUARD_POLL_SEC = 2      # по монете, которой в потоке ещё не было (или продаём на Bybit), цену спрашиваем сами
+_live_bid = {}          # монета → (когда, лучший покупатель, из потока ли)
+
+
+def _live_too_dear(coin, price):
+    """По живой цене Gate покупка по price уже не даёт процент монеты (False — даёт или живой цены нет)."""
+    hit, cfg = _live_bid.get(coin), arb["coins"].get(coin)
+    if not hit or not cfg or (not hit[2] and time.time() - hit[0] > GUARD_POLL_SEC * 2):
+        return False
+    return D(price) * (1 + coin_pct(cfg) / 100) > hit[1] * _ref_ratio(cfg)
+
+
+async def _guard_cancel(coin, o):
+    try:
+        await _amb_cancel(coin, "сторож: Gate подешевел")
+        await save()
+    except Exception as e:
+        print(f"[amb] сторож {coin}: не снял заявку: {_err(e)[:120]}", flush=True)
+    finally:
+        o.pop("guarding", None)
+
+
+def _guard_check(coin):
+    """Снять заявку по монете, если живая цена Gate уже не даёт процент."""
+    o = _amb_orders().get(coin)
+    if not o or o.get("pending") or o.get("guarding") or not _live_too_dear(coin, o["price"]):
+        return
+    if time.time() - (o.get("cancel_at") or 0) < 3:
+        return  # уже снимается
+    o["guarding"] = True
+    spawn(_guard_cancel(coin, o))
+
+
+async def _guard_stream():
+    """Поток лучших цен Gate по монетам списка. Обрыв — переподключение; старые цены при этом забываем."""
+    while True:
+        try:
+            want = {c for c in arb["coins"] if venue_of(c) == "gate"}
+            if not want or not arb["enabled"]:
+                await asyncio.sleep(5)
+                continue
+            async with http().ws_connect(GATE_WS, heartbeat=15, timeout=10) as ws:
+                await ws.send_json({"time": int(time.time()), "channel": "spot.book_ticker", "event": "subscribe",
+                                    "payload": sorted(gsym(c) for c in want)})
+                while {c for c in arb["coins"] if venue_of(c) == "gate"} == want and arb["enabled"]:
+                    try:
+                        m = await ws.receive(timeout=20)
+                    except asyncio.TimeoutError:
+                        continue  # по этим монетам тихо; живость соединения проверяет heartbeat
+                    if m.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    r = json.loads(m.data)
+                    if r.get("event") == "update" and (r.get("result") or {}).get("b"):
+                        coin = r["result"]["s"].rsplit("_", 1)[0]
+                        _live_bid[coin] = (time.time(), D(r["result"]["b"]), True)
+                        _guard_check(coin)
+        except Exception as e:
+            print(f"[amb] поток цен Gate: {_err(e)[:120]}", flush=True)
+        for c in [c for c, v in _live_bid.items() if v[2]]:
+            _live_bid.pop(c)
+        await asyncio.sleep(2)
+
+
+async def _guard_poll():
+    """Подстраховка: заявки по монетам без цены в потоке — опрос; и повторная проверка всех стоящих."""
+    async def ask(coin):
+        try:
+            _live_bid[coin] = (time.time(), await _venue_bid(coin), False)
+        except Exception:
+            pass  # нет связи — спросим через GUARD_POLL_SEC
+    while True:
+        await asyncio.sleep(0.5)
+        try:
+            now = time.time()
+            old = [c for c in _amb_orders() if not (_live_bid.get(c) or (0, 0, False))[2]
+                   and now - (_live_bid.get(c) or (0,))[0] >= GUARD_POLL_SEC]
+            if old:
+                await asyncio.gather(*[ask(c) for c in old])
+            for c in list(_amb_orders()):
+                _guard_check(c)
+        except Exception as e:
+            print(f"[amb] сторож: {_err(e)[:120]}", flush=True)
+
+
+async def amb_guard_loop():
+    await asyncio.gather(_guard_stream(), _guard_poll())
 
 
 async def _amb_cancel(coin, why=""):
@@ -4740,6 +4836,8 @@ async def _amb_sync():
 
 async def _amb_place(coin, pl):
     """Ставит заявку. Сначала запись с нашим client-order-id — ответ HTX может не дойти."""
+    if _live_too_dear(coin, pl["price"]):
+        return False  # пока решали, Gate уже подешевел — по старому стакану не ставим
     cid = "amb" + uuid.uuid4().hex[:20]
     now = time.time()
     orders = _amb_orders()
@@ -10496,7 +10594,8 @@ async def start():
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
              asyncio.create_task(gate_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
-             asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop())]
+             asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
+             asyncio.create_task(amb_guard_loop())]
     if loaded:
         tasks += await _resume()
     else:
