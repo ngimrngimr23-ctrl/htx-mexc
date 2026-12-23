@@ -248,6 +248,7 @@ arb = {
     "amb_live_usd": 200.0,
     "mexc_check": False,    # сверка с MEXC перед покупкой — выключена, хватает медианы рынка (/arb_set mexc on|off)  # «живая» заявка (и ⚡) — не больше стольких $ (/arb_set liveusd 200)
     "live_gap_pct": 15.0,
+    "spike_pct": 6.0,       # рывок на Gate: рост от стольких % за минуту — нужен спред больше (0 — выключено)
     "band_pct": 15.0,
     "amb_wd_share": 15.0,
     "wd_share_trx": 25.0,   # то же для сети Tron: комиссия сети там дорогая (/arb_set fastwdtrx 25)
@@ -3993,6 +3994,185 @@ def _dl_book(coin, pct, hasks, hbids, gasks, gbids, deal=""):
         print(f"[datalog] {coin}: {type(e).__name__} {e}", flush=True)
 
 
+# ---------- рывки цены на Gate («палки») ----------
+#
+# Монеты идут до Gate ~12 мин., и после резкого рывка цена за это время часто падает обратно. Поэтому после рывка
+# нужен спред, который переживёт откат. Рывок — рост на spike_pct % и больше за ОДНУ минуту; плавный рост — не рывок.
+# Числа — из проверки 442 рывков на минутных свечах Gate (примерно 8–9 сделок из 10 выходят в плюс):
+#   до рывка             первые 5 мин.                      ещё 25 мин.
+#   стояла ровно         рывок                              половина рывка
+#   упала за сутки ≥5%   3/4 рывка                          половина рывка   (рывок — отскок)
+#   росла раньше ≥5%     рывок                              3/4 рывка        (за сутки, но не прямо перед рывком)
+#   росла прямо перед    рывок + рост за 30 мин. до него    половина этого   (рост ≥5%: это та же палка)
+# Рывков несколько — берём самый строгий. Сети, где доставка идёт около часа и дольше, на рывках не берём.
+
+SPIKE_FIRST_SEC = 5 * 60
+SPIKE_SEC = 30 * 60
+SPIKE_TREND = 5.0         # % — с какого изменения считаем, что монета росла / упала
+SPIKE_CAP = 25.0          # больше такого спреда не требуем никогда
+SPIKE_FEES = 0.4          # торговые комиссии HTX и Gate: проценты правила — чистые
+SPIKE_MIN_USD = 300       # меньше наторговали на Gate за 15 мин. — это не рывок, а одна случайная сделка
+SPIKE_SLOW_NETS = ("waves", "trx")
+SPIKE_NO = D(999)         # «не брать ни при каком спреде»
+_spike = {}               # монета → (когда спросили, [рывки])
+_spike_day = {}           # монета → (когда спросили, пятиминутные свечи за сутки)
+
+
+def spike_calc(m1, k5, now, th, step=60):
+    """Рывки за последние 30 мин. m1 — свечи по step сек. [(начало, цена закрытия, оборот $)], рост считаем за скользящую
+    минуту (на стыке двух минутных свечей рывок «разрезался» бы пополам). k5 — функция, отдающая пятиминутные
+    [(начало, цена закрытия)] (спрашиваем, только если рывок есть). Время без сделок — по прошлой цене."""
+    if not m1 or th <= 0:
+        return []
+    rows = {int(t): (float(c), float(v)) for t, c, v in m1}
+    t, end = min(rows), int(now // step * step)
+    close, vol, last = {}, {}, None
+    while t <= end:
+        if t in rows:
+            last = rows[t][0]
+        close[t], vol[t] = last, rows.get(t, (0, 0.0))[1]
+        t += step
+    hits, back = [], 60 if step >= 60 else 60 + step  # до начала минуты: внутри свечи её первую сделку не видно
+    for t in close:
+        pre = close.get(t - back)
+        if pre and now - min(now, t + step) <= SPIKE_SEC and (close[t] / pre - 1) * 100 >= th - 1e-9:
+            hits.append(((close[t] / pre - 1) * 100, t, pre))
+    out, day = [], None
+    for j, t, pre in sorted(hits, reverse=True):
+        if any(abs(t - x["t"]) < 60 for x in out):
+            continue  # тот же рывок, сдвинутый на несколько секунд, — самый большой уже взяли
+        if sum(v for x, v in vol.items() if x > t - 15 * 60) < SPIKE_MIN_USD:
+            continue
+        before = close.get(t - back - 30 * 60) or close[min(close)]
+        climb = (pre / before - 1) * 100
+        if day is None:
+            day = k5()
+        w = sorted(c for x, c in day if t - 60 - 86400 <= x <= t - 60 - 300)
+        rel = (pre / w[len(w) // 2] - 1) * 100 if w else 0.0
+        if climb >= SPIKE_TREND:
+            kind, first = "росла прямо перед рывком", ((1 + j / 100) * (1 + climb / 100) - 1) * 100
+            later = first / 2
+        elif rel >= SPIKE_TREND:
+            kind, first, later = "росла в течение дня", j, j * 0.75
+        elif rel <= -SPIKE_TREND:
+            kind, first, later = "отскок после падения", j * 0.75, j / 2
+        else:
+            kind, first, later = "до рывка стояла ровно", j, j / 2
+        out.append({"end": min(now, t + step), "t": t, "j": j, "kind": kind,
+                    "first": min(first, SPIKE_CAP), "later": min(later, SPIKE_CAP)})
+    return sorted(out, key=lambda x: x["t"])
+
+
+async def _candles(coin, sec, limit):
+    """Свечи Gate по sec сек. (10 / 60 / 300): (шаг, свечи). Пары на Gate нет (монета только на Bybit) — свечи Bybit,
+    короче минуты у неё нет. Свеча — (начало, закрытие, оборот $)."""
+    sym = gsym(coin)
+    try:
+        rows = await gate_req("GET", "/spot/candlesticks", {"currency_pair": sym, "interval": f"{sec}s" if sec < 60 else f"{sec // 60}m",
+                                                            "limit": limit}, signed=False)
+        return sec, [(int(x[0]), float(x[2]), float(x[1])) for x in rows or []]
+    except ExchangeError as e:
+        if "INVALID_CURRENCY" not in str(e):
+            raise
+    sec = max(sec, 60)
+    res = await by_public("/v5/market/kline", {"category": "spot", "symbol": bysym(sym), "interval": str(sec // 60),
+                                               "limit": limit})
+    return sec, [(int(x[0]) // 1000, float(x[4]), float(x[6])) for x in reversed(res.get("list") or [])]
+
+
+async def spike_refresh(coin, ttl=10):
+    """Свежие рывки по монете (кэш ttl сек.). Биржа не ответила — годится ответ не старше 2 мин., иначе ошибка."""
+    hit = _spike.get(coin)
+    th = float(arb.get("spike_pct", 6) or 0)
+    if th <= 0:
+        _spike.pop(coin, None)
+        return []
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    try:
+        step, m1 = await _candles(coin, 10, 480)  # 80 мин.: 30 — где ищем рывок, ещё 30 — что было до него
+        now, day = time.time(), _spike_day.get(coin)
+        found = spike_calc(m1, lambda: [(0, 0.0)], now, th, step)  # есть ли рывок вообще — без суточных свечей
+        if found:
+            if not day or now - day[0] > 600:
+                day = _spike_day[coin] = (now, [(t, c) for t, c, _ in (await _candles(coin, 300, 320))[1]])
+            found = spike_calc(m1, lambda: day[1], now, th, step)
+    except Exception:
+        if hit and time.time() - hit[0] < 120:
+            return hit[1]
+        raise
+    known = [x["t"] for x in hit[1]] if hit else []
+    for x in found:
+        if all(abs(x["t"] - k) >= 60 for k in known):
+            print(f"[spike] {coin}: +{x['j']:.1f}% за минуту, {x['kind']}: нужно {x['first']:.1f}% / {x['later']:.1f}%",
+                  flush=True)
+    _spike[coin] = (now, found)
+    return found
+
+
+def _spike_ok(cfg):
+    """Покупка по ⚡: рывок ты видел в предупреждении, правило рывков не применяем."""
+    return _forced(cfg) or bool(cfg.get("spike_ok")) or (cfg.get("spike_ok_until") or 0) > time.time()
+
+
+def _spike_now(coin):
+    """Самый строгий из рывков, которые ещё действуют: (чистый %, рывок) или None."""
+    now, best = time.time(), None
+    if float(arb.get("spike_pct", 6) or 0) <= 0:
+        return None
+    for x in (_spike.get(coin) or (0, []))[1]:
+        age = now - x["end"]
+        if age <= SPIKE_SEC:
+            need = x["first"] if age <= SPIKE_FIRST_SEC else x["later"]
+            if best is None or need > best[0]:
+                best = (need, x)
+    return best
+
+
+def spike_need(coin, cfg):
+    """Какой спред (с торговыми комиссиями) нужен сейчас из-за рывка; 0 — рывка нет или покупка по ⚡."""
+    hit = None if _spike_ok(cfg) else _spike_now(coin)
+    if not hit:
+        return D(0)
+    if cfg.get("net") in SPIKE_SLOW_NETS:
+        return SPIKE_NO
+    return D(str(round(hit[0] + SPIKE_FEES, 2)))
+
+
+def spike_text(coin, cfg=None):
+    """«рост на Gate +8.1% за минуту 3 мин. назад (…)»; '' — рывка нет."""
+    hit = _spike_now(coin)
+    if not hit:
+        return ""
+    need, x = hit
+    slow = bool(cfg) and cfg.get("net") in SPIKE_SLOW_NETS
+    return (f"рывок на Gate: +{x['j']:.1f}% за минуту, {_ago(x['end'])} назад ({x['kind']}) — "
+            + ("в этой сети монеты идут слишком долго, на рывках не беру" if slow else
+               f"сейчас нужен спред от {need:.1f}% чистыми"))
+
+
+async def spike_floor(coin, cfg, pct):
+    """Процент покупки с учётом рывка. Узнать про рывки не вышло — не покупаем (следующий шаг спросит снова)."""
+    if _spike_ok(cfg):
+        return pct
+    try:
+        await spike_refresh(coin)
+    except Exception as e:
+        print(f"[spike] {coin}: свечи не получил, не покупаю: {_err(e)[:120]}", flush=True)
+        return SPIKE_NO
+    return max(pct, spike_need(coin, cfg))
+
+
+async def spike_warn(coin):
+    """Предупреждение к ответу на ⚡: был рывок."""
+    try:
+        await asyncio.wait_for(spike_refresh(coin), 4)
+    except Exception:
+        return ""
+    t = spike_text(coin)
+    return f"\n⚠️ {t}. По ⚡ покупаю всё равно." if t else ""
+
+
 @by_coin
 async def check_opportunity(coin, cfg):
     """Спред HTX→Gate по лучшим ценам. None, если ниже минимума."""
@@ -4008,7 +4188,8 @@ async def check_opportunity(coin, cfg):
     _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
     _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
     gate_bid = gbids[0][0]
-    max_price = gate_bid * _ref_ratio(cfg) / (1 + coin_pct(cfg) / 100)
+    pct = coin_pct(cfg)
+    max_price = gate_bid * _ref_ratio(cfg) / (1 + pct / 100)
     cap = exact_cap(hpair)  # названный HTX или заведомо недостижимая цена; по мягкой оценке (+15%) не отсекаем
     if cap is not None and hasks[0][0] > cap:
         # HTX не даст купить у этих продавцов (потолок цены) — ордер «купить сразу» уйдёт впустую.
@@ -4019,12 +4200,32 @@ async def check_opportunity(coin, cfg):
         hasks = await without_my_asks(hpair, hasks)
         if not hasks:
             return None
-    base = {"gate_bid": gate_bid, "max_price": max_price, "asks": hasks, "bids": gbids, "pct": coin_pct(cfg)}
+    if hasks[0][0] <= max_price:
+        # Был рывок на Gate — нужен спред больше обычного.
+        need = await spike_floor(coin, cfg, pct)
+        if need > pct:
+            top = gate_bid * _ref_ratio(cfg) / (1 + need / 100)
+            if hasks[0][0] > top:
+                await _spike_note(coin, cfg, hasks, gbids, max_price, pct)
+                return None
+            pct, max_price = need, top
+    base = {"gate_bid": gate_bid, "max_price": max_price, "asks": hasks, "bids": gbids, "pct": pct}
     if hasks[0][0] <= max_price:
         # Продавцы в пределах процента — можно выкупать сразу.
         return dict(base, mode="taker", spread=(gate_bid - hasks[0][0]) / hasks[0][0] * 100)
     # Своих ордеров на покупку в стакане не держим: покупаем только у продавцов.
     return None
+
+
+async def _spike_note(coin, cfg, hasks, gbids, max_price, pct):
+    """Спред монеты есть, но после рывка его мало: причина — в /arb, а если было что покупать — и в чат."""
+    spread = (gbids[0][0] / hasks[0][0] - 1) * 100
+    why = spike_text(coin, cfg) or "не получил свечи Gate — не знаю, был ли рывок"
+    why_not[coin] = (time.time(), f"спред {spread:.2f}%, но {why}")
+    if not _spike_now(coin) or plan_buy(hasks, max_price, D(10) ** 6, gbids, pct)[1] < 10:
+        return
+    await note_once(f"spike:{coin}", f"📈 <b>{coin}</b>: спред {spread:.2f}%, но {why}. Пока не покупаю.",
+                    every=SPIKE_SEC, kb=_force_kb(coin, pct))
 
 
 def plan_buy(asks, max_price, budget, bids=None, pct=None):
@@ -4413,7 +4614,7 @@ async def _amb_eligible(coin, cfg, plan, gbids):
     if hit:
         return hit[1]
     opp = {"gate_bid": plan["gate_bid"], "max_price": plan["price"], "asks": [(plan["price"], D(10) ** 9)],
-           "bids": gbids, "pct": coin_pct(cfg), "mode": "taker", "spread": plan["spread"]}
+           "bids": gbids, "pct": plan["pct"], "mode": "taker", "spread": plan["spread"]}
     try:
         ok = await try_start(coin, cfg, opp, check_only=True, ignore_funds=True)
         res = await resolve_coin(coin, cfg) if ok else None
@@ -4457,7 +4658,9 @@ async def _amb_plan(coin, cfg, b):
         return None  # депозит на Bybit ещё не проверен — сначала маленькая сделка, заявок не ставим
     info = await htx_symbol(hpair)
     tick, step = info["tick"], info["step"]
-    pct = coin_pct(cfg)
+    pct = coin_pct(cfg, coin)
+    if pct >= SPIKE_NO:
+        return None  # рывок, а сеть монеты медленная
     gate_bid = gbids[0][0]
     best_bid = hbids[0][0] if hbids else D(0)
     best_ask = hasks[0][0]
@@ -4499,7 +4702,11 @@ async def _amb_plan(coin, cfg, b):
     qty = clamp_qty(info, round_down(usd / price, step), price)  # больше лимита HTX на ордер не поставить
     if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
         return None
-    return {"kind": "live" if live else "small", "price": price, "qty": qty, "usd": qty * price,
+    if await spike_floor(coin, cfg, pct) > pct:
+        if spike_need(coin, cfg) <= pct:
+            return None  # про рывки узнать не вышло
+        return await _amb_plan(coin, cfg, b)  # был рывок на Gate — цена заявки ниже, под больший спред
+    return {"kind": "live" if live else "small", "pct": pct, "price": price, "qty": qty, "usd": qty * price,
             "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
             "info": info, "fee_known": wd_fee is not None}
 
@@ -4641,12 +4848,12 @@ def _live_too_dear(coin, price):
     hit, cfg = _live_bid.get(coin), arb["coins"].get(coin)
     if not hit or not cfg or (not hit[2] and time.time() - hit[0] > GUARD_POLL_SEC * 2):
         return False
-    return D(price) * (1 + coin_pct(cfg) / 100) > hit[1] * _ref_ratio(cfg)
+    return D(price) * (1 + coin_pct(cfg, coin) / 100) > hit[1] * _ref_ratio(cfg)
 
 
 async def _guard_cancel(coin, o):
     try:
-        await _amb_cancel(coin, "сторож: Gate подешевел")
+        await _amb_cancel(coin, "сторож: Gate подешевел или был рывок")
         await save()
     except Exception as e:
         print(f"[amb] сторож {coin}: не снял заявку: {_err(e)[:120]}", flush=True)
@@ -4839,6 +5046,9 @@ async def _amb_place(coin, pl):
     """Ставит заявку. Сначала запись с нашим client-order-id — ответ HTX может не дойти."""
     if _live_too_dear(coin, pl["price"]):
         return False  # пока решали, Gate уже подешевел — по старому стакану не ставим
+    cfg_ = arb["coins"].get(coin)
+    if cfg_ and await spike_floor(coin, cfg_, D(pl["pct"])) > D(pl["pct"]):
+        return False  # пока решали, на Gate случился рывок — цену посчитаем заново
     cid = "amb" + uuid.uuid4().hex[:20]
     now = time.time()
     orders = _amb_orders()
@@ -5162,7 +5372,7 @@ async def _sellers_enough(coin, cfg, opp, res):
     bank = await _bank()
     if cfg.get("probe"):
         bank = min(bank, D(str(cfg["probe"])))  # проба купит не больше суммы пробы
-    ok, qty, cost = _sellers_tradable(opp["asks"], D(str(opp["gate_bid"])) * _ref_ratio(cfg), coin_pct(cfg),
+    ok, qty, cost = _sellers_tradable(opp["asks"], D(str(opp["gate_bid"])) * _ref_ratio(cfg), coin_pct(cfg, coin),
                                       opp["bids"], exact_cap(hsym(coin, cfg)), min_value, need, have_q,
                                       fee=full_fee(res.get("htx_fee"), res.get("gas_usd"), opp["gate_bid"]),
                                       carry_cost=D(carry["cost"]) if carry else D(0),
@@ -5331,8 +5541,8 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                               f"пропускаю.", every=DAILY)
         return False
     extra = fee_extra_pct(fees_q, opp["gate_bid"], have)
-    pct_eff = coin_pct(cfg)
-    forced = pct_eff != D(str(cfg["pct"]))
+    pct_eff = coin_pct(cfg, coin)
+    forced = coin_pct(cfg) != D(str(cfg["pct"]))
     if D(str(opp["spread"])) < pct_eff + extra:
         if not check_only:
             await note_once(f"fee:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но комиссии (вывод с HTX и сеть) "
@@ -5369,10 +5579,12 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     d = new_deal(coin, cfg, res)
     if forced:
         # «⚡ Всё равно отработать» — одна сделка с меньшим процентом; комиссия вывода учитывается как обычно.
-        d["cfg"]["pct"] = float(pct_eff)
+        d["cfg"]["pct"] = float(coin_pct(cfg))
         if cfg.get("force_ratio"):
             d["cfg"]["deal_ratio"] = cfg["force_ratio"]  # процент сделки — от цены рынка, как на кнопке
+    d["cfg"]["spike_ok"] = _spike_ok(cfg)
     for c_ in (cfg, d["cfg"]):
+        c_.pop("spike_ok_until", None)
         c_.pop("force_until", None)
         c_.pop("force_pct", None)
         c_.pop("force_ratio", None)
@@ -5705,6 +5917,9 @@ async def buy_step(d):
     # всю партию: уже купленное + оставшиеся деньги) чистыми остаётся заданный %.
     # buy_pct — процент докупки по «⚡» в уже идущую сделку (цель продажи остаётся от cfg["pct"]).
     buy_pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(cfg["pct"])
+    by_button = d.get("buy_pct") and d.get("buy_until", 0) > time.time()
+    if not by_button and hasks and hasks[0][0] <= gbids[0][0] * _ref_ratio(cfg) / (1 + buy_pct / 100):
+        buy_pct = await spike_floor(coin, cfg, buy_pct)  # рывок на Gate — нужен спред больше
     pct = buy_pct
     fees_q = full_fee(d["wd_fee"], d.get("gas_usd"), gbids[0][0]) if d.get("wd_fee") is not None else None
     if fees_q is not None:
@@ -6604,6 +6819,9 @@ async def bx_buy_step(d):
     free_usdt, _ = await bx_balance("USDT")
     budget = free_usdt * D("0.995")
     pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(str(cfg["pct"]))
+    by_button = d.get("buy_pct") and d.get("buy_until", 0) > time.time()
+    if not by_button and asks and asks[0][0] <= gbids[0][0] * _ref_ratio(cfg) / (1 + pct / 100):
+        pct = await spike_floor(coin, cfg, pct)  # рывок на Gate — нужен спред больше
     if _worth_withdrawing(d, gbids[0][0]):
         await bx_withdraw_batch(d)
         if not d["buying"]:
@@ -6901,7 +7119,7 @@ async def bx_start(coin, pct, secs=0, auto=False):
                        f"{html.escape(route['net'])} → <code>{html.escape(address)}</code>"
                        + (f" memo <code>{html.escape(memo)}</code>" if memo else "")
                        + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb_live on")
-    cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto)}
+    cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto), "spike_ok": not auto}
     d = new_deal(coin, cfg, {"token": None})
     d.update(venue="gate", buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
     if secs:
@@ -6956,6 +7174,13 @@ async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok):
         return head + "не беру — чистый спред ниже порога %s%% (/arb_auto)" % fmt(need)
     if not market_ok:
         return head + "не беру — рынок (медиана) не подтвердил цену"
+    try:
+        await spike_refresh(coin.upper())
+    except Exception as e:
+        return head + "не беру — не получил свечи Gate: " + html.escape(_err(e)[:80])
+    hit = _spike_now(coin.upper())
+    if hit and D(str(net_spread)) < D(str(hit[0])):
+        return head + "не беру — " + spike_text(coin.upper())
     ok, text = await bx_start(coin, float(need) + float(trade_fees), 0, auto=True)
     return head + (("<b>взял в работу</b>, покупаю при чистом спреде ≥ %s%%" % fmt(need)) if ok
                    else "не беру — " + re.sub(r"<[^>]+>", "", text)[:200])
@@ -9018,11 +9243,13 @@ async def cb_add(callback: types.CallbackQuery):
         reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: процент, например 2.5"))
 
 
-def coin_pct(cfg):
-    """Процент монеты; в окно «⚡ Всё равно отработать» — пониженный (до первой сделки)."""
+def coin_pct(cfg, coin=None):
+    """Процент монеты; в окно «⚡ Всё равно отработать» — пониженный (до первой сделки). С coin — ещё и с учётом
+    рывка цены на Gate (spike_need, по последним известным свечам)."""
     if (cfg.get("force_until") or 0) > time.time() and cfg.get("force_pct"):
         return D(str(cfg["force_pct"]))
-    return D(str(cfg["pct"]))
+    pct = D(str(cfg["pct"]))
+    return max(pct, spike_need(coin, cfg)) if coin else pct
 
 
 def _force_kb(coin, net_now, ratio=None):
@@ -9065,7 +9292,7 @@ async def cb_force(callback: types.CallbackQuery):
     await save()
     await _alert(callback, f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю от {pct:g}% после комиссии вывода (вместо "
                            f"{cfg['pct']:g}%): продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. "
-                           f"Сверки с рынком больше не делаю.")
+                           f"Сверки с рынком больше не делаю." + await spike_warn(coin))
 
 
 async def _alert(callback, text):
@@ -9119,21 +9346,24 @@ async def cb_go(callback: types.CallbackQuery):
             msg = (f"⚡ {coin}: {FORCE_SEC // 60} мин. покупаю от {pct:g}% (вместо её {cfg0['pct']:g}%): "
                    f"продавцы есть — выкупаю, нет — ставлю заявку первым в покупателях. Сверки с рынком не делаю.")
         else:
+            cfg0["spike_ok_until"] = time.time() + FORCE_SEC
+            await save()
             msg = (f"⚡ {coin}: её процент в списке ({cfg0['pct']:g}%) и так не выше {pct:g}% — "
                    f"покупаю, как только спред до него дойдёт.")
         if not arb["enabled"]:
             msg += " ⚠️ Автоарбитраж выключен — /arb_on"
         elif arb["dry_run"]:
             msg += " 🧪 Тестовый режим (/arb_live on)."
-        await _alert(callback, msg)
+        await _alert(callback, msg + await spike_warn(coin))
         return
     await callback.answer("⚡ Беру в работу")
     cfg = {"pct": pct, "net": net, "probe": 0, "htx_chain": None, "gate_net": None,
-           "temp_until": time.time() + AUTO_TTL}
+           "temp_until": time.time() + AUTO_TTL, "spike_ok_until": time.time() + AUTO_TTL}
     text = await add_coin(coin, cfg)
     if coin in arb["coins"]:
         text += (f"\n⚡ Отрабатываю сейчас: покупаю, пока спред ≥ {pct:g}% (чистыми ≈ порог сигнала). "
                  f"Если за {AUTO_TTL // 60} мин. сделки не будет — монета уберётся из списка сама.")
+        text += await spike_warn(coin)
         if not arb["enabled"]:
             text += "\n⚠️ Автоарбитраж выключен — включи /arb_on, иначе покупки не будет"
         elif arb["dry_run"]:
@@ -9219,6 +9449,7 @@ async def go_custom(chat_id, coin, net, pct):
             return text
         text += (f"\n⚡ Отрабатываю {CUSTOM_GO_SEC // 60} мин.: покупаю, пока спред ≥ {pct:g}%, сверки с рынком не делаю. "
                  f"Сделки не будет — монета уберётся из списка сама.")
+    text += await spike_warn(coin)
     if not arb["enabled"]:
         text += "\n⚠️ Автоарбитраж выключен — /arb_on"
     elif arb["dry_run"]:
@@ -9243,8 +9474,8 @@ async def cb_bx_go(callback: types.CallbackQuery):
         return
     ctx.chat_set(callback.message.chat.id)
     await callback.answer("⚡ Проверяю BingX")
-    _, text = await bx_start(coin, pct, FORCE_SEC)
-    await ctx.bot.send_message(callback.message.chat.id, text, parse_mode="HTML")
+    ok, text = await bx_start(coin, pct, FORCE_SEC)
+    await ctx.bot.send_message(callback.message.chat.id, text + (await spike_warn(coin) if ok else ""), parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("bxgox:"))
@@ -9282,7 +9513,8 @@ async def pending_add_reply(message: types.Message):
         ctx.chat_set(message.chat.id)
         pct = round(net_pct + g["fees"], 4)
         if g.get("ex") == "bingx":
-            await message.answer((await bx_start(g["coin"], pct, CUSTOM_GO_SEC))[1], parse_mode="HTML")
+            ok, text = await bx_start(g["coin"], pct, CUSTOM_GO_SEC)
+            await message.answer(text + (await spike_warn(g["coin"]) if ok else ""), parse_mode="HTML")
             return
         await message.answer(await go_custom(message.chat.id, g["coin"], g["net"], pct), parse_mode="HTML")
         return
@@ -9873,6 +10105,23 @@ async def cmd_set(message: types.Message, command: CommandObject):
         arb["mexc_check"] = args[1].lower() == "on"
         await save()
         await message.answer(f"✅ Сверка с MEXC перед покупкой: {'включена' if arb['mexc_check'] else 'выключена (только медиана рынка)'}")
+        return
+    if args and args[0].lower() == "spike":
+        if len(args) == 2:
+            v = args[1].lower().replace(",", ".").replace("%", "")
+            try:
+                arb["spike_pct"] = {"on": 6.0, "off": 0.0}[v] if v in ("on", "off") else float(v)
+                if not 0 <= arb["spike_pct"] <= 100:
+                    raise ValueError
+            except ValueError:
+                arb["spike_pct"] = 6.0
+                await message.answer("Пример: /arb_set spike 6 · /arb_set spike off")
+                return
+            _spike.clear()
+            await save()
+        v = float(arb.get("spike_pct", 6) or 0)
+        await message.answer(f"📈 Рывок на Gate: рост от {v:g}% за минуту — 30 мин. нужен спред больше обычного."
+                             if v else "📈 Правило рывков выключено — /arb_set spike on")
         return
     if len(args) == 2 and args[0].lower() == "depth" and args[1].lower() in ("on", "off"):
         arb["book_depth"] = args[1].lower() == "on"
