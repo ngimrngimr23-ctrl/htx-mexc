@@ -28,6 +28,7 @@ CHECKS = {
     "Gate": "https://api.gateio.ws/api/v4/spot/time",
     "Bybit": "https://api.bybit.com/v5/market/time",
     "BingX": "https://open-api.bingx.com/openApi/spot/v1/common/symbols?symbol=BTC-USDT",
+    "Bitunix": "https://openapi.bitunix.com/api/spot/v1/market/last_price?symbol=BTCUSDT",
     "DigiFinex": "https://openapi.digifinex.com/v3/ping",
     "Telegram": "https://api.telegram.org/",
     "GitHub": "https://api.github.com/",
