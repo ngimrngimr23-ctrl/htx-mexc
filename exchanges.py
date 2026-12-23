@@ -1,4 +1,4 @@
-"""Публичные данные дополнительных бирж для сканера (без ключей): BingX, DigiFinex, Bybit.
+"""Публичные данные дополнительных бирж для сканера (без ключей): BingX, DigiFinex, Bybit, Bitunix.
 
 Формат цен как у Gate/HTX в сканере: {"BTCUSDT": {"bid", "ask", "vol", "bid_qty", "ask_qty"}},
 vol — оборот за сутки в USDT. Стакан: (bids, asks) — [(цена, кол-во)], bids по убыванию,
@@ -6,6 +6,7 @@ asks по возрастанию. Сети: {"МОНЕТА": [{"names", "withdra
 (fee — в монетах; None — неизвестно). Где биржа без ключа сетей не отдаёт — None.
 """
 
+import asyncio
 import hashlib
 import hmac
 import os
@@ -17,9 +18,9 @@ import aiohttp
 TIMEOUT = aiohttp.ClientTimeout(total=15)
 DEPTH_TIMEOUT = aiohttp.ClientTimeout(total=8)
 
-TITLES = {"bingx": "BingX", "digifinex": "DigiFinex", "bybit": "Bybit"}
+TITLES = {"bingx": "BingX", "digifinex": "DigiFinex", "bybit": "Bybit", "bitunix": "Bitunix"}
 # Комиссия тейкера на споте, % (стандартная, без скидок).
-TAKER_FEE = {"bingx": 0.1, "digifinex": 0.2, "bybit": 0.1}
+TAKER_FEE = {"bingx": 0.1, "digifinex": 0.2, "bybit": 0.1, "bitunix": 0.1}
 # Состояние последнего запроса цен по бирже — для /ex и /debug.
 status = {k: {"ok": False, "pairs": 0, "err": "ещё не запрашивал", "ts": 0.0} for k in TITLES}
 
@@ -96,7 +97,83 @@ async def tickers_bybit(session):
     return out
 
 
-TICKERS = {"bingx": tickers_bingx, "digifinex": tickers_digifinex, "bybit": tickers_bybit}
+# Bitunix запросом «все цены сразу» не отдаёт — только стакан по одной паре. Поэтому цены собирает фоновый обход:
+# все пары по кругу (~10 запросов в сек., круг меньше минуты). Перед сигналом сканер всё равно берёт свежий стакан.
+BITUNIX_URL = "https://openapi.bitunix.com/api/spot/v1"
+BITUNIX_WORKERS = 4
+BITUNIX_GAP = 0.15          # пауза каждого из них между запросами, сек.
+BITUNIX_FRESH = 150         # цена старше — не показываем
+BITUNIX_VOL_TTL = 3600      # объём за сутки — по часовым свечам, раз в час
+_bitunix = {"asked": 0.0, "task": None, "px": {}, "vol": {}, "pairs": [], "pairs_ts": 0.0, "err": None}
+
+
+async def _bitunix_get(session, path):
+    d = await _get(session, BITUNIX_URL + path, DEPTH_TIMEOUT)
+    if str(d.get("code")) != "0":
+        raise RuntimeError(f"{d.get('code')} {str(d.get('msg'))[:100]}")
+    return d.get("data")
+
+
+def _bitunix_book(d):
+    d = d or {}
+    return _book([(x.get("price"), x.get("volume")) for x in d.get("bids") or []],
+                 [(x.get("price"), x.get("volume")) for x in d.get("asks") or []])
+
+
+async def _bitunix_pair(session, pair):
+    """Обновить одну пару: лучшие цены и (раз в час) оборот за сутки."""
+    c, now = _bitunix, time.time()
+    if now - c["vol"].get(pair, (0,))[0] > BITUNIX_VOL_TTL:
+        rows = await _bitunix_get(session, f"/market/kline?symbol={pair}&interval=60")
+        c["vol"][pair] = (now, sum(_f(r.get("volume")) * _f(r.get("close")) for r in (rows or [])[:24]))
+    bids, asks = _bitunix_book(await _bitunix_get(session, f"/market/depth?symbol={pair}"))
+    if bids and asks:
+        c["px"][pair] = (time.time(), {"bid": bids[0][0], "ask": asks[0][0], "vol": c["vol"][pair][1],
+                                       "bid_qty": bids[0][1], "ask_qty": asks[0][1]})
+    else:
+        c["px"].pop(pair, None)
+
+
+async def _bitunix_loop(session):
+    """Обход пар, пока сканер спрашивает цены (биржу выключили в /ex — обход сам остановится)."""
+    c = _bitunix
+    while time.time() - c["asked"] < 120:
+        try:
+            if time.time() - c["pairs_ts"] > 3600 or not c["pairs"]:
+                rows = await _bitunix_get(session, "/common/coin_pair/list")
+                c["pairs"] = [str(r.get("symbol", "")).upper() for r in rows or []
+                              if str(r.get("quote")).upper() == "USDT" and str(r.get("isOpen")) == "1"]
+                c["pairs_ts"] = time.time()
+            queue, bad = list(reversed(c["pairs"])), {"n": 0, "err": None}
+
+            async def worker():
+                while queue and bad["n"] < 20 and time.time() - c["asked"] < 120:
+                    try:
+                        await _bitunix_pair(session, queue.pop())
+                        bad["n"] = 0
+                    except Exception as e:  # одна пара не ответила — остальные обходим; подряд 20 — биржа недоступна
+                        bad.update(n=bad["n"] + 1, err=str(e) or type(e).__name__)
+                    await asyncio.sleep(BITUNIX_GAP)
+
+            await asyncio.gather(*[worker() for _ in range(BITUNIX_WORKERS)])
+            c["err"] = bad["err"] if bad["n"] >= 20 else None
+        except Exception as e:
+            c["err"] = str(e) or type(e).__name__
+        await asyncio.sleep(30 if c["err"] else 1)
+
+
+async def tickers_bitunix(session):
+    c = _bitunix
+    c["asked"] = time.time()
+    if c["task"] is None or c["task"].done():
+        c["task"] = asyncio.create_task(_bitunix_loop(session))
+    out = {p: v for p, (t, v) in list(c["px"].items()) if time.time() - t < BITUNIX_FRESH}
+    if not out:
+        raise RuntimeError(c["err"] or "собираю цены, первый круг — около минуты")
+    return out
+
+
+TICKERS = {"bingx": tickers_bingx, "digifinex": tickers_digifinex, "bybit": tickers_bybit, "bitunix": tickers_bitunix}
 
 
 async def tickers(session, ex):
@@ -133,6 +210,8 @@ async def book(session, ex, pair):
                            DEPTH_TIMEOUT)
             r = d.get("result") or {}
             return _book(r.get("b"), r.get("a"))
+        if ex == "bitunix":
+            return _bitunix_book(await _bitunix_get(session, f"/market/depth?symbol={pair}"))
     except Exception:
         return None
     return None
@@ -141,7 +220,7 @@ async def book(session, ex, pair):
 # ---------- сети и комиссии вывода ----------
 
 _nets_cache = {"digifinex": {"ts": 0.0, "data": {}}, "bingx": {"ts": 0.0, "data": {}, "err": None},
-               "bybit": {"ts": 0.0, "data": {}, "err": None}}
+               "bybit": {"ts": 0.0, "data": {}, "err": None}, "bitunix": {"ts": 0.0, "data": {}}}
 
 # Ключ BingX только на чтение — нужен лишь для сетей, депозита/вывода и комиссий (/arb_key bingx).
 BINGX = {"key": os.environ.get("BINGX_API_KEY", "").strip(), "secret": os.environ.get("BINGX_API_SECRET", "").strip(),
@@ -280,6 +359,33 @@ async def nets_bingx(session):
             c.update(ts=time.time() - NETS_TTL + 120, err=str(e)[:150])  # повторим через 2 мин.
     return c["data"]
 NETS_TTL = 30 * 60
+
+
+async def nets_bitunix(session):
+    """Сети Bitunix (публично): {МОНЕТА: [...]}; при ошибке — прошлые."""
+    c = _nets_cache["bitunix"]
+    if time.time() - c["ts"] > NETS_TTL or not c["data"]:
+        if time.time() - c.get("try", 0) < 120:
+            return c["data"]
+        c["try"] = time.time()
+        try:
+            out = {}
+            for r in await _bitunix_get(session, "/common/coin/coin_network/list") or []:
+                lst = []
+                for n in r.get("networks") or []:
+                    chain, ca = str(n.get("chain") or ""), str(n.get("contractAddress") or "")
+                    names = [chain, str(n.get("name") or "")]
+                    if "_" in chain and not chain.startswith("BTC_"):
+                        names.append(chain.split("_")[0])  # BSC_BNB → BSC, BASE_ETH → BASE
+                    lst.append({"names": names, "withdraw": str(n.get("withdrawOpen")) == "1",
+                                "deposit": str(n.get("depositOpen")) == "1",
+                                "fee": _f(n.get("withdrawFee")) if n.get("withdrawFee") not in (None, "") else None,
+                                "ca": ca if ca and ca.upper() != "MAIN" else None})
+                out[str(r.get("name", "")).upper()] = lst
+            c.update(ts=time.time(), data=out)
+        except Exception as e:
+            print(f"[bitunix] сети: {type(e).__name__} {e}", flush=True)
+    return c["data"]
 
 
 async def nets_digifinex(session, prices):

@@ -133,8 +133,8 @@ settings = {
 
     # На каких биржах покупать и на каких продавать в сигналах (меню «⚙️ Биржи», /ex). Доп. биржи —
     # публичные данные без ключей; связка B→S проходит, только если B есть в «покупке», а S — в «продаже».
-    "buy_ex": {"htx": True, "gate": True, "bingx": True, "digifinex": True, "bybit": True},
-    "sell_ex": {"htx": True, "gate": True, "bingx": True, "digifinex": True, "bybit": True},
+    "buy_ex": {"htx": True, "gate": True, "bingx": True, "digifinex": True, "bybit": True, "bitunix": True},
+    "sell_ex": {"htx": True, "gate": True, "bingx": True, "digifinex": True, "bybit": True, "bitunix": False},
 
     "chat_id": None,
     "channel_id": None,
@@ -622,7 +622,7 @@ def ex_menu_text():
     lines.append("Сети BingX: " + ("✅ по ключу" if exchanges.BINGX["key"] and not bx.get("err") else
                                    f"⚠️ {html.escape(str(bx.get('err')))}" if exchanges.BINGX["key"] else
                                    "❔ нужен ключ только на чтение — /arb_key bingx КЛЮЧ СЕКРЕТ"))
-    lines += ["", "HTX → Gate — основная связка (и автоарбитраж). Связки с BingX, DigiFinex, Bybit — только сигналы "
+    lines += ["", "HTX → Gate — основная связка (и автоарбитраж). Связки с BingX, DigiFinex, Bybit, Bitunix — только сигналы "
               "для ручной сделки. Сигнал не придёт, если на одной из бирж перевод закрыт (/tr)."]
     return "\n".join(lines)
 
@@ -1690,7 +1690,7 @@ def htx_unbuyable(hpair, ask):
 
 
 async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts):
-    """Сигналы по связкам с дополнительными биржами (BingX, DigiFinex, Bybit): покупка на одной,
+    """Сигналы по связкам с дополнительными биржами (BingX, DigiFinex, Bybit, Bitunix): покупка на одной,
     продажа на другой, хотя бы одна из двух — новая. Фильтры те же, что у основного сканера:
     объём, ЧС/мут, кулдаун, чистый спред по стакану после комиссий, /mt, /mp, сеть, халяль.
     Только сигналы: автоарбитраж по-прежнему HTX→Gate."""
@@ -1800,6 +1800,7 @@ async def _multi_nets(data, htx_transfer, gate_contracts):
     dfx = await exchanges.nets_digifinex(http_session, data.get("digifinex", {})) if "digifinex" in data else {}
     bxn = await exchanges.nets_bingx(http_session) if "bingx" in data else {}
     byn = await exchanges.nets_bybit(http_session) if "bybit" in data else {}
+    bun = await exchanges.nets_bitunix(http_session) if "bitunix" in data else {}
 
     def nets(ex, coin):
         if ex == "htx":
@@ -1812,6 +1813,8 @@ async def _multi_nets(data, htx_transfer, gate_contracts):
             return bxn.get(coin) or None  # только с ключом /arb_key bingx
         if ex == "bybit":
             return byn.get(coin) or None  # только с ключом /arb_key bybit
+        if ex == "bitunix":
+            return bun.get(coin) or None
         return None
     return nets
 
@@ -1836,6 +1839,14 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
         if not bbook or not sbook:
             _log(pair, b, sl, sp, "book")
             continue
+        if "bitunix" in (b, sl):
+            # Цены Bitunix собраны обходом и могут отставать на минуту — дальше считаем и пишем по свежим стаканам.
+            if not bbook[1] or not sbook[0]:
+                _log(pair, b, sl, sp, "book")
+                continue
+            qb = dict(qb, ask=bbook[1][0][0], bid=bbook[0][0][0] if bbook[0] else qb["bid"])
+            qs = dict(qs, bid=sbook[0][0][0], ask=sbook[1][0][0] if sbook[1] else qs["ask"])
+            sp = (qs["bid"] - qb["ask"]) / qb["ask"] * 100
         route = sq.find_route_any(nets(b, coin), nets(sl, coin))
         _log(pair, b, sl, sp, "?", route=route.get("state"), ca=route.get("contract"))
         if settings["check_contracts"] and route["contract"] == "mismatch":
@@ -2520,6 +2531,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb_sell", "🤖 Где продавать монету: WAVES bybit · gate"),
     ("arb_pct", "🤖 Новый % у монет: PEPE 2.5 · all 3"),
     ("arb_del", "🤖 Убрать монету"),
+    ("arb_stop", "🆘 Прекратить покупку монеты: DIA"),
     ("arb_on", "🤖 Включить автоторговлю"),
     ("arb_off", "🤖 Выключить автоторговлю"),
     ("arb_live", "🤖 Реальные сделки on / тест off"),

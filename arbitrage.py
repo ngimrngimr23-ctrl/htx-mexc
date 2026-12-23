@@ -4515,7 +4515,24 @@ SELL_HOLD_SEC = 90
 SELL_PAUSE_SEC = 30
 
 
+STOP_WHY = "остановлено командой /arb_stop"
+
+
+def coin_stopped(coin):
+    """Покупку монеты остановили командой /arb_stop — до /arb_resume или ⚡."""
+    return coin in (arb.get("stopped") or {})
+
+
+def _unstop(coin):
+    """⚡ или /arb_add после /arb_stop — покупать снова."""
+    (arb.get("stopped") or {}).pop(coin, None)
+    if coin in deals:
+        deals[coin].pop("stop_req", None)
+
+
 def coin_paused(coin):
+    if coin_stopped(coin):
+        return True
     until = arb.setdefault("paused", {}).get(coin)
     if until and time.time() < until:
         return True
@@ -4561,11 +4578,12 @@ async def engine_loop():
                                                            f"{html.escape(_err(e))}", every=DAILY)
                 for c in list(arb.get("carry", {})):
                     # По монете стоит заявка — купленное копим до её конца (или до вывода при спреде ≥ 7%).
-                    if c in arb["coins"] and c not in deals and not coin_paused(c) and c not in _amb_orders():
+                    if c in arb["coins"] and c not in deals and (coin_stopped(c) or not coin_paused(c)) and c not in _amb_orders():
                         await flush_carry(c, arb["coins"][c])
                 for c in arb["coins"]:
                     if coin_paused(c):
-                        why_not[c] = (time.time(), "на паузе после /stop аварии — /arb_resume")
+                        why_not[c] = (time.time(), f"{STOP_WHY} — /arb_resume {c}" if coin_stopped(c) else
+                                      "на паузе после /stop аварии — /arb_resume")
                 now = time.time()
                 for c in arb["coins"]:
                     if _gone.get(c, 0) > now:
@@ -6006,6 +6024,9 @@ async def buy_step(d):
             d["ioc"] = None
 
     await _sync_order(d)
+    if d.pop("stop_req", None) or coin_stopped(coin):  # исполнения последнего ордера уже учтены
+        await _stop_buying(d, STOP_WHY)
+        return
 
     (gbids, gasks), (hbids, hasks) = await asyncio.gather(gate_depth(gsym(coin)), htx_depth(hpair))
     if not gbids:
@@ -6923,6 +6944,9 @@ async def bx_buy_step(d):
                 return
             _bx_take_fill(d, st)
             d["ioc"] = None
+    if d.pop("stop_req", None) or coin_stopped(coin):
+        await _stop_buying(d, STOP_WHY)
+        return
     (gbids, _), (_, asks) = await asyncio.gather(gate_depth(gsym(coin)), bx_depth(coin))
     if not gbids:
         return
@@ -7187,10 +7211,14 @@ async def bx_start(coin, pct, secs=0, auto=False):
     """Сделка BingX → Gate по монете: (начата ли, текст ответа). secs — сколько докупать от pct («⚡»),
     0 — как у автоарбитража: покупка, пока есть продавцы, минуту без них — конец покупки."""
     coin = coin.upper()
+    if not auto:
+        _unstop(coin)
     if not arb["enabled"]:
         return False, f"⚡ {coin}: автоарбитраж выключен — /arb_on"
     if not store["loaded"]:
         return False, f"⚡ {coin}: Upstash не отвечает — сделку не начинаю, пока не прочитаю состояние"
+    if coin_stopped(coin):
+        return False, f"⚡ <b>{coin}</b>: {STOP_WHY} — вернуть: /arb_resume {coin}"
     if coin_paused(coin) or any(r.get("sell_coin") == coin or r.get("coin") == coin for r in rescues):
         return False, (f"⚡ <b>{coin}</b>: монета на паузе после аварии (или идёт аварийная продажа) — не торгую "
                        f"(/arb_resume {coin} — снять паузу).")
@@ -9028,7 +9056,7 @@ async def cmd_list(message: types.Message):
             flags.append(f"⚡ отработать сейчас — уберётся через {max(0, int((c['temp_until'] - time.time()) // 60))} мин. "
                          f"без сделки")
         if coin_paused(coin):
-            flags.append(f"⏸ пауза ещё {int((arb['paused'][coin] - time.time()) // 60) + 1} мин.")
+            flags.append("🛑 остановлена (/arb_resume)" if coin_stopped(coin) else f"⏸ пауза ещё {int((arb['paused'][coin] - time.time()) // 60) + 1} мин.")
         if coin in deals:
             flags.append("🔄 покупает" if deals[coin].get("buying") else "🔄 доводит сделку")
         try:
@@ -9117,6 +9145,7 @@ async def cmd_add(message: types.Message, command: CommandObject):
         await message.answer("❌ Пример: /arb_add PEPE 3 bsc  ·  /arb_add PEPE 3 bsc 150  ·  /arb_add ATOM 2\n"
                              f"Сети: {nets_list_text()}", parse_mode="HTML")
         return
+    _unstop(coin)
     await message.answer(await add_coin(coin, cfg), parse_mode="HTML")
 
 
@@ -9185,6 +9214,8 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
             return ""  # добавлена вручную — её настройки не трогаем
         cfg0["auto_until"] = time.time() + AUTO_TTL
         return head + "монета уже в работе"
+    if coin_stopped(coin):
+        return head + f"не беру — {STOP_WHY} (/arb_resume {coin})"
     if not arb["enabled"]:
         return head + "не беру — автоарбитраж выключен (/arb_on)"
     if not net:
@@ -9394,6 +9425,7 @@ async def cb_force(callback: types.CallbackQuery):
     if not cfg:
         await callback.answer(f"{coin} уже нет в списке автоарбитража", show_alert=True)
         return
+    _unstop(coin)
     cfg["force_until"], cfg["force_pct"] = time.time() + FORCE_SEC, pct
     if ratio is not None:
         cfg["force_ratio"] = ratio
@@ -9435,6 +9467,7 @@ async def cb_go(callback: types.CallbackQuery):
         return
     chat_id = callback.message.chat.id
     ctx.chat_set(chat_id)
+    _unstop(coin)
     if coin in deals:
         text = _reopen_text(coin, deals[coin], pct, FORCE_SEC)
         await save()
@@ -9536,6 +9569,7 @@ async def cb_go_custom(callback: types.CallbackQuery):
 async def go_custom(chat_id, coin, net, pct):
     """Отработать монету CUSTOM_GO_SEC с процентом pct (уже с торговыми комиссиями). Текст ответа."""
     until = time.time() + CUSTOM_GO_SEC
+    _unstop(coin)
     if coin in deals:
         text = _reopen_text(coin, deals[coin], pct, CUSTOM_GO_SEC)
         await save()
@@ -9640,6 +9674,7 @@ async def pending_add_reply(message: types.Message):
     pending_add.pop(message.chat.id, None)
     ctx.chat_set(message.chat.id)
     cfg = {"pct": pct, "net": p["net"], "probe": probe, "htx_chain": None, "gate_net": None}
+    _unstop(p["coin"])
     await message.answer(await add_coin(p["coin"], cfg), parse_mode="HTML")
 
 
@@ -10603,17 +10638,67 @@ async def _stop_spam():
     return n, sorted(set(paused))
 
 
+@router.message(Command("arb_stop"))
+async def cmd_arb_stop(message: types.Message, command: CommandObject):
+    """/arb_stop DIA — прекратить покупку: купленное довести до продажи, заявку снять, снова не покупать."""
+    if not await _guard(message):
+        return
+    coin = re.sub(r"[^A-Z0-9]", "", (command.args or "").upper())
+    if len(coin) > 4 and coin.endswith("USDT"):
+        coin = coin[:-4]
+    if not coin:
+        buying = [c for c, d in deals.items() if d.get("buying")]
+        stopped = sorted(arb.get("stopped") or {})
+        await message.answer("🛑 Прекратить покупку монеты: <code>/arb_stop DIA</code>\n"
+                             f"Сейчас покупаю: {', '.join(buying) or 'ничего'}"
+                             + (f"\nЗаявки 🎣: {', '.join(sorted(_amb_orders()))}" if _amb_orders() else "")
+                             + (f"\nОстановлены: {', '.join(stopped)} — вернуть: <code>/arb_resume {stopped[0]}</code>"
+                                if stopped else ""), parse_mode="HTML")
+        return
+    d = deals.get(coin)
+    if not d and coin not in arb["coins"] and coin not in _amb_orders() and coin not in arb.get("carry", {}):
+        await message.answer(f"ℹ️ <b>{coin}</b>: нет ни сделки, ни заявки, и в списке её нет.", parse_mode="HTML")
+        return
+    arb.setdefault("stopped", {})[coin] = time.time()
+    if d and d.get("buying"):
+        d["stop_req"] = True
+        d.pop("preempt", None)
+    await save()
+    lines = [f"🛑 <b>{coin}</b>: покупку останавливаю."]
+    if d and d.get("buying"):
+        lines.append("Сделка идёт: больше не докупаю, купленное вывожу и продаю как обычно. "
+                     "Если комиссия вывода съест выгоду — монеты подождут на бирже покупки, напишу об этом.")
+    elif d:
+        lines.append("Сделка уже не покупает: монеты едут или продаются, доведу до конца. "
+                     "Не продавать самому боту — кнопка ✋ под сообщением о пересылке.")
+    if coin in _amb_orders():
+        try:
+            await _amb_cancel(coin, STOP_WHY)
+            await save()
+        except Exception as e:
+            print(f"[amb] {coin}: /arb_stop: {_err(e)}", flush=True)
+        lines.append("⚠️ Заявку 🎣 снимаю, HTX ещё не подтвердила — повторю сам." if coin in _amb_orders()
+                     else "Заявку 🎣 снял.")
+    if coin in arb.get("carry", {}):
+        lines.append("Накопленное на HTX выведу, когда вывод станет выгодным.")
+    lines.append(f"Снова покупать не буду, пока не напишешь <code>/arb_resume {coin}</code> или не нажмёшь ⚡.")
+    await message.answer("\n".join(lines) + await price_text(coin), parse_mode="HTML")
+
+
 @router.message(Command("arb_resume"))
 async def cmd_resume(message: types.Message, command: CommandObject):
     if not await _guard(message):
         return
     coin = re.sub(r"[^A-Z0-9]", "", (command.args or "").upper())
     paused = arb.setdefault("paused", {})
+    stopped = arb.setdefault("stopped", {})
     if not coin or coin == "ALL":
-        coins = list(paused)
-        paused.clear()
+        coins = sorted({*paused, *stopped})
     else:
-        coins = [coin] if paused.pop(coin, None) else []
+        coins = [coin] if coin in paused or coin in stopped else []
+    for c in coins:
+        paused.pop(c, None)
+        _unstop(c)
     await save()
     await message.answer(f"▶️ Снова торгую: {', '.join(coins)}" if coins else "ℹ️ На паузе ничего нет.")
 
@@ -11287,6 +11372,7 @@ BOT_COMMANDS = [
     ("arb_set", "Параметры лесенки и проверок"),
     ("arb_wallet", "Кошельки бота"),
     ("arb_key", "Ключи Gate и Aptos без Render, IP бота"),
-    ("arb_resume", "Снять паузу с монеты после /stop"),
+    ("arb_stop", "Прекратить покупку монеты: DIA"),
+    ("arb_resume", "Снять паузу с монеты после /stop и /arb_stop"),
     ("stop", "Остановить спам"),
 ]
