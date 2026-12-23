@@ -706,11 +706,14 @@ async def htx_cancel(order_id):
         pass  # уже исполнен/отменён
 
 
+HTX_FINAL = ("filled", "partial-canceled", "canceled")
+
+
 async def htx_wait_final(order_id, timeout=15):
     deadline = time.time() + timeout
     while True:
         o = await htx_order(order_id)
-        if o["state"] in ("filled", "partial-canceled", "canceled") or time.time() > deadline:
+        if o["state"] in HTX_FINAL or time.time() > deadline:
             return o
         await asyncio.sleep(1)
 
@@ -804,6 +807,20 @@ async def htx_withdraw(address, coin, amount, chain_code, fee):
     if fee:
         body["fee"] = dstr(fee)
     return await htx_req("POST", "/v1/dw/withdraw/api/create", body=body)
+
+
+HTX_WD_BAD = {"reject", "wallet-reject", "repealed", "failed", "canceled", "confirm-error", "verify-reject"}
+
+
+async def htx_wd_find(coin, since=0, amount=None, wid=None):
+    """Вывод в истории HTX: по номеру или по времени и сумме. (номер, отклонён ли) или None — такого нет."""
+    rows = await htx_req("GET", "/v1/query/deposit-withdraw",
+                         {"type": "withdraw", "currency": coin.lower(), "size": 50, "direct": "next"}) or []
+    for x in rows:
+        if (str(x.get("id")) == str(wid) if wid is not None else
+                x.get("created-at", 0) / 1000 >= since - 10 and abs(D(str(x.get("amount") or 0)) - D(amount)) <= D(amount) * D("0.001")):
+            return str(x.get("id")), str(x.get("state", "")).lower() in HTX_WD_BAD
+    return None
 
 
 # ================= GATE =================
@@ -1002,7 +1019,7 @@ async def by_account(asset):
     return free + fund, locked
 
 
-async def by_place(sym, side, tif, qty, price):
+async def by_place(sym, side, tif, qty, price, cid=None):
     coin = sym.split("_")[0]
     if side == "sell":
         free, _, fund = await by_accounts(coin)
@@ -1013,7 +1030,7 @@ async def by_place(sym, side, tif, qty, price):
             await asyncio.sleep(1)
     r = await by_req("/v5/order/create", body={
         "category": "spot", "symbol": bysym(sym), "side": side.capitalize(), "orderType": "Limit",
-        "timeInForce": tif.upper(), "qty": dstr(qty), "price": dstr(price), "orderLinkId": "arb" + uuid.uuid4().hex[:24]})
+        "timeInForce": tif.upper(), "qty": dstr(qty), "price": dstr(price), "orderLinkId": cid or "arb" + uuid.uuid4().hex[:24]})
     return str(r["orderId"])
 
 
@@ -1021,15 +1038,20 @@ BY_FINAL = {"Filled": "FILLED", "Cancelled": "CANCELED", "PartiallyFilledCancele
             "Deactivated": "CANCELED"}
 
 
-async def by_order(sym, order_id):
-    p = {"category": "spot", "symbol": bysym(sym), "orderId": order_id}
+async def by_order_cid(sym, cid):
+    o = await by_order(sym, None, cid)
+    return None if o.get("missing") else o
+
+
+async def by_order(sym, order_id, cid=None):
+    p = {"category": "spot", "symbol": bysym(sym), **({"orderLinkId": cid} if cid else {"orderId": order_id})}
     rows = (await by_req("/v5/order/realtime", p)).get("list") or (await by_req("/v5/order/history", p)).get("list") or []
     if not rows:
         return {"status": "NEW", "filled": D(0), "quote": D(0), "missing": True}  # ещё не виден — спросим снова
     o = rows[0]
     fees = o.get("cumFeeDetail") or {}
     fee = D(fees.get("USDT") or 0) if fees else D(o.get("cumExecFee") or 0)
-    return {"status": BY_FINAL.get(o.get("orderStatus"), "NEW"), "filled": D(o.get("cumExecQty") or 0),
+    return {"id": str(o.get("orderId")), "status": BY_FINAL.get(o.get("orderStatus"), "NEW"), "filled": D(o.get("cumExecQty") or 0),
             "quote": D(o.get("cumExecValue") or 0) - (fee if o.get("side") == "Sell" else 0)}
 
 
@@ -1307,11 +1329,12 @@ async def deal_sales(d, since=None, until=None):
 
 
 @_bybit("by_place")
-async def gate_place(sym, side, tif, qty, price):
-    """Лимитный ордер. tif: gtc — стоит в стакане, ioc — только по встречным ордерам."""
+async def gate_place(sym, side, tif, qty, price, cid=None):
+    """Лимитный ордер. tif: gtc — стоит в стакане, ioc — только по встречным ордерам. cid — наш номер ордера: по нему
+    найдём ордер, если ответ не дойдёт (gate_order_cid)."""
     data = await gate_req("POST", "/spot/orders", body={
         "currency_pair": sym, "side": side, "type": "limit", "time_in_force": tif,
-        "amount": dstr(qty), "price": dstr(price), "text": "t-arb",
+        "amount": dstr(qty), "price": dstr(price), "text": f"t-{cid or 'arb'}",
         "account": "unified" if await gate_unified() else "spot",
     })
     return str(data["id"])
@@ -1325,6 +1348,18 @@ def _gate_order_view(o):
     if str(o.get("fee_currency") or "").upper() == "USDT":
         quote -= D(str(o.get("fee") or 0))  # выручка — за вычетом комиссии Gate, как в истории сделок
     return {"status": status, "filled": filled, "quote": quote}
+
+
+@_bybit("by_order_cid")
+async def gate_order_cid(sym, cid):
+    """Ордер по нашему номеру; None — такого на бирже нет."""
+    try:
+        o = await gate_req("GET", f"/spot/orders/t-{cid}", {"currency_pair": sym})
+    except ExchangeError as e:
+        if re.search(r"NOT_FOUND|not found|INVALID_ORDER", str(e), re.I):
+            return None
+        raise
+    return dict(_gate_order_view(o), id=str(o["id"]))
 
 
 @_bybit("by_order")
@@ -4021,9 +4056,22 @@ _saved = {}  # ключ Upstash → что в нём сейчас лежит (о
 _VOLATILE = ("last_wallet_check", "last_gate_check")
 
 
+_save_lock = {"loop": None, "lock": None}
+
+
 async def save():
+    """Записи — строго по очереди: две одновременные могли дойти до Upstash в обратном порядке, и старое состояние
+    легло бы поверх нового."""
     if not ctx.redis or not store["loaded"]:
         return
+    loop = asyncio.get_running_loop()
+    if _save_lock["loop"] is not loop:
+        _save_lock.update(loop=loop, lock=asyncio.Lock())
+    async with _save_lock["lock"]:
+        await _save_now()
+
+
+async def _save_now():
     sig = {
         "arb:config": json.dumps(arb),
         "arb:deals": json.dumps({c: {k: v for k, v in d.items() if k not in _VOLATILE}
@@ -4967,7 +5015,7 @@ async def _amb_account(coin, o, filled, cash):
     if coin in arb["coins"]:
         p_ = float(coin_pct(arb["coins"][coin]))
         c["pct"] = p_ if c.get("pct") is None else min(c["pct"], p_)
-    c["qty"], c["cost"] = str(D(c["qty"]) + dq), str(D(c["cost"]) + dc)
+    c["qty"], c["cost"], c["t"] = str(D(c["qty"]) + dq), str(D(c["cost"]) + dc), time.time()
     spread = float((gb[0][0] * dq / dc - 1) * 100) if gb and dc > 0 else None
     _dl_add("fill", lambda: {"c": coin, "ev": "amb_fill", "kind": o["kind"], "q": float(dq), "usd": float(dc),
                              "price": float(dc / dq), "spread": spread})
@@ -5183,7 +5231,8 @@ async def _amb_resolve_pending(coin, o):
                 o["price"] = str(D(str(r["price"])))
             return
     if time.time() - o["placed"] > AMB_PENDING_SEC:
-        _amb_orders().pop(coin, None)  # HTX её так и не показала — значит, не поставилась
+        if _amb_orders().get(coin) is o:
+            _amb_orders().pop(coin)  # HTX её так и не показала — значит, не поставилась
 
 
 async def amb_release(need, keep=None):
@@ -5798,7 +5847,10 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                 await amb_release(need - free0)
         except Exception as e:
             print(f"[amb] {coin}: не освободил деньги из заявок: {_err(e)}", flush=True)
+    if coin in deals or coin_stopped(coin) or any(x.get("buying") and not is_bx(x) for x in deals.values()):
+        return False  # пока шли проверки, сделку начали кнопкой (или монету остановили) — второй покупки не надо
     d = new_deal(coin, cfg, res)
+    deals[coin] = d  # место занято сразу: ниже есть ожидания
     if forced:
         # «⚡ Всё равно отработать» — одна сделка с меньшим процентом; комиссия вывода учитывается как обычно.
         d["cfg"]["pct"] = float(coin_pct(cfg))
@@ -5813,14 +5865,15 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     d["wd_fee"] = str(res["htx_fee"])
     d["wd_min"] = str(res["htx_min_withdraw"])
     d["gas_usd"] = str(res.get("gas_usd") or 0)
-    if d["venue"] == "bybit" and not by_ready(coin):
-        d["by_test"] = True
-        await notify(f"🧪 <b>{coin}</b>: первая сделка с продажей на Bybit — покупаю не больше {BY_TEST_USD}$, чтобы проверить, "
-                     f"что Bybit зачисляет депозит с кошелька бота. Зачислит — дальше на весь баланс.")
-    await _take_carry(d)
-    deals[coin] = d
-    await save()
-    spawn(run_deal(d))
+    try:
+        if d["venue"] == "bybit" and not by_ready(coin):
+            d["by_test"] = True
+            await notify(f"🧪 <b>{coin}</b>: первая сделка с продажей на Bybit — покупаю не больше {BY_TEST_USD}$, чтобы проверить, "
+                         f"что Bybit зачисляет депозит с кошелька бота. Зачислит — дальше на весь баланс.")
+        await _take_carry(d)
+        await save()
+    finally:
+        spawn(run_deal(d))  # сделка уже в списке — без работающего цикла её не оставляем
     return True
 
 
@@ -5889,6 +5942,12 @@ async def run_deal(d):
         try:
             if d["gate_baseline"] is None:
                 d["gate_baseline"] = str(await gate_free(d["coin"]))
+            elif D(d["gate_baseline"]) > 0 and not d.get("credit_at") and _dd(d, "forwarded") <= 0 \
+                    and time.time() - d["started"] < 180 and time.time() - d.get("base_at", 0) > 10:
+                # Сразу после прошлой сделки баланс мог показать уже проданные монеты: с таким «остатком до сделки»
+                # новые монеты спрятались бы под ним и не продались.
+                d["base_at"] = time.time()
+                d["gate_baseline"] = str(min(D(d["gate_baseline"]), await gate_free(d["coin"])))
             if is_bx(d):
                 # BingX: покупка там, вывод сразу на Gate — без кошелька бота и проверок вывода HTX.
                 if d["buying"]:
@@ -5955,7 +6014,7 @@ async def settle_from_history(d, force=False):
     закрываем (итог посчитает finish_deal по истории продаж). Возвращает True, если сделку можно закрывать."""
     if d.get("manual_sold"):
         return True
-    if d.get("buying") or d.get("order") or d.get("ioc") or d.get("sell") or d.get("forwarding"):
+    if d.get("buying") or d.get("order") or d.get("ioc") or d.get("sell") or d.get("forwarding") or d.get("sell_try"):
         return False
     if not d.get("batches") or any(not b.get("ok") or not b.get("fwd") for b in d["batches"]):
         return False
@@ -6031,7 +6090,7 @@ def deal_stage(d):
 
 
 def deal_finished(d):
-    if d["buying"] or d["order"] or d["ioc"] or d["sell"] or d["forwarding"]:
+    if d["buying"] or d["order"] or d["ioc"] or d["sell"] or d["forwarding"] or d.get("sell_try"):
         return False
     if d.get("wd_retry_at") and _dd(d, "unw_qty") > 0:
         return False  # купленное ещё на HTX: ждём подтверждения депозита, чтобы вывести
@@ -6120,10 +6179,13 @@ async def buy_step(d):
                 return
         if d["ioc"]:
             st = await htx_wait_final(d["ioc"])
+            if st["state"] not in HTX_FINAL:
+                return  # HTX ещё не закрыла ордер — дочитаем на следующем шаге, целиком
             _add(d, "unw_qty", st["filled"])
             _add(d, "unw_cost", st["cash"])
             _add(d, "bought_qty", st["filled"])
             _add(d, "bought_cost", st["cash"])
+            d["buy_at"] = time.time()
             if d["probe_left"] is not None:
                 d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
             d["ioc"] = None
@@ -6249,6 +6311,8 @@ async def buy_step(d):
                 raise
             await save()
             st = await htx_wait_final(d["ioc"])
+            if st["state"] not in HTX_FINAL:
+                return
             d["ioc"] = None
             if st["filled"] > 0:
                 _note_buy(d, st["filled"], st["cash"], gbids[0][0], own_pct)
@@ -6256,6 +6320,7 @@ async def buy_step(d):
                 _add(d, "unw_cost", st["cash"])
                 _add(d, "bought_qty", st["filled"])
                 _add(d, "bought_cost", st["cash"])
+                d["buy_at"] = time.time()
                 if d["probe_left"] is not None:
                     d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
                 await notify(f"🟢 <b>{coin}</b>: выкупил на HTX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
@@ -6360,6 +6425,24 @@ def _note_buy(d, qty, cost, bid, pct):
 
 def _carry_rec(d):
     return {"qty": d["unw_qty"], "cost": d["unw_cost"], "ratio": d.get("unw_ratio"), "pct": d.get("unw_pct")}
+
+
+STALE_SEC = 60  # столько после своей покупки / вывода не верим балансу HTX, если он расходится с учётом
+
+
+def _carry_fresh(coin):
+    """Накопленное пополнилось только что: баланс HTX мог его ещё не показать."""
+    return time.time() - ((arb.get("carry", {}).get(coin) or {}).get("t") or 0) < STALE_SEC
+
+
+def _carry_put(coin, rec):
+    """Кладёт партию в накопленное. Пока она была в сделке, туда могли попасть исполнения заявки — складываем."""
+    old = arb.setdefault("carry", {}).get(coin)
+    if old and D(old["qty"]) > 0:
+        rec["ratio"] = _mix(old.get("ratio"), D(old["cost"]), rec.get("ratio"), D(rec["cost"]))
+        rec["pct"] = min((x for x in (old.get("pct"), rec.get("pct")) if x is not None), default=None)
+        rec["qty"], rec["cost"] = str(D(old["qty"]) + D(rec["qty"])), str(D(old["cost"]) + D(rec["cost"]))
+    arb["carry"][coin] = rec
 
 
 FEE_NEGLIGIBLE_PCT = D("0.1")  # пока покупка идёт: вывод частями, только если комиссия ≤ 0.1% партии
@@ -6499,6 +6582,9 @@ async def flush_carry(coin, cfg):
         # Монет на HTX нет (вывели или продали руками, запись устарела) — выводить нечего:
         # запись убираем молча, без проверок сетей и без сообщений.
         free, _ = await htx_balance(hcoin(coin, cfg))
+        if _carry_fresh(coin) and free < D(arb["carry"][coin]["qty"]) * D("0.99"):
+            _carry_tried[coin] = time.time() - 290  # HTX ещё не показала купленное — через 10 сек. снова
+            return
         if free <= 0:
             arb.get("carry", {}).pop(coin, None)
             await save()
@@ -6514,12 +6600,18 @@ async def flush_carry(coin, cfg):
         d["wd_min"] = str(res["htx_min_withdraw"])
         d["gas_usd"] = str(res.get("gas_usd") or 0)
         d["buying"] = False
+        if coin in deals:
+            return  # пока шли проверки, по монете началась сделка — накопленное заберёт она
         await _take_carry(d)
+        if coin in deals or _dd(d, "unw_qty") <= 0:
+            if _dd(d, "unw_qty") > 0:
+                _carry_put(coin, _carry_rec(d))
+            return
         bid = gbids[0][0]
         if not _worth_withdrawing(d, bid, final=True):
             # комиссия всё ещё заметна — кладём обратно и ждём следующей сделки
             if _dd(d, "unw_qty") > 0:
-                arb.setdefault("carry", {})[coin] = _carry_rec(d)
+                _carry_put(coin, _carry_rec(d))
             return
         await notify(f"📦 <b>{coin}</b>: вывожу накопленное на HTX {fmt(_dd(d, 'unw_qty'))} шт. "
                      f"(куплено на {fmt(_dd(d, 'unw_cost'))}$).")
@@ -6532,13 +6624,13 @@ async def flush_carry(coin, cfg):
                 spawn(run_deal(d))  # вывод подан / ждёт подтверждения депозита — цикл сделки доведёт
             else:
                 if _dd(d, "unw_qty") > 0:
-                    arb.setdefault("carry", {})[coin] = _carry_rec(d)
+                    _carry_put(coin, _carry_rec(d))
                 deals.pop(coin, None)
             await save()
             raise
         if _dd(d, "unw_qty") > 0 and not d["batches"] and not d.get("wd_retry_at"):
             # HTX не принял (меньше минимума вывода и т.п.) — монеты остаются отложенными
-            arb.setdefault("carry", {})[coin] = _carry_rec(d)
+            _carry_put(coin, _carry_rec(d))
             deals.pop(coin, None)
             await save()
             return
@@ -6562,6 +6654,9 @@ async def _take_carry(d):
     except Exception:
         free = q
     if free < q:
+        if time.time() - (c.get("t") or 0) < STALE_SEC and free < q * D("0.99"):
+            free = q  # куплено только что, баланс HTX ещё старый — верим учёту
+            d["buy_at"] = c["t"]
         cost, q = (cost * free / q if q > 0 else D(0)), free
     if q > 0:
         d["unw_ratio"], d["unw_pct"] = c.get("ratio"), c.get("pct")
@@ -6593,17 +6688,18 @@ async def _stop_buying(d, why):
             mbid = gbids[0][0] if gbids else D(0)
         except Exception:
             mbid = D(0)
-        if _worth_withdrawing(d, mbid, final=True):
+        if d.get("wd_try") or _worth_withdrawing(d, mbid, final=True):  # wd_try — вывод, возможно, уже ушёл
             n_before = len(d["batches"])
-            await withdraw_batch(d)
+            try:
+                await withdraw_batch(d)
+            except Exception:
+                if _dd(d, "unw_qty") > 0 and not d.get("wd_retry_at"):
+                    d["wd_retry_at"] = time.time() + 15  # связь моргнула: купленное ещё на HTX, повторим
+                    await save()
+                raise
             if _dd(d, "unw_qty") > 0 and len(d["batches"]) == n_before and not d.get("wd_retry_at") and not rescues_for(d):
                 # HTX не дал вывести (после торговой комиссии монетами меньше минимума) — не теряем: в отложенные.
-                old = arb.setdefault("carry", {}).get(d["coin"])
-                rec = _carry_rec(d)
-                if old:
-                    rec["ratio"] = _mix(old.get("ratio"), D(old["cost"]), rec["ratio"], D(rec["cost"]))
-                    rec["qty"], rec["cost"] = str(D(old["qty"]) + D(rec["qty"])), str(D(old["cost"]) + D(rec["cost"]))
-                arb["carry"][d["coin"]] = rec
+                _carry_put(d["coin"], _carry_rec(d))
                 d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
                 await save()
         elif unw_c < 1:
@@ -6611,7 +6707,7 @@ async def _stop_buying(d, why):
         else:
             # Комиссии такой партии съедят выгоду — не выводим, копим: следующие покупки добавятся сюда же.
             why_kept = hold_reason(d, mbid)  # до обнуления партии ниже
-            arb.setdefault("carry", {})[d["coin"]] = _carry_rec(d)
+            _carry_put(d["coin"], _carry_rec(d))
             d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
             if _dd(d, "bought_qty") <= 0:
                 await save()
@@ -6641,6 +6737,8 @@ async def _absorb_htx_rest(d):
     free, _ = await htx_balance(hc)
     unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
     extra = free - unw_q
+    if any(time.time() - b["at"] < STALE_SEC for b in d["batches"]):
+        return free  # вывели только что: «лишнее» может быть уже ушедшими монетами, баланс ещё старый
     if extra <= 0 or unw_q <= 0 or any(r["coin"] == hc for r in rescues):
         return free
     cost = extra * unw_c / unw_q
@@ -6671,6 +6769,11 @@ async def withdraw_batch(d):
     res = await resolve_coin(coin, cfg)
     hc = hcoin(coin, cfg)
     free = await _absorb_htx_rest(d)
+    if free < _dd(d, "unw_qty") * D("0.99") and time.time() - d.get("buy_at", 0) < STALE_SEC \
+            and not d.get("wd_try") and not d.get("wd_wait_since"):
+        d["wd_retry_at"] = time.time() + 5  # купили только что, HTX ещё не показала монеты — вывели бы не всё
+        await save()
+        return
     if d.get("wd_wait_since") and free < _dd(d, "unw_qty"):
         # Пока ждали подтверждения депозита, монеты ушли с HTX мимо бота (вывел вручную) — считаем только оставшиеся.
         gone = _dd(d, "unw_qty") - max(free, D(0))
@@ -6690,28 +6793,59 @@ async def withdraw_batch(d):
     base = min(free, unw_q) - res["htx_fee"]
     breakeven = unw_c / unw_q if unw_q > 0 else None
     wid, errors, amount = None, [], D(0)
-    to_addr = await htx_book_address(hc, res["htx_chain"], wallet_address(cfg["net"]))
+
+    async def lost(why):
+        """Ответа нет: ушёл вывод или нет — неизвестно. Сделку не закрываем, через 15 сек. спросим историю HTX."""
+        print(f"[arb] вывод {coin}: {why} — проверю по истории HTX", flush=True)
+        d["wd_retry_at"] = time.time() + 15
+        await save()
+
+    t = d.get("wd_try")  # прошлый запрос на вывод остался без ответа (обрыв, 502, перезапуск)
+    if t:
+        try:
+            was_sent = await htx_wd_find(hc, t["t"], t["amount"])
+        except Exception as e:
+            return await lost(_err(e)[:100])
+        if was_sent and not was_sent[1]:
+            wid, amount = was_sent[0], D(t["amount"])
+        elif not was_sent and time.time() - t["t"] < 60:
+            return await lost("в истории пока не видно")
+        else:
+            d.pop("wd_try")
+    if wid is None and _stopping["on"]:
+        d["wd_retry_at"] = time.time()
+        return
+    to_addr = await htx_book_address(hc, res["htx_chain"], wallet_address(cfg["net"])) if wid is None else None
     # HTX часто не отдаёт (или отдаёт неверно) комиссию вывода — при отказе
     # пробуем ещё раз с запасом 1% / 3% / 5%.
-    for share in ("1", "0.99", "0.97", "0.95"):
+    for share in ("1", "0.99", "0.97", "0.95") if wid is None else ():
         amount = round_down(base * D(share), res["htx_withdraw_step"])
         if amount <= 0 or amount < res["htx_min_withdraw"]:
             break
+        d["wd_try"] = {"t": time.time(), "amount": str(amount)}  # до запроса: ответ мог потеряться, а вывод — уйти
+        await save()
         try:
-            wid = await htx_withdraw(to_addr, hc, amount, res["htx_chain"], res["htx_fee"])
+            with sending(f"вывод {coin} с HTX"):
+                wid = await htx_withdraw(to_addr, hc, amount, res["htx_chain"], res["htx_fee"])
             break
-        except ExchangeError as e:
-            errors.append(str(e))
-            if _unconfirmed_deposit(e):
-                break  # меньшая доля не поможет — лимит из-за депозита, ждём подтверждения
-            await asyncio.sleep(1)
-        except Exception:
+        except Exception as e:
+            if isinstance(e, ExchangeError) and not _is_net_error(e):
+                d.pop("wd_try", None)  # биржа явно отказала
+                errors.append(str(e))
+                if _unconfirmed_deposit(e):
+                    break  # меньшая доля не поможет — лимит из-за депозита, ждём подтверждения
+                await asyncio.sleep(1)
+                continue
+            # Обрыв, таймаут или страница 502 — это не отказ: вывод мог уйти. Меньшую сумму следом не шлём.
             await asyncio.sleep(3)
-            now_free, _ = await htx_balance(hc)
-            if now_free < free * D("0.1"):
-                wid = "unknown"
-                break
-            raise
+            try:
+                got = await htx_wd_find(hc, d["wd_try"]["t"], amount)
+            except Exception:
+                got = None
+            if not got or got[1]:
+                return await lost(_err(e)[:100])
+            wid = got[0]
+            break
     if wid is None:
         if not errors and amount < res["htx_min_withdraw"]:
             return  # меньше минимума HTX — копим дальше
@@ -6735,8 +6869,9 @@ async def withdraw_batch(d):
         await _batch_failed(d, breakeven, reason)
         return
     # qty партии — сколько РЕАЛЬНО ушло с HTX: по нему считается безубыток.
-    if d.pop("wd_retry_at", None):
-        waited = time.time() - d.pop("wd_wait_since", time.time())
+    d.pop("wd_try", None)
+    if d.pop("wd_retry_at", None) and d.get("wd_wait_since"):
+        waited = time.time() - d.pop("wd_wait_since")
         await notify(f"✅ <b>{coin}</b>: депозит на HTX подтвердился — вывожу (ждал {int(waited // 60)} мин.).")
     d["batches"].append({"id": str(wid), "at": time.time(), "amount": str(amount),
                          "qty": str(amount), "bought": str(unw_q), "cost": str(unw_c), "ok": False, "fwd": False})
@@ -6783,7 +6918,11 @@ async def check_batches(d):
         stuck = free - _dd(d, "unw_qty") - carry_q
         amount = D(b["amount"])
         be = D(b["cost"]) / D(b["qty"]) if D(b["qty"]) > 0 else D(0)
+        seen = None
         if stuck >= amount * D("0.05") and stuck * be >= 1:
+            # Баланс HTX бывает старым, а свободные монеты — свежей покупкой. Решает статус самого вывода.
+            seen = await htx_wd_find(hcoin(coin, d["cfg"]), b["at"], amount, wid=b["id"] if str(b["id"]).isdigit() else None)
+        if stuck >= amount * D("0.05") and stuck * be >= 1 and (not seen or seen[1]):
             d["batches"].remove(b)
             await _batch_failed(d, be, f"через {arb['check_sec']} сек. партия {fmt(amount)} шт. всё ещё "
                                        f"свободна на HTX — вывод не прошёл", qty=stuck + _dd(d, "unw_qty"))
@@ -6859,7 +6998,15 @@ async def transport_step(d):
     with sending(f"пересылку {coin}"):
         d["forwarding"], d["forwarding_q"] = True, str(bal)
         await save()
-        tx, sent_raw = await wallet_send_all(net, d["token"], address, memo)
+        try:
+            tx, sent_raw = await wallet_send_all(net, d["token"], address, memo)
+        except ExchangeError as e:
+            if re.search(r"на кошельке.* (нет|не хватает|меньше) ", str(e)):
+                # До отправки не дошло (нода показала старый баланс, нет газа): не считать партию уехавшей.
+                d["forwarding"] = False
+                d.pop("forwarding_q", None)
+                await save()
+            raise
     sent = D(sent_raw) / scale
     d["forwarding"] = False
     d.pop("forwarding_q", None)
@@ -7160,8 +7307,14 @@ async def bx_stop_buying(d, why):
             mbid = gbids[0][0] if gbids else D(0)
         except Exception:
             mbid = D(0)
-        if _worth_withdrawing(d, mbid, final=True):
-            await bx_withdraw_batch(d)
+        if d.get("bx_try") or _worth_withdrawing(d, mbid, final=True):
+            try:
+                await bx_withdraw_batch(d)
+            except Exception:
+                if _dd(d, "unw_qty") > 0 and not d.get("bx_wd_retry_at"):
+                    d["bx_wd_retry_at"] = time.time() + 15  # связь моргнула: купленное ещё на BingX, повторим
+                    await save()
+                raise
             if _dd(d, "unw_qty") > 0 and not d.get("bx_wd_retry_at"):
                 # BingX не дал вывести ни одну сумму (после торговой комиссии монетами меньше минимума вывода)
                 left_q, left_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
@@ -7202,26 +7355,62 @@ async def bx_withdraw_batch(d):
         return
     fee, wmin, step = D(route["fee"]), D(route["min"]), D(route["step"])
     base = min(free, unw_q)
-    address, memo = await bx_gate_address(coin, route)
     wid, errors, amount, inside = None, [], D(0), True
+
+    async def lost(why):
+        """Ответа нет: ушёл вывод или нет — неизвестно. Через 15 сек. спросим историю BingX."""
+        print(f"[arb] вывод {coin} с BingX: {why} — проверю по истории", flush=True)
+        d["bx_wd_retry_at"] = time.time() + 15
+        await save()
+
+    async def find(t):
+        rows = await bx_withdrawals(coin, t["t"] - 10)
+        return next((str(x.get("id")) for x in rows if str(x.get("status")) not in {str(f) for f in BX_WD_FAIL}
+                     and abs(D(str(x.get("amount") or 0)) - D(t["amount"])) <= D(t["amount"]) * D("0.02")), None)
+
+    t = d.get("bx_try")  # прошлый запрос на вывод остался без ответа
+    if t:
+        try:
+            wid = await find(t)
+        except Exception as e:
+            return await lost(_err(e)[:100])
+        if wid:
+            amount, inside = D(t["amount"]), t["inside"]
+        elif time.time() - t["t"] < 60:
+            return await lost("в истории пока не видно")
+        else:
+            d.pop("bx_try")
+    if wid is None and _stopping["on"]:
+        d["bx_wd_retry_at"] = time.time()
+        return
+    address, memo = await bx_gate_address(coin, route)
     for x, inside in ((base, True), (base - fee, False), ((base - fee) * D("0.99"), False),
-                      ((base - fee) * D("0.97"), False)):
+                      ((base - fee) * D("0.97"), False)) if wid is None else ():
         amount = round_down(x, step)
         if amount <= 0 or amount < wmin or amount <= fee:
             continue
+        d["bx_try"] = {"t": time.time(), "amount": str(amount), "inside": inside}
+        await save()
         try:
-            wid = await bx_withdraw(coin, route["net"], address, memo, amount)
+            with sending(f"вывод {coin} с BingX"):
+                wid = await bx_withdraw(coin, route["net"], address, memo, amount)
             break
-        except ExchangeError as e:
-            errors.append(str(e))
-            await asyncio.sleep(1)
-        except Exception:
+        except Exception as e:
+            if isinstance(e, ExchangeError) and not _is_net_error(e):
+                d.pop("bx_try", None)
+                errors.append(str(e))
+                await asyncio.sleep(1)
+                continue
             await asyncio.sleep(3)
-            now_free, _ = await bx_balance(coin)
-            if now_free < free - amount * D("0.9"):
-                wid = "unknown"  # ответ не дошёл, а монеты с баланса ушли — вывод принят
-                break
-            raise
+            try:
+                wid = await find(d["bx_try"])
+                if not wid and (await bx_balance(coin))[0] < free - amount * D("0.9"):
+                    wid = "unknown"  # ответ не дошёл, а монеты с баланса ушли — вывод принят
+            except Exception:
+                wid = None
+            if not wid:
+                return await lost(_err(e)[:100])
+            break
     if wid is None:
         if not errors:
             return  # меньше минимума вывода — копим дальше
@@ -7246,8 +7435,8 @@ async def bx_withdraw_batch(d):
                         if re.search(r"white|address book|whitelist|адрес", errors[-1], re.I) else ""), every=3600)
         await save()
         return
-    d.pop("bx_wd_tries", None)
-    if d.pop("bx_wd_retry_at", None):
+    d.pop("bx_try", None)
+    if d.pop("bx_wd_retry_at", None) and d.pop("bx_wd_tries", 0):
         await notify(f"✅ <b>{coin}</b>: BingX принял вывод — вывожу.")
     got = amount - fee if inside else amount
     d["batches"].append({"id": wid, "at": time.time(), "amount": str(got), "qty": str(got), "sent": str(amount),
@@ -7377,6 +7566,8 @@ async def bx_start(coin, pct, secs=0, auto=False):
                        f"{html.escape(route['net'])} → <code>{html.escape(address)}</code>"
                        + (f" memo <code>{html.escape(memo)}</code>" if memo else "")
                        + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb_live on")
+    if coin in deals:
+        return False, f"⚡ <b>{coin}</b>: сделка по ней уже началась, пока я проверял сети."
     cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto), "spike_ok": not auto}
     d = new_deal(coin, cfg, {"token": None})
     d.update(venue="gate", buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
@@ -7446,11 +7637,57 @@ async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok):
 
 # ---------- продажа на Gate ----------
 
+async def _sell_place(d, sym, tif, qty, price, **meta):
+    """Ордер на продажу с нашим номером, записанным до отправки: ответ может не дойти, а ордер — встать."""
+    cid = "arb" + uuid.uuid4().hex[:20]
+    d["sell_try"] = {"cid": cid, "tif": tif, "qty": str(qty), "price": str(price), "t": time.time(), "meta": meta}
+    await save()
+    try:
+        oid = await gate_place(sym, "sell", tif, qty, price, cid=cid)
+    except ExchangeError as e:
+        if not _is_net_error(e):
+            d.pop("sell_try", None)  # биржа явно отказала — ордера нет
+        raise
+    if tif != "ioc":  # у «продать сразу» номер помним, пока не учтём исполнение
+        d.pop("sell_try", None)
+    return oid
+
+
+async def _sell_recover(d, sym):
+    """Прошлый ордер на продажу остался без ответа: ищем его по нашему номеру. False — пока неизвестно, не продаём."""
+    t = d["sell_try"]
+    try:
+        o = await gate_order_cid(sym, t["cid"])
+    except Exception as e:
+        print(f"[arb] {d['coin']}: ордер на продажу без ответа, спрошу снова: {_err(e)[:100]}", flush=True)
+        return False
+    if o is None:
+        if time.time() - t["t"] < 15:
+            return False  # биржа могла ещё не показать
+        d.pop("sell_try")
+    elif t["tif"] == "ioc" or o["status"] != "NEW":
+        if o["status"] == "NEW":
+            return False
+        _add(d, "sold_qty", o["filled"])
+        _add(d, "proceeds", o["quote"])
+        d.pop("sell_try")
+    else:
+        d["sell"] = dict({"id": o["id"], "price": t["price"], "qty": t["qty"], "filled": "0", "quote": "0",
+                          "placed": t["t"]}, **(t.get("meta") or {}))
+        d.pop("sell_try")
+    await save()
+    return True
+
+
 async def sell_step(d, alarm):
     if d.pop("manual_request", False) and not d["sell_manual"]:
         # Кнопка «продам сам»: снимаем свою лимитку и больше не продаём.
         if d["sell"]:
-            await _sell_cancel(d, gsym(d['coin']))
+            try:
+                await _sell_cancel(d, gsym(d['coin']))
+            except Exception:
+                d["manual_request"] = True  # не снялось — нажатие не забываем, повторим
+                raise
         d["sell_manual"] = True
         await save()
         await notify(f"✋ <b>{d['coin']}</b>: продажу на Gate остановил — продаёшь сам. "
@@ -7477,6 +7714,8 @@ async def sell_step(d, alarm):
     d["last_gate_check"] = time.time()
     coin, cfg = d["coin"], d["cfg"]
     sym = gsym(coin)
+    if d.get("sell_try") and not await _sell_recover(d, sym):
+        return
     info = await gate_symbol(sym)
     breakeven = deal_breakeven(d)
     target = breakeven * (1 + D(cfg["pct"]) / 100)
@@ -7525,8 +7764,11 @@ async def sell_step(d, alarm):
         bids, _ = await gate_depth(sym)
         if bids and bids[0][0] >= target:
             price = round_up(target, info["tick"])
-            oid = await gate_place(sym, "sell", "ioc", new, price)
+            oid = await _sell_place(d, sym, "ioc", new, price)
             o = await gate_wait_final(sym, oid)
+            if o["status"] == "NEW":
+                return  # биржа ещё не показала итог — дочитаем на следующем шаге по номеру ордера
+            d.pop("sell_try", None)
             _add(d, "sold_qty", o["filled"])
             _add(d, "proceeds", o["quote"])
             new -= o["filled"]
@@ -7572,7 +7814,7 @@ async def sell_step(d, alarm):
             qty = round_down(await gate_free(coin) - D(d["gate_baseline"]), info["step"])
         if not enough(qty, price):
             return False
-        oid = await gate_place(sym, "sell", "gtc", qty, price)
+        oid = await _sell_place(d, sym, "gtc", qty, price, **meta)
         d["sell"] = dict({"id": oid, "price": str(price), "qty": str(qty), "filled": "0", "quote": "0",
                           "placed": now}, **meta)
         await save()
@@ -7645,6 +7887,9 @@ async def _sell_cancel(d, sym):
     o = await gate_wait_final(sym, s["id"], timeout=5)
     _add(d, "sold_qty", o["filled"] - D(s["filled"]))
     _add(d, "proceeds", o["quote"] - D(s["quote"]))
+    if o["status"] == "NEW":  # биржа ещё не сняла: следим за ордером дальше, снятие повторим
+        s["filled"], s["quote"] = str(o["filled"]), str(o["quote"])
+        raise asyncio.TimeoutError("биржа ещё не сняла ордер на продажу")
     d["sell"] = None
 
 
@@ -7849,62 +8094,110 @@ async def run_rescue(r):
     mcoin = r.get("sell_coin") or r.get("mexc_coin") or coin
     aid, stopped = None, False
     try:
-        info = await htx_symbol(sym)
-        free, _ = await htx_balance(coin)
+        while True:
+            try:
+                info = await htx_symbol(sym)
+                free, _ = await htx_balance(coin)
+                break
+            except Exception as e:
+                if not _is_net_error(e):
+                    raise
+                await asyncio.sleep(5)  # связь моргнула — аварийную продажу из-за этого не бросаем
         aid = alarm_start(f"<b>{mcoin}</b>: куплено {fmt(free)} шт. на HTX, но вывод не прошёл: {r['reason']}\n"
                           f"Продаю на HTX по цене Gate.", pause_coin=mcoin)
         while True:
-            if alarms.get(aid, {}).get("acked"):
-                return  # спам остановлен — «забили» на монету, ордер оставляем как есть
-            if r["order_id"]:
-                o = await htx_order(r["order_id"])
-                if o["state"] == "filled":
-                    # Ордер мог быть урезан лимитом HTX на один ордер — остаток продаём следующим.
-                    r["sold"] = str(D(r.get("sold") or 0) + o["filled"])
-                    r["sold_cash"] = str(D(r.get("sold_cash") or 0) + o["cash"])
-                    r["order_id"], r["price"] = None, None
+            try:
+                if alarms.get(aid, {}).get("acked"):
+                    return  # спам остановлен — «забили» на монету, ордер оставляем как есть
+                if not r["order_id"] and r.get("cid"):  # ответ на постановку не дошёл — ищем ордер по нашему номеру
+                    try:
+                        x = await htx_req("GET", "/v1/order/orders/getClientOrder", {"clientOrderId": r["cid"]})
+                    except ExchangeError as e:
+                        if _is_net_error(e):
+                            raise
+                        x = None
+                    if x and x.get("id"):
+                        r["order_id"] = str(x["id"])
+                    elif time.time() - r.get("cid_at", 0) < 15:
+                        await asyncio.sleep(5)
+                        continue
+                    r.pop("cid")
                     await save()
-                    free, _ = await htx_balance(coin)
-                    rest = min(free, D(r["qty"]) - D(r["sold"])) if r.get("qty") else free
-                    if rest <= 0 or rest * D(str(o["cash"] / o["filled"] if o["filled"] else 0)) < info["min_value"]:
-                        await notify(f"✅ <b>{mcoin}</b>: монеты, которые не удалось вывести, проданы на HTX: "
-                                     f"{fmt(D(r['sold']))} шт. на {fmt(D(r['sold_cash']))}$.")
-                        return
-                    continue
-                if o["state"] in ("canceled", "partial-canceled") and not r.get("self_cancel"):
-                    await notify(f"ℹ️ <b>{mcoin}</b>: ордер на продажу на HTX отменён вручную "
-                                 f"(продано {fmt(o['filled'])} шт.). Дальше — вручную.")
-                    return
-            # Цена продажи = текущая лучшая цена покупки на Gate.
-            bids, _ = await gate_depth(gsym(mcoin))
-            if not bids:
-                await asyncio.sleep(5)
-                continue
-            price, stage = rescue_price(bids[0][0], D(r.get("breakeven") or 0),
-                                        time.time() - r["created"], info["tick"])
-            if price != (D(r["price"]) if r["price"] else None):
                 if r["order_id"]:
-                    r["self_cancel"] = True
-                    await htx_cancel(r["order_id"])
-                    o = await htx_wait_final(r["order_id"], timeout=5)
-                    r["sold"] = str(D(r.get("sold") or 0) + o["filled"])
-                    r["self_cancel"] = False
-                free, _ = await htx_balance(coin)
-                if r.get("qty"):  # продаём монеты сделки (и что уже продано — не повторяем)
-                    sold = D(r.get("sold") or 0)
-                    free = min(free, D(r["qty"]) - sold)
-                qty = round_down(free, info["step"])
-                if qty <= 0 or qty * price < info["min_value"]:
-                    await notify(f"✅ <b>{mcoin}</b>: на HTX больше нечего продавать.")
-                    return
-                qty = clamp_qty(info, qty, price, side="sell")  # лимит HTX на ордер; остаток — следующим
-                r["order_id"] = await htx_place(sym, "sell-limit", qty, price)
-                r["price"] = str(price)
-                await save()
-                alarm_update(aid, f"<b>{mcoin}</b>: куплено {fmt(qty)} шт. на HTX, но вывод не прошёл: {r['reason']}\n"
-                                  f"Ордер на продажу на HTX: {fmt(qty)} шт. по {fmt(price)} ({stage}), "
-                                  f"закупка {fmt(D(r.get('breakeven') or 0))}. Переставляю вслед за Gate.")
-            await asyncio.sleep(5)
+                    o = await htx_order(r["order_id"])
+                    if o["state"] == "filled":
+                        # Ордер мог быть урезан лимитом HTX на один ордер — остаток продаём следующим.
+                        r["sold"] = str(D(r.get("sold") or 0) + o["filled"])
+                        r["sold_cash"] = str(D(r.get("sold_cash") or 0) + o["cash"])
+                        r["order_id"], r["price"] = None, None
+                        await save()
+                        free, _ = await htx_balance(coin)
+                        rest = min(free, D(r["qty"]) - D(r["sold"])) if r.get("qty") else free
+                        if rest <= 0 or rest * D(str(o["cash"] / o["filled"] if o["filled"] else 0)) < info["min_value"]:
+                            await notify(f"✅ <b>{mcoin}</b>: монеты, которые не удалось вывести, проданы на HTX: "
+                                         f"{fmt(D(r['sold']))} шт. на {fmt(D(r['sold_cash']))}$.")
+                            return
+                        continue
+                    if o["state"] in ("canceled", "partial-canceled") and not r.get("self_cancel"):
+                        await notify(f"ℹ️ <b>{mcoin}</b>: ордер на продажу на HTX отменён вручную "
+                                     f"(продано {fmt(o['filled'])} шт.). Дальше — вручную.")
+                        return
+                    if o["state"] in HTX_FINAL:  # сняли сами, но дочитать не успели (обрыв, перезапуск)
+                        r["sold"] = str(D(r.get("sold") or 0) + o["filled"])
+                        r["sold_cash"] = str(D(r.get("sold_cash") or 0) + o["cash"])
+                        r["order_id"], r["price"], r["self_cancel"] = None, None, False
+                        await save()
+                # Цена продажи = текущая лучшая цена покупки на Gate.
+                bids, _ = await gate_depth(gsym(mcoin))
+                if not bids:
+                    await asyncio.sleep(5)
+                    continue
+                price, stage = rescue_price(bids[0][0], D(r.get("breakeven") or 0),
+                                            time.time() - r["created"], info["tick"])
+                if not r["order_id"] or price != (D(r["price"]) if r["price"] else None):
+                    if r["order_id"]:
+                        r["self_cancel"] = True
+                        await save()  # чтобы после перезапуска своя отмена не выглядела ручной
+                        await htx_cancel(r["order_id"])
+                        o = await htx_wait_final(r["order_id"], timeout=5)
+                        if o["state"] not in HTX_FINAL:
+                            await asyncio.sleep(5)
+                            continue  # HTX ещё не сняла — второй ордер рядом не ставим
+                        r["sold"] = str(D(r.get("sold") or 0) + o["filled"])
+                        r["sold_cash"] = str(D(r.get("sold_cash") or 0) + o["cash"])
+                        r["order_id"], r["price"], r["self_cancel"] = None, None, False
+                        await save()
+                    free, _ = await htx_balance(coin)
+                    if r.get("qty"):  # продаём монеты сделки (и что уже продано — не повторяем)
+                        sold = D(r.get("sold") or 0)
+                        free = min(free, D(r["qty"]) - sold)
+                    qty = round_down(free, info["step"])
+                    if qty <= 0 or qty * price < info["min_value"]:
+                        await notify(f"✅ <b>{mcoin}</b>: на HTX больше нечего продавать.")
+                        return
+                    qty = clamp_qty(info, qty, price, side="sell")  # лимит HTX на ордер; остаток — следующим
+                    r["cid"], r["cid_at"], r["price"] = "rsc" + uuid.uuid4().hex[:20], time.time(), str(price)
+                    await save()
+                    out = {}
+                    try:
+                        r["order_id"] = await htx_place(sym, "sell-limit", qty, price, client_id=r["cid"], out=out)
+                    except Exception as e:
+                        if isinstance(e, ExchangeError) and not _is_net_error(e):
+                            r.pop("cid")  # биржа явно отказала — ордера нет
+                        elif out.get("cid"):
+                            r["cid"] = out["cid"]
+                        raise
+                    r.pop("cid")
+                    await save()
+                    alarm_update(aid, f"<b>{mcoin}</b>: куплено {fmt(qty)} шт. на HTX, но вывод не прошёл: {r['reason']}\n"
+                                      f"Ордер на продажу на HTX: {fmt(qty)} шт. по {fmt(price)} ({stage}), "
+                                      f"закупка {fmt(D(r.get('breakeven') or 0))}. Переставляю вслед за Gate.")
+                await asyncio.sleep(5)
+            except Exception as e:
+                if not _is_net_error(e):
+                    raise
+                print(f"[arb] аварийная продажа {coin}: {_err(e)[:120]} — повторю", flush=True)
+                await asyncio.sleep(5)
     except Exception as e:
         print(f"[arb] rescue {coin}: {traceback.format_exc()}", flush=True)
         text = (f"<b>{mcoin}</b>: вывод с HTX не прошёл, и продать на HTX не получилось: <code>{e}</code>. "
@@ -11018,7 +11311,17 @@ async def _topup_try_done():
     except Exception as e:
         _topup_say(f"не узнал, ушёл ли прошлый перевод ({_err(e)[:80]}) — не шлю")
         return False
+    try:  # баланс кошелька мог вырасти от вывода с Bybit / Gate — сначала смотрим, не зачислила ли уже HTX
+        rows = await htx_req("GET", "/v1/query/deposit-withdraw",
+                             {"type": "deposit", "currency": "usdt", "size": 100, "direct": "next"}) or []
+    except Exception as e:
+        _topup_say(f"HTX не отдал историю депозитов — не шлю: {_err(e)[:100]}")
+        return False
     arb.pop("topup_try")
+    if any(D(str(r.get("amount") or 0)) == D(w["amount"]) and r.get("created-at", 0) / 1000 >= w["t"] for r in rows):
+        arb.setdefault("topup_wait", []).append({"t": w["t"], "amount": w["amount"], "tx": "", "title": ""})
+        await save()
+        return False
     gone = left <= D(w["bal"]) - D(w["amount"]) * D("0.9")
     if gone:
         arb.setdefault("topup_wait", []).append({"t": w["t"], "amount": w["amount"], "tx": "", "title": ""})
@@ -11145,6 +11448,7 @@ async def topup_step():
 
 GATE_SWEEP_FLOOR = 10       # меньше не выводим: комиссия вывода съест заметную долю
 GATE_SWEEP_KEEP = D(1)      # оставляем на Gate чуть-чуть USDT
+SWEEP_RETRY = 120           # биржа прямо отказала (права ключа, адрес) — ничего не ушло, пробуем снова скоро
 GATE_SWEEP_PAUSE = 30 * 60  # после вывода столько не выводим снова (деньги в пути)
 ARB_USDT = "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9"  # USDT в Arbitrum One (Gate: ARBEVM)
 RELAY_MIN = D(10)           # с промежуточного кошелька пересылаем от 10 USDT
@@ -11177,8 +11481,14 @@ async def gate_sweep_step():
         return
     arb["gate_sweep_last"] = time.time()  # отметка до запроса: ответ мог потеряться, а вывод — уйти
     await save()
-    res = await gate_req("POST", "/withdrawals", body={
-        "currency": "USDT", "address": relay.address, "amount": dstr(amount), "chain": "ARBEVM"})
+    try:
+        res = await gate_req("POST", "/withdrawals", body={
+            "currency": "USDT", "address": relay.address, "amount": dstr(amount), "chain": "ARBEVM"})
+    except ExchangeError as e:
+        if not _is_net_error(e):
+            arb["gate_sweep_last"] = time.time() - GATE_SWEEP_PAUSE + SWEEP_RETRY
+            await save()
+        raise
     gate_sweep_status.update(t=time.time(), text=f"вывел {fmt(amount)} USDT")
     await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети Arbitrum на <code>{relay.address}</code> "
                  f"(id {html.escape(str((res or {}).get('id') or '?'))}). Дальше — на кошелёк бота и на HTX.")
@@ -11230,7 +11540,7 @@ async def by_sweep_step():
                 await note_once("by_sweep_info", f"⚠️ Bybit просит дополнительные данные для вывода {fmt(D(w['amount']))} USDT — "
                                                  f"открой историю выводов на Bybit и заполни.", every=6 * 3600)
             return
-    if time.time() - (arb.get("by_sweep_last") or 0) < GATE_SWEEP_PAUSE or _stopping["on"]:
+    if time.time() < (arb.get("by_sweep_hold") or 0) or _stopping["on"]:
         return
     free = (await by_req("/v5/asset/withdraw/withdrawable-amount", {"coin": "USDT"})).get("withdrawableAmount") or {}
     can = lambda k: D(str((free.get(k) or {}).get("withdrawableAmount") or 0))
@@ -11258,11 +11568,17 @@ async def by_sweep_step():
                 "transferId": str(uuid.uuid4()), "coin": "USDT", "amount": dstr(uta),
                 "fromAccountType": "UNIFIED", "toAccountType": "FUND"})
             await asyncio.sleep(2)
-        arb["by_sweep_last"] = time.time()  # до запроса: ответ мог потеряться, а вывод — уйти
+        arb["by_sweep_hold"] = time.time() + GATE_SWEEP_PAUSE  # до запроса: ответ мог потеряться, а вывод — уйти
         await save()
-        r = await by_req("/v5/asset/withdraw/create", body={
-            "coin": "USDT", "chain": ch["chain"], "address": address, "amount": dstr(amount), "forceChain": 1,
-            "accountType": "FUND", "feeType": 1, "timestamp": int(time.time() * 1000), "requestId": uuid.uuid4().hex})
+        try:
+            r = await by_req("/v5/asset/withdraw/create", body={
+                "coin": "USDT", "chain": ch["chain"], "address": address, "amount": dstr(amount), "forceChain": 1,
+                "accountType": "FUND", "feeType": 1, "timestamp": int(time.time() * 1000), "requestId": uuid.uuid4().hex})
+        except ExchangeError as e:
+            if not _is_net_error(e):
+                arb["by_sweep_hold"] = time.time() + SWEEP_RETRY
+                await save()
+            raise
         arb["by_sweep_wd"] = {"id": str(r["id"]), "amount": str(amount), "t": time.time()}
         await save()
     _by_say(f"вывел {fmt(amount)} USDT")
@@ -11283,7 +11599,7 @@ async def by_sweep_loop():
                 if "/withdraw" in t or "ключ" in t:
                     hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а адрес "
                             f"{_aptos_addr_text()} (сеть Aptos) добавлен в адресную книгу вывода.")
-                await note_once("by_sweep_err", f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
+                await note_once("by_sweep_err" + re.sub(r"\d{6,}|:", "#", t)[:80], f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
                                                 f"Выключить: /arb_money bybit off", every=6 * 3600)
         await asyncio.sleep(60)
 
