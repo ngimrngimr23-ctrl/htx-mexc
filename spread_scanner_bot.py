@@ -2643,6 +2643,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("arb_stats", "🤖 Прибыль за сутки / неделю / месяц"),
     ("server", "🖥 Сервер: до какого числа оплачен"),
     ("arb_data", "📊 Данные для анализа арбитража"),
+    ("arb_money", "💸 Пороги вывода с Gate, Bybit и запас HTX"),
     ("arb_set", "🤖 Параметры: topup, batch, лесенка"),
     ("arb_auto", "🌍 Весь рынок: on/off, порог"),
     ("arb_markets", "📊 Сверка с медианой рынка: допуск"),

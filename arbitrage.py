@@ -231,6 +231,10 @@ arb = {
     # Включается, когда задан ключ промежуточного кошелька; /arb_set sweep off|on|700.
     "gate_sweep": False,
     "gate_sweep_min": 700.0,
+    # USDT с Bybit (выручка продаж) → сеть Aptos → кошелёк бота в Aptos → HTX (обычное пополнение).
+    # Выводим весь остаток, когда накопилось от by_sweep_min. /arb_money bybit 50 | off
+    "by_sweep": True,
+    "by_sweep_min": 10.0,
     # Автоарбитраж всего рынка (/arb_auto): монету из сигнала сканера HTX→Gate бот берёт сам,
     # если она халяль, контракт на HTX и Gate совпал, сеть поддерживается и рынок (@SpreaderApp)
     # подтверждает цену. auto_net_pct — мин. ЧИСТЫЙ спред (после торговых комиссий и вывода).
@@ -7729,7 +7733,8 @@ async def finish_deal(d, recheck=False):
         log = arb.setdefault("by_sells", [])
         log.append({"t": time.time(), "c": d["coin"], "q": str(sold), "usd": str(proceeds)})
         del log[:-1000]
-        out_note += "\n💵 USDT от продажи лежат на Bybit — на HTX их переводишь сам."
+        out_note += ("\n💵 USDT от продажи на Bybit — выведу сам через Aptos (/arb_money)." if arb.get("by_sweep", True)
+                     else "\n💵 USDT от продажи лежат на Bybit — на HTX их переводишь сам.")
     bought = sum(D(b.get("bought", b["qty"])) for b in d["batches"] if b["ok"])
     hist = arb.setdefault("history", [])
     hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds), "gas": str(gas)})
@@ -10027,8 +10032,11 @@ async def by_key_rights():
     perm = r.get("permissions") or {}
     need = {"спот-торговля (Spot trade)": "SpotTrade" in (perm.get("Spot") or []) and not int(r.get("readOnly") or 0),
             "перевод между счетами (Wallet → Account Transfer)": "AccountTransfer" in (perm.get("Wallet") or [])}
+    can_wd = "Withdraw" in (perm.get("Wallet") or [])
     free, locked, fund = await by_accounts("USDT")
     lines = [f"Баланс Bybit: {fmt(free + locked + fund)} USDT."] + [f"{'✅' if ok else '❌'} {n}" for n, ok in need.items()]
+    lines.append("✅ вывод (Wallet → Withdraw)" if can_wd else
+                 "⚠️ нет права на вывод (Wallet → Withdraw) — продавать смогу, а USDT с Bybit выводить нет")
     if set(r.get("ips") or ["*"]) == {"*"}:
         lines.append("⚠️ у ключа нет привязки к IP — такой ключ Bybit отключит через 3 мес.; добавь IP сервера")
     return "\n".join(lines), [n for n, ok in need.items() if not ok]
@@ -10057,7 +10065,7 @@ async def _cmd_bybit_key(message, args):
         await message.answer("🔑 Bybit: " + (f"<code>{_mask(exchanges.BYBIT['key'])}</code>" if exchanges.BYBIT["key"]
                                              else "не задан")
                              + "\nЗадать: <code>/arb_key bybit КЛЮЧ СЕКРЕТ</code> · проверить: <code>/arb_key bybit check</code>"
-                             "\nПрава: спот-торговля и перевод между счетами; вывод не нужен.", parse_mode="HTML")
+                             "\nПрава: спот-торговля, перевод между счетами и вывод (чтобы сам забирал USDT, /arb_money).", parse_mode="HTML")
         return
     try:
         await message.delete()
@@ -10105,7 +10113,7 @@ async def cmd_arb_sell(message: types.Message, command: CommandObject):
     note = ""
     if where == "bybit":
         if not exchanges.BYBIT["key"]:
-            await message.answer("Сначала ключ: /arb_key bybit КЛЮЧ СЕКРЕТ (права: спот-торговля, перевод между счетами)")
+            await message.answer("Сначала ключ: /arb_key bybit КЛЮЧ СЕКРЕТ (права: спот-торговля, перевод между счетами, вывод)")
             return
         try:
             await by_symbol(gsym(coin))
@@ -10399,6 +10407,12 @@ async def cmd_set(message: types.Message, command: CommandObject):
         await save()
         await message.answer(f"✅ Сверка с MEXC перед покупкой: {'включена' if arb['mexc_check'] else 'выключена (только медиана рынка)'}")
         return
+    if [a.lower() for a in args] == ["topup", "reset"]:
+        for k in ("topup_wait", "topup_sent", "topup_try", "topup_hold_until"):
+            arb.pop(k, None)
+        await save()
+        await message.answer("✅ Больше не жду зачисления прошлых переводов на HTX.")
+        return
     if args and args[0].lower() == "spike":
         if len(args) == 2:
             v = args[1].lower().replace(",", ".").replace("%", "")
@@ -10426,9 +10440,6 @@ async def cmd_set(message: types.Message, command: CommandObject):
         arb[key] = abs(conv(float(args[1].replace(",", "."))))
         if key == "poll_sec":
             arb[key] = max(0.5, arb[key])
-        if key == "topup_usd":  # задали заново — больше не ждём зачисления прошлых переводов
-            for k in ("topup_wait", "topup_sent", "topup_try"):
-                arb.pop(k, None)
     except Exception:
         await message.answer("Пример: /arb_set step 0.3 · /arb_set interval 120 · "
                              "/arb_set floor 1.2 · /arb_set check 60 · /arb_set spam 1 · /arb_set poll 1")
@@ -10993,7 +11004,7 @@ async def _topup_waiting():
         await note_once("topup_late", f"⏳ HTX не зачисляет перевод {fmt(total)} USDT, отправлен {_ago(first['t'])} назад. "
                                       f"Новых переводов на HTX не делаю, пока не зачислит."
                         + (f"\ntx: <code>{html.escape(first['tx'])}</code>" if first["tx"] else "")
-                        + f"\nСнять ожидание вручную: <code>/arb_set topup {arb.get('topup_usd'):g}</code>", every=6 * 3600)
+                        + "\nСнять ожидание вручную: <code>/arb_set topup reset</code>", every=6 * 3600)
     return True
 
 
@@ -11173,6 +11184,171 @@ async def gate_sweep_step():
                  f"(id {html.escape(str((res or {}).get('id') or '?'))}). Дальше — на кошелёк бота и на HTX.")
 
 
+BY_FAILED = {"CancelByUser": "отменён", "Reject": "отклонён Bybit", "Fail": "не прошёл"}
+by_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
+
+
+def _by_say(text):
+    by_sweep_status.update(t=time.time(), text=text)
+
+
+async def by_aptos_chain():
+    """Сеть Aptos у USDT на Bybit: код, комиссия, минимум. Закрыт вывод или контракт не наш — ошибка."""
+    rows = (await by_req("/v5/asset/coin/query-info", {"coin": "USDT"})).get("rows") or []
+    c = next((c for r in rows for c in r.get("chains") or []
+              if "APTOS" in f"{c.get('chain')} {c.get('chainType')}".upper() or str(c.get("chain")).upper() == "APT"), None)
+    if not c:
+        raise ExchangeError("на Bybit нет вывода USDT в сети Aptos")
+    if str(c.get("chainWithdraw")) != "1" or c.get("withdrawFee") in (None, ""):
+        raise ExchangeError("Bybit закрыл вывод USDT в сети Aptos")
+    ca = str(c.get("contractAddress") or "").lower()
+    if ca and ca != APTOS_USDT:
+        raise ExchangeError(f"на Bybit другой контракт USDT в Aptos ({ca[:14]}…) — не вывожу")
+    return {"chain": c["chain"], "fee": D(c["withdrawFee"]), "pct": D(c.get("withdrawPercentageFee") or 0),
+            "min": D(c.get("withdrawMin") or 0)}
+
+
+async def by_sweep_step():
+    """USDT с Bybit → кошелёк бота в Aptos: весь остаток, когда накопилось от порога. Дальше — пополнение HTX."""
+    if not exchanges.BYBIT["key"] or not arb.get("by_sweep", True) or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
+        return
+    w = arb.get("by_sweep_wd")
+    if w:  # чем кончился прошлый вывод
+        rows = (await by_req("/v5/asset/withdraw/query-record", {"withdrawID": w["id"], "coin": "USDT", "withdrawType": 2})).get("rows") or []
+        st = str((rows[0] if rows else {}).get("status") or "")
+        if st in BY_FAILED:
+            arb.pop("by_sweep_wd")
+            await save()
+            await notify(f"⚠️ Вывод {fmt(D(w['amount']))} USDT с Bybit {BY_FAILED[st]} — деньги должны вернуться на Bybit. "
+                         f"Посмотри причину в истории выводов Bybit.")
+        elif st == "success" or time.time() - w["t"] > 86400:
+            arb.pop("by_sweep_wd")
+            await save()
+        else:
+            _by_say(f"вывод {fmt(D(w['amount']))} USDT в пути ({st or 'ещё не виден'})")
+            if st == "MoreInformationRequired":
+                await note_once("by_sweep_info", f"⚠️ Bybit просит дополнительные данные для вывода {fmt(D(w['amount']))} USDT — "
+                                                 f"открой историю выводов на Bybit и заполни.", every=6 * 3600)
+            return
+    if time.time() - (arb.get("by_sweep_last") or 0) < GATE_SWEEP_PAUSE or _stopping["on"]:
+        return
+    free = (await by_req("/v5/asset/withdraw/withdrawable-amount", {"coin": "USDT"})).get("withdrawableAmount") or {}
+    can = lambda k: D(str((free.get(k) or {}).get("withdrawableAmount") or 0))
+    uta, fund = can("UTA").quantize(D("0.01"), rounding=ROUND_DOWN), can("FUND")
+    amount = (uta + fund).quantize(D("0.01"), rounding=ROUND_DOWN)
+    if amount < max(D(str(arb.get("by_sweep_min") or 0)), D(GATE_SWEEP_FLOOR)):
+        _by_say(f"можно вывести {fmt(amount)} USDT — до порога ещё не накопилось")
+        return
+    ch = await by_aptos_chain()
+    fee = ch["fee"] + amount * ch["pct"]
+    if amount < ch["min"] or fee > amount * D("0.02"):
+        _by_say(f"{fmt(amount)} USDT: минимум Bybit {fmt(ch['min'])}, комиссия {fmt(fee)} — коплю")
+        return
+    # Деньги не должны застрять на кошельке в Aptos: нужен APT на газ и открытый депозит HTX в этой сети.
+    if await aptos_apt_balance() < APTOS_MAX_GAS * 150:
+        raise ExchangeError(f"на кошельке бота в Aptos мало APT на газ (нужно от {fmt(D(APTOS_MAX_GAS * 150) / D(10) ** 8)}) — "
+                            f"USDT застряли бы там")
+    await htx_usdt_deposit_address("apt", APTOS_USDT)
+    address = aptos_keys()[2]
+    if not re.fullmatch(r"0x[0-9a-f]{64}", address):
+        raise ExchangeError("адрес кошелька бота в Aptos неправильный — не вывожу")
+    with sending("вывод USDT с Bybit"):
+        if uta > 0:  # вывод — со счёта Funding: только с него видно, что уходит ровно эта сумма
+            await by_req("/v5/asset/transfer/inter-transfer", body={
+                "transferId": str(uuid.uuid4()), "coin": "USDT", "amount": dstr(uta),
+                "fromAccountType": "UNIFIED", "toAccountType": "FUND"})
+            await asyncio.sleep(2)
+        arb["by_sweep_last"] = time.time()  # до запроса: ответ мог потеряться, а вывод — уйти
+        await save()
+        r = await by_req("/v5/asset/withdraw/create", body={
+            "coin": "USDT", "chain": ch["chain"], "address": address, "amount": dstr(amount), "forceChain": 1,
+            "accountType": "FUND", "feeType": 1, "timestamp": int(time.time() * 1000), "requestId": uuid.uuid4().hex})
+        arb["by_sweep_wd"] = {"id": str(r["id"]), "amount": str(amount), "t": time.time()}
+        await save()
+    _by_say(f"вывел {fmt(amount)} USDT")
+    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети Aptos на кошелёк бота <code>{address}</code> "
+                 f"(комиссия {fmt(fee)} USDT). Дальше — на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
+
+
+async def by_sweep_loop():
+    while True:
+        try:
+            await by_sweep_step()
+        except Exception as e:
+            t = _err(e)
+            _by_say(f"ошибка: {t[:150]}")
+            if not _is_net_error(e):
+                print(f"[arb] вывод с Bybit: {t[:200]}", flush=True)
+                hint = ""
+                if "/withdraw" in t or "ключ" in t:
+                    hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а адрес "
+                            f"{_aptos_addr_text()} (сеть Aptos) добавлен в адресную книгу вывода.")
+                await note_once("by_sweep_err", f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
+                                                f"Выключить: /arb_money bybit off", every=6 * 3600)
+        await asyncio.sleep(60)
+
+
+def _money_text():
+    gate_on = arb.get("gate_sweep") and RELAY["acct"]
+    by_on = arb.get("by_sweep", True) and exchanges.BYBIT["key"]
+    level = D(str(arb.get("topup_usd") or 0))
+    st = lambda s: f"\n   <i>{html.escape(s['text'])}</i>" if s["t"] else ""
+    try:
+        apt = aptos_keys()[2]
+    except Exception:
+        apt = "?"
+    return ("💸 <b>Движение USDT</b>\n"
+            + (f"• <b>Gate</b>: вывожу, когда накопилось от <b>{arb.get('gate_sweep_min', 700):g}$</b> (Arbitrum)" if gate_on else
+               "• <b>Gate</b>: вывод выключен" + ("" if RELAY["acct"] else " — нет ключа промежуточного кошелька (/arb_key relay)"))
+            + (st(gate_sweep_status) if gate_on else "")
+            + (f"\n• <b>Bybit</b>: вывожу всё, когда накопилось от <b>{arb.get('by_sweep_min', 10):g}$</b> (Aptos)" if by_on else
+               "\n• <b>Bybit</b>: вывод выключен" + ("" if exchanges.BYBIT["key"] else " — нет ключа (/arb_key bybit)"))
+            + (st(by_sweep_status) if by_on else "")
+            + (f"\n• <b>HTX</b>: держу <b>{fmt(level)}$</b> — перевожу с кошелька бота ровно столько, сколько не хватает"
+               if level > 0 else "\n• <b>HTX</b>: пополнение выключено") + (st(topup_status) if level > 0 else "")
+            + "\n\nИзменить:\n<code>/arb_money gate 700</code> · <code>/arb_money bybit 50</code> · <code>/arb_money htx 1000</code>\n"
+              "Выключить: <code>/arb_money bybit off</code> (так же gate, htx)"
+            + f"\n\nBybit → Aptos: в адресную книгу вывода Bybit добавь адрес бота (сеть Aptos)\n<code>{apt}</code>")
+
+
+@router.message(Command("arb_money"))
+async def cmd_money(message: types.Message, command: CommandObject):
+    """/arb_money — пороги вывода USDT с Gate и Bybit и сколько держать на HTX."""
+    if not await _guard(message):
+        return
+    args = (command.args or "").lower().replace("$", "").replace(",", ".").split()
+    if not args:
+        await message.answer(_money_text(), parse_mode="HTML")
+        return
+    where = {"gate": "gate", "bybit": "bybit", "htx": "htx", "huobi": "htx"}.get(args[0])
+    try:
+        v = args[1] if len(args) == 2 else ""
+        n = None if v in ("on", "off") else float(v)
+        if not where or (n is not None and not 0 <= n <= 1_000_000):
+            raise ValueError
+    except (ValueError, IndexError):
+        await message.answer("Пример: <code>/arb_money gate 700</code> · <code>/arb_money bybit 50</code> · "
+                             "<code>/arb_money htx 1000</code> · <code>/arb_money bybit off</code>", parse_mode="HTML")
+        return
+    note = ""
+    if where == "htx":
+        if v == "off" or n == 0:
+            arb["topup_usd"] = 0.0
+        elif n is not None:
+            arb["topup_usd"] = n
+        elif not arb.get("topup_usd"):
+            note = "Напиши сумму: <code>/arb_money htx 1000</code>\n\n"
+    else:
+        on, low = ("gate_sweep", "gate_sweep_min") if where == "gate" else ("by_sweep", "by_sweep_min")
+        arb[on] = not (v == "off" or n == 0)
+        if n:
+            arb[low] = max(n, float(GATE_SWEEP_FLOOR))
+            if n < GATE_SWEEP_FLOOR:
+                note = f"Меньше {GATE_SWEEP_FLOOR}$ не ставлю: комиссия съест заметную долю.\n\n"
+    await save()
+    await message.answer("✅ Готово\n\n" + note + _money_text(), parse_mode="HTML")
+
+
 def _sweep_text():
     try:
         bot_addr = evm_account().address
@@ -11273,7 +11449,7 @@ async def start():
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
-             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(datalog.log.loop()),
+             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
              asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
              asyncio.create_task(amb_guard_loop())]
@@ -11550,6 +11726,7 @@ BOT_COMMANDS = [
     ("arb_wallet", "Кошельки бота"),
     ("arb_key", "Ключи Gate и Aptos без Render, IP бота"),
     ("arb_stop", "Прекратить покупку монеты: DIA"),
+    ("arb_money", "Движение USDT: пороги вывода с Gate и Bybit, сколько держать на HTX"),
     ("arb_resume", "Снять паузу с монеты после /stop и /arb_stop"),
     ("stop", "Остановить спам"),
 ]
