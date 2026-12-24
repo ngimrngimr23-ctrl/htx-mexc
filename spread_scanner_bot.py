@@ -4,6 +4,7 @@ import aiohttp
 import json
 import re
 import socket
+import sys
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
@@ -20,6 +21,7 @@ import datalog
 import exchanges
 import halal
 import help_text
+import panel
 import scanner_quality as sq
 import spreader
 import userbot
@@ -258,6 +260,7 @@ debug_stats = {
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+dp.include_router(panel.router)  # новые экраны — раньше прежних команд
 dp.include_router(arbitrage.router)
 dp.include_router(dataexport.router)
 
@@ -332,7 +335,7 @@ async def start_cmd(message: types.Message):
         f"Весь рынок: <b>{'вкл' if arb.get('auto_on') else 'выкл'}</b> (/arb_auto) · "
         f"Халяль: <b>{halal_mode()}</b> (/halal)\n"
         f"💾 Upstash: {'подключён' if UPSTASH_REDIS_REST_URL else '⚠️ не настроен — настройки слетят при перезапуске'}\n\n"
-        "Все команды с объяснениями — /help",
+        "Главный экран — /arb, справка — /help. Чтобы открыть монету, просто напиши её название",
         parse_mode="HTML", reply_markup=help_text.keyboard())
     await message.answer("Меню настроек — кнопки внизу чата 👇", reply_markup=main_menu())
 
@@ -663,10 +666,12 @@ async def ex_menu_button(callback: types.CallbackQuery):
 
 
 # ---------- Главное меню (кнопки внизу чата) ----------
-MENU = {
-    "ex": "⚙️ Биржи", "sp": "💸 Порог спреда", "v": "💰 Объём", "fee": "🧮 Комиссия",
-    "bl": "🚫 Чёрный список", "s": "📊 Статус", "arb": "🤖 Автоарбитраж", "help": "📖 Справка",
-}
+MENU = {"home": "🤖 Главная", "coins": "🪙 Монеты", "money": "💸 Деньги", "sig": "📡 Сигналы", "stats": "📈 Прибыль",
+        "set": "⚙️ Настройки"}
+# Прежние кнопки: у кого они ещё внизу чата, работают как раньше.
+OLD_MENU = {"⚙️ Биржи": "ex", "💸 Порог спреда": "sig", "💰 Объём": "sig", "🧮 Комиссия": "sigmore", "🚫 Чёрный список": "bl",
+            "📊 Статус": "s", "🤖 Автоарбитраж": "home", "📖 Справка": "help"}
+MENU_KEYS = {**OLD_MENU, **{t: k for k, t in MENU.items()}}
 
 
 def main_menu():
@@ -686,36 +691,18 @@ async def menu_cmd(message: types.Message):
         await message.answer("Меню убрано. Вернуть — /menu", reply_markup=types.ReplyKeyboardRemove())
 
 
-@dp.message(lambda m: (m.text or "") in MENU.values())
+@dp.message(lambda m: (m.text or "") in MENU_KEYS)
 async def menu_button(message: types.Message):
-    key = next(k for k, t in MENU.items() if t == message.text)
+    key = MENU_KEYS[message.text]
     settings["chat_id"] = message.chat.id
     if key == "ex":
         await ex_cmd(message)
-    elif key == "sp":
-        menu_pending[message.chat.id] = ("sp", time.time())
-        await message.answer(f"💸 Сейчас сигнал от чистого спреда <b>{settings['spread_percent']:g}%</b> "
-                             f"(после торговых комиссий и вывода). Напиши новое значение, например <code>1.5</code>",
-                             parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder="например 1.5"))
-    elif key == "v":
-        menu_pending[message.chat.id] = ("v", time.time())
-        await message.answer(f"💰 Сейчас мин. объём торгов за сутки на обеих биржах: <b>{settings['min_volume']:,}$</b>. "
-                             f"Напиши новое значение, например <code>100000</code>",
-                             parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder="например 100000"))
-    elif key == "fee":
-        menu_pending[message.chat.id] = ("fee", time.time())
-        others = ", ".join(f"{t} {exchanges.TAKER_FEE[k]:g}%" for k, t in exchanges.TITLES.items())
-        await message.answer(f"🧮 Комиссии тейкера: HTX <b>{settings['fee_htx_pct']:g}%</b>, Gate <b>{settings['fee_gate_pct']:g}%</b>"
-                             f" · {others}\nНовые для HTX и Gate — два числа через пробел, например <code>0.2 0.2</code>",
-                             parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder="HTX Gate, например 0.2 0.2"))
-    elif key == "bl":
-        await list_blacklist(message)
     elif key == "s":
         await status_cmd(message)
-    elif key == "arb":
-        await arbitrage.cmd_arb(message)
     elif key == "help":
         await help_cmd(message)
+    elif await arbitrage._guard(message):
+        await panel.show(message, key)
 
 
 @dp.message(F.text.regexp(r"^\s*\d+(?:[.,]\d+)?(?:\s+\d+(?:[.,]\d+)?)?\s*%?\s*$"))
@@ -1464,7 +1451,7 @@ async def save_session():
     fresh = lambda d, ts: {str(k): v for k, v in d.items() if now - ts(v) < 600}
     await redis_cmd("SET", "spread_bot:session", json.dumps({
         "t": now, "updates": list(seen_updates), "menu": fresh(menu_pending, lambda v: v[1]),
-        "add": fresh(arbitrage.pending_add, lambda v: v["ts"]), "go": fresh(arbitrage.pending_go, lambda v: v["ts"])}))
+        "panel": fresh(panel.pending, lambda v: v["ts"]), "add": fresh(arbitrage.pending_add, lambda v: v["ts"]), "go": fresh(arbitrage.pending_go, lambda v: v["ts"])}))
 
 
 async def load_session():
@@ -1476,6 +1463,7 @@ async def load_session():
             return True
         seen_updates.extend(x.get("updates") or [])
         menu_pending.update({int(k): tuple(v) for k, v in (x.get("menu") or {}).items()})
+        panel.pending.update({int(k): v for k, v in (x.get("panel") or {}).items()})
         arbitrage.pending_add.update({int(k): v for k, v in (x.get("add") or {}).items()})
         arbitrage.pending_go.update({int(k): v for k, v in (x.get("go") or {}).items()})
         return time.time() - x["t"] > 180
@@ -2626,62 +2614,15 @@ async def scanner_task():
 
 # ================= WEB & RUN =================
 
-# Меню команд Telegram (по «/»): самое нужное сверху, дальше по группам. Иконка — группа,
-# как в разделах /help. Команды не переименованы — старые привычки работают.
+# Меню команд Telegram (по «/»). Остальное — кнопками на этих экранах (panel.py); прежние команды работают, но в меню их нет.
 BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
-    ("help", "📖 Справка по всем командам"),
-    ("arb", "🤖 Автоарбитраж: что сейчас происходит"),
-    ("arb_list", "🤖 Монеты в автоарбитраже"),
-    ("arb_add", "🤖 Добавить монету: PEPE 3 bsc"),
-    ("arb_sell", "🤖 Где продавать монету: WAVES bybit · gate"),
-    ("arb_pct", "🤖 Новый % у монет: PEPE 2.5 · all 3"),
-    ("arb_del", "🤖 Убрать монету"),
-    ("arb_stop", "🆘 Прекратить покупку монеты: DIA"),
-    ("arb_on", "🤖 Включить автоторговлю"),
-    ("arb_off", "🤖 Выключить автоторговлю"),
-    ("arb_live", "🤖 Реальные сделки on / тест off"),
-    ("arb_stats", "🤖 Прибыль за сутки / неделю / месяц"),
-    ("server", "🖥 Сервер: до какого числа оплачен"),
-    ("arb_data", "📊 Данные для анализа арбитража"),
-    ("arb_money", "💸 Пороги вывода с Gate, Bybit и запас HTX"),
-    ("arb_set", "🤖 Параметры: topup, batch, лесенка"),
-    ("arb_auto", "🌍 Весь рынок: on/off, порог"),
-    ("arb_markets", "📊 Сверка с медианой рынка: допуск"),
-    ("halal", "🕌 Халяль: статус, on/off, only/all, тикер"),
-    ("stop", "🆘 Остановить спам"),
-    ("arb_resume", "🆘 Снять паузу с монеты"),
-    ("arb_reset", "🆘 Забыть зависшую сделку"),
-    ("s", "🔀 Настройки сканера"),
-    ("sp", "🔀 Порог сигнала: мин. чистый %"),
-    ("v", "🔀 Мин. объём за сутки, $"),
-    ("cd", "🔀 Пауза между сигналами, мин"),
-    ("mt", "🔀 Мин. сумма по стакану, $"),
-    ("mp", "🔀 Мин. чистая прибыль, $"),
-    ("ss", "🔀 Спред держится N сек"),
-    ("spmax", "🔀 Верхняя отсечка спреда"),
-    ("gap", "↔️ Макс. разрыв бид/аск в сигналах"),
-    ("spm", "🔀 Порог для Gate→HTX"),
-    ("dir", "🔀 Сигналы Gate→HTX вкл/выкл"),
-    ("fee", "🔀 Торговые комиссии"),
-    ("tr", "🔀 Фильтр общей сети вкл/выкл"),
-    ("ca", "🔀 Отсев разных контрактов"),
-    ("int", "🔀 Частота проверки, сек"),
-    ("channel", "🔀 Дублировать сигналы в канал"),
-    ("ex", "⚙️ Биржи: где покупать и где продавать"),
-    ("menu", "Кнопки меню внизу чата (/menu off — убрать)"),
-    ("b", "🚫 Монета в ЧС / из ЧС"),
-    ("bl", "🚫 Список ЧС"),
-    ("mute", "🚫 Заглушить монету на N мин"),
-    ("unmute", "🚫 Снять мут"),
-    ("arb_key", "🔑 Ключи бирж и IP сервера"),
-    ("arb_wallet", "🔑 Кошельки бота"),
-    ("arb_net", "🔑 Свои EVM-сети"),
-    ("arb_chains", "🔑 Сети монеты на HTX и Gate"),
-    ("arb_htx", "🔑 Что HTX отдаёт по монете"),
-    ("arb_confirm", "🔑 Подтвердить контракт вручную"),
-    ("ask", "🔧 Спросить бота через юзербот"),
-    ("debug", "🔧 Воронка сканера"),
-    ("start", "Привязать чат и краткий статус"),
+    ("arb", "🤖 Главный экран · /arb on · test · off"),
+    ("coin", "🪙 Монета: /coin DKA — или просто напиши DKA"),
+    ("money", "💸 Деньги: пороги вывода, запас HTX, ключи"),
+    ("signals", "📡 Сигналы: порог, биржи, чёрный список, халяль"),
+    ("stats", "📈 Прибыль и выгрузка данных"),
+    ("stop", "🆘 Остановить спам и аварии"),
+    ("help", "📖 Справка"),
 )]
 
 
@@ -2714,6 +2655,7 @@ async def main():
         settings["chat_id"] = chat_id
         schedule_save()
 
+    panel.setup(sys.modules[__name__])
     arbitrage.ctx.signal_cooldown = lambda: max(60, int(settings["cooldown_min"]) * 60)  # пауза /cd для повторов
     arbitrage.ctx.signal_stable = lambda: float(settings["spread_stable_sec"] or 0)  # /ss: спред держится N сек
     arbitrage.setup(

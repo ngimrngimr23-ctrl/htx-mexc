@@ -204,7 +204,7 @@ TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 # ================= НАСТРОЙКИ АВТОТОРГОВЛИ =================
 arb = {
-    "enabled": False,     # /arb_on /arb_off
+    "enabled": False,     # /arb on /arb off
     "dry_run": True,      # тестовый режим: только сообщает, что сделал бы
     # "PEPE": {"pct": 3.0, "net": "bsc", "probe": 0, "htx_chain": None, "gate_net": None}
     "coins": {},
@@ -307,6 +307,7 @@ class _Ctx:
     redis = None
     chat_get = None
     chat_set = None
+    clear_ask = staticmethod(lambda chat_id: None)  # забыть, какое значение ждали (ставит panel)
 
 
 ctx = _Ctx()
@@ -5808,7 +5809,7 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
             f"<code>{wallet_address(cfg['net'])}</code> → Gate "
             f"<code>{res['gate_net']['chain']}</code>\n"
             f"{contract_line(coin, cfg, res)}\n"
-            f"<i>Реальные сделки: /arb_live on</i>"), every=300)
+            f"<i>Реальные сделки: /arb on</i>"), every=300)
         return False
 
     # Комиссия вывода фиксированная: даже если выкупить на весь баланс, заданный %
@@ -6792,7 +6793,7 @@ async def cb_carry_withdraw(callback: types.CallbackQuery):
     coin = callback.data.split(":", 1)[1]
     cfg = arb["coins"].get(coin)
     why = ("Upstash не отвечает — попробуй позже" if not store["loaded"] else
-           "включён тестовый режим (/arb_live on)" if arb["dry_run"] else
+           "включён тестовый режим (/arb on)" if arb["dry_run"] else
            "по монете уже идёт сделка — она заберёт накопленное" if coin in deals else
            "этой партии на HTX уже нет" if coin not in arb.get("carry", {}) else
            "монеты нет в списке автоарбитража — верни через /arb_add" if not cfg else None)
@@ -7861,7 +7862,7 @@ async def bx_start(coin, pct, secs=0, auto=False):
     if not auto:
         _unstop(coin)
     if not arb["enabled"]:
-        return False, f"⚡ {coin}: автоарбитраж выключен — /arb_on"
+        return False, f"⚡ {coin}: автоарбитраж выключен — /arb on"
     if not store["loaded"]:
         return False, f"⚡ {coin}: Upstash не отвечает — сделку не начинаю, пока не прочитаю состояние"
     if coin_stopped(coin):
@@ -7903,7 +7904,7 @@ async def bx_start(coin, pct, secs=0, auto=False):
         return False, (f"🧪 <b>ТЕСТ</b> · <b>{coin}</b>: купил бы на BingX (от {pct:g}%) и вывел бы сразу на Gate в сети "
                        f"{html.escape(route['net'])} → <code>{html.escape(address)}</code>"
                        + (f" memo <code>{html.escape(memo)}</code>" if memo else "")
-                       + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb_live on")
+                       + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb on")
     if coin in deals:
         return False, f"⚡ <b>{coin}</b>: сделка по ней уже началась, пока я проверял сети."
     cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto), "spike_ok": not auto}
@@ -8825,7 +8826,6 @@ def _keys_text():
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
 
-@router.message(Command("arb"))
 async def cmd_arb(message: types.Message):
     """Всё об автоарбитраже одной командой: живой спред по каждой монете,
     текущая сделка, балансы, тревоги и настройки."""
@@ -10021,7 +10021,7 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
     if coin_stopped(coin):
         return head + f"не беру — {STOP_WHY} (/arb_resume {coin})"
     if not arb["enabled"]:
-        return head + "не беру — автоарбитраж выключен (/arb_on)"
+        return head + "не беру — автоарбитраж выключен (/arb on)"
     if not net:
         return head + "не беру — сеть монеты бот не поддерживает"
     if route_contract == "mismatch":
@@ -10177,6 +10177,7 @@ async def cb_add(callback: types.CallbackQuery):
         return
     chat_id = callback.message.chat.id
     ctx.chat_set(chat_id)
+    ctx.clear_ask(chat_id)
     pending_add[chat_id] = {"coin": coin, "net": net, "ts": time.time()}
     await callback.answer()
     await ctx.bot.send_message(
@@ -10298,9 +10299,9 @@ async def cb_go(callback: types.CallbackQuery):
             msg = (f"⚡ {coin}: её процент в списке ({cfg0['pct']:g}%) и так не выше {pct:g}% — "
                    f"покупаю, как только спред до него дойдёт.")
         if not arb["enabled"]:
-            msg += " ⚠️ Автоарбитраж выключен — /arb_on"
+            msg += " ⚠️ Автоарбитраж выключен — /arb on"
         elif arb["dry_run"]:
-            msg += " 🧪 Тестовый режим (/arb_live on)."
+            msg += " 🧪 Тестовый режим (/arb on)."
         await _alert(callback, msg + _html_to_text(await spike_warn(coin)))
         return
     await callback.answer("⚡ Беру в работу")
@@ -10312,9 +10313,9 @@ async def cb_go(callback: types.CallbackQuery):
                  f"Если за {AUTO_TTL // 60} мин. сделки не будет — монета уберётся из списка сама.")
         text += await spike_warn(coin)
         if not arb["enabled"]:
-            text += "\n⚠️ Автоарбитраж выключен — включи /arb_on, иначе покупки не будет"
+            text += "\n⚠️ Автоарбитраж выключен — включи /arb on, иначе покупки не будет"
         elif arb["dry_run"]:
-            text += "\n🧪 Тестовый режим — бот только напишет, что купил бы (/arb_live on — реальные сделки)"
+            text += "\n🧪 Тестовый режим — бот только напишет, что купил бы (/arb on — реальные сделки)"
     await ctx.bot.send_message(chat_id, text, parse_mode="HTML")
 
 
@@ -10362,6 +10363,7 @@ async def cb_go_custom(callback: types.CallbackQuery):
     except Exception:
         await callback.answer("Не разобрал кнопку")
         return
+    ctx.clear_ask(callback.message.chat.id)
     pending_go[callback.message.chat.id] = {"coin": coin, "net": net, "fees": fees, "ts": time.time()}
     await callback.answer()
     await callback.message.answer(
@@ -10399,9 +10401,9 @@ async def go_custom(chat_id, coin, net, pct):
                  f"Сделки не будет — монета уберётся из списка сама.")
     text += await spike_warn(coin)
     if not arb["enabled"]:
-        text += "\n⚠️ Автоарбитраж выключен — /arb_on"
+        text += "\n⚠️ Автоарбитраж выключен — /arb on"
     elif arb["dry_run"]:
-        text += "\n🧪 Тестовый режим (/arb_live on — реальные сделки)"
+        text += "\n🧪 Тестовый режим (/arb on — реальные сделки)"
     return text
 
 
@@ -10440,6 +10442,7 @@ async def cb_bx_go_custom(callback: types.CallbackQuery):
     except Exception:
         await callback.answer("Не разобрал кнопку")
         return
+    ctx.clear_ask(callback.message.chat.id)
     pending_go[callback.message.chat.id] = {"coin": coin, "net": None, "fees": fees, "ts": time.time(), "ex": "bingx"}
     await callback.answer()
     await callback.message.answer(
@@ -10638,7 +10641,7 @@ async def cmd_auto(message: types.Message, command: CommandObject):
         f"сеть поддерживается, и медиана цены по рынку ниже Gate "
         f"не больше чем на {float(arb.get('auto_median_share', 50)):g}% от спреда (/arb_markets).\n"
         f"Юзербот (халяль + @SpreaderApp): {'✅ подключён' if halal_ready else '⚠️ не подключён — монеты брать не будет'}\n"
-        f"Общий автоарбитраж: {'▶️ ВКЛ' if arb['enabled'] else '⏸ ВЫКЛ (/arb_on)'} · "
+        f"Общий автоарбитраж: {'▶️ ВКЛ' if arb['enabled'] else '⏸ ВЫКЛ (/arb on)'} · "
         f"{'🧪 тест' if arb['dry_run'] else '💸 реальные сделки'}\n"
         f"Сигналы приходят от сканера, поэтому порог /sp тоже должен пропускать такой спред.\n"
         f"Сейчас в работе: {', '.join(autos) or 'нет'} (без сигналов {AUTO_TTL // 60} мин. — убираются сами)\n\n"
@@ -10977,26 +10980,6 @@ async def cmd_net(message: types.Message, command: CommandObject):
     await message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
 
-@router.message(Command("arb_on"))
-async def cmd_on(message: types.Message):
-    if not await _guard(message):
-        return
-    arb["enabled"] = True
-    await save()
-    await message.answer(f"▶️ Автоарбитраж ВКЛЮЧЁН · режим: "
-                         f"{'🧪 ТЕСТ' if arb['dry_run'] else '💸 РЕАЛЬНЫЕ СДЕЛКИ'}")
-
-
-@router.message(Command("arb_off"))
-async def cmd_off(message: types.Message):
-    if not await _guard(message):
-        return
-    arb["enabled"] = False
-    await save()
-    await message.answer("⏸ Автоарбитраж ВЫКЛЮЧЕН (новые сделки не начинаются; текущая, если есть, "
-                         "доводится до конца)")
-
-
 @router.message(Command("arb_live"))
 async def cmd_live(message: types.Message, command: CommandObject):
     if not await _guard(message):
@@ -11009,7 +10992,7 @@ async def cmd_live(message: types.Message, command: CommandObject):
         arb["dry_run"] = True
         await message.answer("🧪 Тестовый режим: бот только сообщает, что сделал бы.")
     else:
-        await message.answer("Использование: /arb_live on — реальные сделки, /arb_live off — тест")
+        await message.answer("Использование: /arb on — реальные сделки, /arb test — тест")
         return
     await save()
 
@@ -11118,7 +11101,7 @@ def _amb_text():
              f"Купленное копится на HTX и выводится, когда после всех комиссий остаётся процент монеты или комиссии "
              f"≤ {arb.get('amb_wd_share', 15):g}% прибыли (Tron — {arb.get('wd_share_trx', 25):g}%)."]
     if arb["dry_run"]:
-        lines.append("🧪 Тестовый режим (/arb_live off) — заявки не ставятся.")
+        lines.append("🧪 Тестовый режим (/arb test) — заявки не ставятся.")
     for c, x in o.items():
         lines.append(f"• <b>{c}</b> ({'живая' if x['kind'] == 'live' else 'маленькая'}): {fmt(D(x['qty']))} шт. по "
                      f"{fmt(D(x['price']))} (~{fmt(D(x['qty']) * D(x['price']))}$), до Gate {x.get('spread', 0):+.2f}%"
@@ -11702,7 +11685,7 @@ async def topup_step():
         return
     need_level = D(str(arb.get("topup_usd") or 0))
     if need_level <= 0 or not arb["enabled"] or arb["dry_run"]:
-        _topup_say("выключено: нужно /arb_on и /arb_live on, и порог /arb_set topup > 0")
+        _topup_say("выключено: нужно /arb on и /arb on, и порог /arb_set topup > 0")
         return
     # Пока HTX не зачислил прошлый перевод, новых не шлём: зачисление может встать на часы, а баланс
     # HTX за это время меняется сам (покупки, продажи) — по нему не понять, дошли деньги или нет.
@@ -12043,7 +12026,7 @@ def _sweep_text():
             f"2. → кошелёк бота <code>{bot_addr}</code>\n"
             f"3. → HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT (/arb_set topup)\n"
             f"Нужно: у ключа Gate право на вывод, IP сервера в его белом списке, промежуточный кошелёк — в адресной "
-            f"книге вывода Gate (Arbitrum One); на промежуточном кошельке немного ETH на газ. Только при /arb_live on.\n"
+            f"книге вывода Gate (Arbitrum One); на промежуточном кошельке немного ETH на газ. Только при /arb on.\n"
             f"/arb_set sweep on · off · 700")
 
 
