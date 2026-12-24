@@ -627,9 +627,17 @@ HARD_BAND = D("1.3")    # дороже последней цены ×1.3 HTX к�
 CAP_KEEP_SEC = 6 * 3600
 
 
+def _pair_band(hpair):
+    """Во сколько раз дороже последней сделки HTX даёт купить пару (blmlt, обычно 1.1). None — не знаем. По данным
+    14–24.12: из 300 ордеров «купить сразу» выше этой границы не исполнился ни один."""
+    band = (_htx_sym_cache.get(hpair.lower()) or {}).get("band")
+    return band if band and band > 1 else None
+
+
 def exact_cap(hpair):
     """Потолок покупки на HTX, выше которого ордер точно не исполнится (None — неизвестен): названный самой HTX —
-    2 мин. или пока последняя цена пары не сменилась (по ней HTX его и считает); без него — последняя цена ×1.3.
+    2 мин. или пока последняя цена пары не сменилась (по ней HTX его и считает); без него — последняя цена × лимит пары
+    (blmlt), а если он неизвестен — ×1.3.
     Так «пустая» монета с одиноким дорогим продавцом (VERONA: 269 покупок на 0) не выглядит как «есть продавцы»."""
     hit, last = htx_caps.get(hpair.lower()), htx_last.get(hpair.upper())
     if hit:
@@ -637,8 +645,7 @@ def exact_cap(hpair):
         if age < 120 or (len(hit) > 2 and hit[2] and hit[2] == last and age < CAP_KEEP_SEC):
             return hit[1]
     if last:
-        band = (_htx_sym_cache.get(hpair.lower()) or {}).get("band") or D(0)
-        return D(str(last)) * max(HARD_BAND, band)
+        return D(str(last)) * (_pair_band(hpair) or HARD_BAND)
     return None
 
 
@@ -654,7 +661,9 @@ def band_cap(hpair):
     cap, last = exact_cap(hpair), htx_last.get(hpair.upper())
     if not last:
         return cap
-    return min(cap, D(str(last)) * (1 + D(str(arb.get("band_pct", 15))) / 100)) if not _named_cap(hpair) else cap
+    if _named_cap(hpair) or _pair_band(hpair):
+        return cap
+    return min(cap, D(str(last)) * (1 + D(str(arb.get("band_pct", 15))) / 100))
 
 
 async def htx_place(sym, order_type, amount, price=None, client_id=None, out=None):
@@ -8119,6 +8128,13 @@ async def sell_step(d, alarm):
         if left * breakeven < info["min_value"] * 2 and _dd(d, "sold_qty") > 0:
             # Непроданный хвост меньше минимального ордера Gate — продать его нельзя, сделка закончена.
             d["sell_dust"] = True
+        elif 0 < new and max(left, new) * breakeven < info["min_value"] and time.time() - max(
+                b.get("fwd_at") or 0 for b in d["batches"]) > 3600:
+            # Монеты дошли, но вся партия меньше минимального ордера: сделка висела бы вечно и не давала покупать монету
+            # (EGLD на 1.6$ — с 18 по 24.12).
+            await notify(f"ℹ️ <b>{coin}</b>: партия на {fmt(left * breakeven)}$ меньше минимального ордера биржи "
+                         f"({fmt(info['min_value'])}$) — продать её нельзя. {fmt(new)} шт. остаются на бирже продажи, сделку закрываю.")
+            d["sell_dust"] = d["too_small"] = True
     if not s and not has_more:
         if d["ladder_since"] is not None or d.get("sell_pause_until"):
             d["ladder_since"] = None
@@ -8251,6 +8267,8 @@ async def finish_deal(d, recheck=False):
     """Итог сделки. True — итог отправлен (или считать нечего). False — продаж в истории Gate пока нет:
     сделка ждёт в arb["unsettled"], история перепроверяется каждые 5 мин. (и в /arb_stats)."""
     cost = _dd(d, "cost")
+    if d.get("too_small"):
+        return True  # продать нельзя — об этом уже написали
     if _dd(d, "qty") <= 0:
         return True  # ничего не вывели (или вывод не прошёл — тогда итог даст аварийная продажа)
     # Продано — по истории Gate: спот (бот или ты вручную) + «Конвертация».
@@ -8293,6 +8311,16 @@ async def finish_deal(d, recheck=False):
         cost = cost * sold / fwd  # часть монет вывели с Gate — итог только по проданной на Gate доле
         out_note = f"\nИтог — по проданной на Gate доле (её закупка {fmt(cost)}$)." + out_note
     d["sold_qty"] = str(sold)
+    mine = _dd(d, "qty")
+    if fwd > mine * D("1.01") and sold > mine * D("1.01"):
+        # На кошельке лежали ещё монеты не этой сделки — уехали и продались вместе (DKA 24.12: +41 375 шт., итог вышел
+        # +98$ вместо +11$). В итог — только своя доля.
+        extra = proceeds * (sold - mine) / sold
+        proceeds -= extra
+        out_note += (f"\nВместе с ними продано {fmt(sold - mine)} шт., которые уже лежали на кошельке, за {fmt(extra)}$ — "
+                     f"в итог сделки они не входят.")
+        sold = mine
+        d["sold_qty"] = str(sold)
     gas, gas_line = await deal_gas(d)
     pnl = proceeds - cost - gas
     _dl_add("deal", lambda: {"c": d["coin"], "ex": d.get("buy_ex") or "htx", "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
