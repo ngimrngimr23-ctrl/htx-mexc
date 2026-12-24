@@ -6613,8 +6613,7 @@ async def flush_carry(coin, cfg):
             if _dd(d, "unw_qty") > 0:
                 _carry_put(coin, _carry_rec(d))
             return
-        await notify(f"📦 <b>{coin}</b>: вывожу накопленное на HTX {fmt(_dd(d, 'unw_qty'))} шт. "
-                     f"(куплено на {fmt(_dd(d, 'unw_cost'))}$).")
+        d["from_carry"] = True  # сообщение одно — «📤» при самом выводе
         deals[coin] = d
         try:
             await withdraw_batch(d)
@@ -6881,7 +6880,8 @@ async def withdraw_batch(d):
                              "fee": float(res["htx_fee"]), "chain": res["htx_chain"], "net": cfg["net"]})
     was = (f"куплено сейчас {fmt(unw_q - extra_q)} шт. + лежало на HTX {fmt(extra_q)} шт., всего на {fmt(unw_c)}$"
            if extra_q > 0 else f"куплено {fmt(unw_q)} шт. на {fmt(unw_c)}$")
-    await notify(f"📤 <b>{coin}</b>: вывожу всё с HTX — {fmt(amount)} шт. ({was}; "
+    what = "вывожу накопленное с HTX" if d.pop("from_carry", None) else "вывожу всё с HTX"
+    await notify(f"📤 <b>{coin}</b>: {what} — {fmt(amount)} шт. ({was}; "
                  f"комиссия вывода {fmt(res['htx_fee'])} шт.; безубыток {fmt(unw_c / amount)}) "
                  f"в сети {res['htx_chain']}; проверю через {arb['check_sec']} сек."
                  + (" Ордер на покупку продолжает стоять." if d["order"] else ""))
