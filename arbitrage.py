@@ -7057,8 +7057,7 @@ async def _stop_buying(d, why):
             await save()
             return
     if _dd(d, "bought_qty") > 0:
-        await notify(f"ℹ️ <b>{d['coin']}</b>: покупка закончена ({why}). Всего куплено "
-                     f"{fmt(d['bought_qty'])} шт. на {fmt(d['bought_cost'])}$, дальше довожу до продажи.")
+        print(f"[arb] {d['coin']}: покупка закончена ({why}), всего на {fmt(d['bought_cost'])}$", flush=True)
 
 
 # ---------- вывод партий ----------
@@ -7671,8 +7670,7 @@ async def bx_stop_buying(d, why):
             await save()
             return
     if _dd(d, "bought_qty") > 0:
-        await notify(f"ℹ️ <b>{d['coin']}</b>: покупка на BingX закончена ({why}). Всего куплено "
-                     f"{fmt(d['bought_qty'])} шт. на {fmt(d['bought_cost'])}$, дальше довожу до продажи на Gate.")
+        print(f"[arb] {d['coin']}: покупка на BingX закончена ({why}), всего на {fmt(d['bought_cost'])}$", flush=True)
 
 
 async def bx_withdraw_batch(d):
