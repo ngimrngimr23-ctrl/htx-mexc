@@ -314,7 +314,7 @@ def bybit_chains(row):
              "deposit": str(c.get("chainDeposit")) == "1",
              "fee": _f(c.get("withdrawFee")) if c.get("withdrawFee") not in (None, "") else None,
              "ca": c.get("contractAddress") or None, "chain": c.get("chain") or "", "type": c.get("chainType") or "",
-             "dep_min": c.get("depositMin") or "0"} for c in row.get("chains") or []]
+             "dep_min": c.get("depositMin") or "0", "conf": int(_f(c.get("confirmation")) or 0)} for c in row.get("chains") or []]
 
 
 async def nets_bybit(session):

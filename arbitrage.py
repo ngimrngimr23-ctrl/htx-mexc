@@ -954,7 +954,7 @@ def venue_of(coin):
 
 def venue_text(text):
     """В сообщениях сделки с продажей на Bybit — название настоящей биржи."""
-    return text.replace("Gate", "Bybit") if VENUE.get() == "bybit" else text
+    return re.sub("(?<!\u2060)Gate", "Bybit", text) if VENUE.get() == "bybit" else text  # \u2060 — «именно Gate»
 
 
 def _in_venue(pick):
@@ -1114,7 +1114,7 @@ async def by_networks(coin):
         return hit[1]
     rows = (await by_req("/v5/asset/coin/query-info", {"coin": coin.upper()})).get("rows") or []
     nets = [{"chain": c["chain"], "name": c["type"], "contract": str(c["ca"] or "").strip(), "deposit_ok": c["deposit"],
-             "dep_min": c["dep_min"], "type": c["type"]} for r in rows for c in exchanges.bybit_chains(r)]
+             "dep_min": c["dep_min"], "type": c["type"], "conf": c.get("conf") or 0} for r in rows for c in exchanges.bybit_chains(r)]
     _gate_nets_cache[key] = (time.time(), nets)
     return nets
 
@@ -7423,6 +7423,130 @@ async def check_batches(d):
         await notify(f"✅ <b>{coin}</b>: партия {fmt(amount)} шт. ушла с HTX (заморожено {fmt(frozen)}).")
 
 
+# ---------- куда отправить с кошелька: Gate или Bybit ----------
+#
+# Монета, которой ты не задал биржу продажи (режим «Авто»), покупается по цене Gate, а перед отправкой с кошелька бот сверяет
+# Gate и Bybit: где депозит зачислят заметно быстрее и где за эти монеты дают больше.
+
+DEP_FASTER = D("0.7")        # быстрее хотя бы на 30%…
+DEP_SAVE_SEC = 600           # …и хотя бы на 10 мин.: Ethereum, BNB и подобные везде примерно одинаковы
+DEP_WORSE_OK = D("0.995")    # ради скорости согласны на курс хуже не больше чем на 0.5%
+DEP_PRICE = D("1.003")       # без разницы во времени меняем биржу, если курс лучше хотя бы на 0.3%
+# Сколько на деле шли депозиты с кошелька бота (сек., по сделкам 14–25.12), пока не накопится своя история.
+DEP_SEED = {"gate:manta": 7800, "gate:waves": 6000, "gate:xec": 1260, "gate:theta": 1020, "gate:scroll": 290, "gate:monad": 230,
+            "gate:arbitrumone": 175, "gate:eth": 170, "gate:base": 145, "gate:sol": 95, "gate:bsc": 85, "bybit:waves": 3200}
+BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6}
+_block_sec = {}
+
+
+def _dur(sec):
+    m = max(1, round(sec / 60))
+    return f"~{m // 60} ч {m % 60} мин" if m >= 60 else f"~{m} мин"
+
+
+def dep_learn(d):
+    """Депозит зачислен: запоминаем, сколько шёл (по бирже и сети), — по последним семи считаем обычный срок."""
+    sent = [b["fwd_at"] for b in d["batches"] if b.get("fwd_at")]
+    if len(sent) == 1 and d["cfg"].get("net"):
+        x = arb.setdefault("dep_time", {}).setdefault(f"{d.get('venue') or 'gate'}:{d['cfg']['net']}", [])
+        x.append(round(time.time() - sent[0]))
+        del x[:-7]
+
+
+async def _net_block_sec(net):
+    """Как часто в сети выходят блоки (сек.)."""
+    if net in BLOCK_SEC:
+        return BLOCK_SEC[net]
+    if net not in _block_sec:
+        last = await rpc(net, "eth_getBlockByNumber", ["latest", False])
+        old = await rpc(net, "eth_getBlockByNumber", [hex(max(0, int(last["number"], 16) - 200)), False])
+        _block_sec[net] = max((int(last["timestamp"], 16) - int(old["timestamp"], 16)) / 200, 0.1)
+    return _block_sec[net]
+
+
+async def dep_secs(venue, coin, net):
+    """Обычный срок зачисления депозита (сек.): по своей истории, а для Bybit без истории — подтверждения × время блока. None — не знаем."""
+    x = sorted((arb.get("dep_time") or {}).get(f"{venue}:{net}") or [])
+    if x:
+        return x[len(x) // 2]
+    if f"{venue}:{net}" in DEP_SEED:
+        return DEP_SEED[f"{venue}:{net}"]
+    if venue == "bybit" and exchanges.BYBIT["key"]:
+        n = next((n for n in await by_networks(coin) if matches_net(net, *gate_net_names(n))), None)
+        if n and n.get("conf"):
+            return n["conf"] * await _net_block_sec(net) + 60
+    return None
+
+
+def _sold_for(bids, qty, fee):
+    """Сколько $ дадут покупатели за qty монет после торговой комиссии; кому не хватило — по последней цене −3%."""
+    got, left, last = D(0), qty, D(0)
+    for p, q in bids:
+        take = min(left, q)
+        got, left, last = got + take * p, left - take, p
+        if left <= 0:
+            break
+    return (got + left * last * D("0.97")) * (1 - fee)
+
+
+def choose_venue(gate, bybit, t_gate, t_by):
+    """(куда, почему). gate / bybit — сколько $ дадут, t_* — сколько идёт депозит (None — не знаем)."""
+    if not t_gate or not t_by or gate <= 0:
+        return "gate", ""
+    diff = f"{(bybit / gate - 1) * 100:+.1f}%"
+    speed = f"депозит там {_dur(t_by)}, на \u2060Gate {_dur(t_gate)}"
+    if D(t_by) <= D(t_gate) * DEP_FASTER and t_gate - t_by >= DEP_SAVE_SEC:
+        return ("bybit", f"{speed}; курс {diff} к \u2060Gate") if bybit >= gate * DEP_WORSE_OK else ("gate", "")
+    slower = D(t_gate) <= D(t_by) * DEP_FASTER and t_by - t_gate >= DEP_SAVE_SEC
+    if bybit >= gate * DEP_PRICE and not slower:
+        return "bybit", f"курс там {diff} к \u2060Gate; {speed}"
+    return "gate", ""
+
+
+def venue_auto(coin):
+    return coin.upper() not in (arb.get("sell_ex") or {}) and bool(exchanges.BYBIT["key"])
+
+
+async def pick_venue(d, bal):
+    """Перед первой отправкой монет сделки: если Bybit выгоднее и там всё готово принять монету — сделка продаёт на Bybit."""
+    coin, cfg = d["coin"], d["cfg"]
+    if (d.get("venue") or "gate") != "gate" or not venue_auto(coin) or is_bx(d) or _dd(d, "forwarded") > 0 or d.get("sell") \
+            or d.get("sell_try") or d.get("sell_manual"):
+        return
+    try:
+        nets, info, t_by, t_gate = await asyncio.gather(by_networks(coin), by_symbol(gsym(coin)), dep_secs("bybit", coin, cfg["net"]),
+                                                        dep_secs("gate", coin, cfg["net"]))
+        n = next((n for n in nets if matches_net(cfg["net"], *gate_net_names(n))), None)
+        if not n or not n["deposit_ok"] or info["status"] != "tradable" or bal < D(str(n["dep_min"])):
+            return
+        gb, bb = (await gate_depth(gsym(coin)))[0], (await by_depth(gsym(coin)))[0]
+        got = {"gate": _sold_for(gb, bal, D("0.002")), "bybit": _sold_for(bb, bal, D(str(exchanges.TAKER_FEE["bybit"])) / 100)}
+        where, why = choose_venue(got["gate"], got["bybit"], t_gate, t_by)
+        if where != "bybit" or got["bybit"] < info["min_value"] * D("1.2"):
+            return
+        # Та ли это монета: контракт на Bybit совпал с нашим, или депозит с этого кошелька там уже зачисляли, или сумма пробная.
+        same = bool(d["token"] and n["contract"] and norm_contract(n["contract"]) == norm_contract(d["token"]))
+        if n["contract"] and d["token"] and not same:
+            return
+        if not (same or by_ready(coin) or got["bybit"] <= BY_TEST_USD * D("1.5")):
+            return
+        token = VENUE.set("bybit")
+        try:  # всё, что понадобится дальше, проверяем до переключения: иначе монеты встали бы на кошельке
+            res = await resolve_coin(coin, dict(cfg))
+            _addr, memo = await gate_deposit_address(coin, res["gate_net"])
+            if not res["gate_deposit_ok"] or (memo and cfg["net"] not in MEMO_NETS):
+                return
+            base = await gate_free(coin)
+        finally:
+            VENUE.reset(token)
+    except Exception as e:
+        print(f"[arb] {coin}: Gate или Bybit — не сравнил, отправляю на Gate: {_err(e)[:150]}", flush=True)
+        return
+    d["venue"], d["gate_baseline"], d["venue_why"] = "bybit", str(base), why
+    print(f"[arb] {coin}: продаю на Bybit — {why}".replace("\u2060", ""), flush=True)
+    await save()
+
+
 # ---------- кошелёк → Gate ----------
 
 async def transport_step(d):
@@ -7474,6 +7598,8 @@ async def transport_step(d):
 
     if _stopping["on"]:
         return  # бот останавливается — отправит после запуска
+    await pick_venue(d, bal)
+    VENUE.set(d.get("venue") or "gate")  # дальше вся сделка — на выбранной бирже (run_deal — та же задача)
     res = await resolve_coin(coin, d["cfg"])
     address, memo = await gate_deposit_address(coin, res["gate_net"])
     if memo and net not in MEMO_NETS:
@@ -7507,7 +7633,8 @@ async def transport_step(d):
         d.setdefault("gas_tx", []).append({"net": net, "token": d["token"], "tx": tx})  # газ посчитаем в итоге
     _dl_add("fill", lambda: {"c": coin, "ev": "fwd", "id": d["id"], "q": float(sent), "net": net,
                              "after": round(time.time() - waiting[0]["at"], 1)})
-    await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>",
+    why = d.pop("venue_why", "")
+    await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>" + (f"\n🏦 Почему Bybit: {why}" if why else ""),
                  kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                      text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
 
@@ -8238,6 +8365,7 @@ async def sell_step(d, alarm):
                      f"<code>/arb_sell {coin} gate</code> (для новых сделок).")
     if enough(new, breakeven) and not d.get("credit_at"):
         d["credit_at"] = time.time()
+        dep_learn(d)
         if d.get("venue") == "bybit" and not by_ready(coin):
             arb.setdefault("by_ok", {})[coin.upper()] = time.time()
             await notify(f"✅ <b>{coin}</b>: Bybit зачислил депозит с кошелька бота за "
@@ -8469,7 +8597,7 @@ async def finish_deal(d, recheck=False):
         d["sold_qty"] = str(sold)
     gas, gas_line = await deal_gas(d)
     pnl = proceeds - cost - gas
-    _dl_add("deal", lambda: {"c": d["coin"], "ex": d.get("buy_ex") or "htx", "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
+    _dl_add("deal", lambda: {"c": d["coin"], "ex": d.get("buy_ex") or "htx", "ven": d.get("venue") or "gate", "id": d["id"], "start": round(d["started"], 1), "end": round(time.time(), 1),
                              "pct": d["cfg"].get("pct"), "net": d["cfg"].get("net"), "auto": bool(d["cfg"].get("auto")),
                              "cost": float(cost), "proceeds": float(proceeds), "gas": float(gas), "pnl": float(pnl),
                              "bought_q": float(_dd(d, "bought_qty")), "qty": float(_dd(d, "qty")),
@@ -11023,7 +11151,7 @@ async def cmd_arb_sell(message: types.Message, command: CommandObject):
         return
     args = (command.args or "").split()
     venues = arb.setdefault("sell_ex", {})
-    if len(args) != 2 or args[1].lower() not in ("bybit", "gate"):
+    if len(args) != 2 or args[1].lower() not in ("bybit", "gate", "auto"):
         lines = [f"• <b>{c}</b> — Bybit" + ("" if by_ready(c) else " (первая сделка — проверочная)") for c, v in venues.items()
                  if v == "bybit"]
         await message.answer("💱 Где продавать монеты (остальные — на Gate):\n" + ("\n".join(lines) or "• все на Gate")
@@ -11032,6 +11160,11 @@ async def cmd_arb_sell(message: types.Message, command: CommandObject):
         return
     coin, where = re.sub(r"[^A-Z0-9]", "", args[0].upper()), args[1].lower()
     note = ""
+    if where == "auto":
+        venues.pop(coin, None)
+        await save()
+        await message.answer(f"✅ <b>{coin}</b>: перед отправкой сам сравню Gate и Bybit — где быстрее зачислят и лучше курс.", parse_mode="HTML")
+        return
     if where == "bybit":
         if not exchanges.BYBIT["key"]:
             await message.answer("Сначала ключ: /arb_key bybit КЛЮЧ СЕКРЕТ (права: спот-торговля, перевод между счетами, вывод)")

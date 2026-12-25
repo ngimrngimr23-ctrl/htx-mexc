@@ -282,11 +282,19 @@ async def _coin_books(coin, cfg):
 async def scr_coin(arg=""):
     coin = _coin(arg)
     cfg, d = A.arb["coins"].get(coin), A.deals.get(coin)
+    auto = A.venue_auto(coin)
     pair, venue = f"{coin}USDT", "Bybit" if (A.arb.get("sell_ex") or {}).get(coin) == "bybit" else "Gate"
     c = A.arb.get("carry", {}).get(coin)
     rows, lines, htx_bids = [], [], None
     if cfg:
-        lines.append(f"🪙 <b>{coin}</b> · покупаю от <b>{cfg['pct']:g}%</b> · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {venue}")
+        lines.append(f"🪙 <b>{coin}</b> · покупаю от <b>{cfg['pct']:g}%</b> · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {'Gate или Bybit' if auto else venue}")
+        if A.exchanges.BYBIT["key"] and cfg.get("net"):
+            try:
+                tg, tb = await asyncio.wait_for(asyncio.gather(A.dep_secs("gate", coin, cfg["net"]), A.dep_secs("bybit", coin, cfg["net"])), 5)
+                if tg or tb:
+                    lines.append(f"⏱ Депозит: Gate {A._dur(tg) if tg else '— не знаю'} · Bybit {A._dur(tb) if tb else '— нет или не знаю'}")
+            except Exception:
+                pass
         if cfg.get("auto"):
             lines.append("🌍 Взята с рынка: без сигналов уберётся сама.")
         if cfg.get("htx_symbol"):
@@ -338,7 +346,7 @@ async def scr_coin(arg=""):
         rows += [[_b("➕ В автоарбитраж", f"p:ask:addpct:{coin}")]]
     if cfg or d or c or stopped:
         rows += [[_b("▶️ Снова покупать", f"p:do:resume:{coin}") if stopped else _b("🛑 Не покупать", f"p:do:stop:{coin}")]
-                 + ([_b(f"🏦 Продажа: {venue}", f"p:do:venue:{coin}")] if cfg else [])]
+                 + ([_b(f"🏦 Продажа: {'Авто' if auto else venue}", f"p:do:venue:{coin}")] if cfg else [])]
     if stray:
         rows += [[_b("🚚 Вывести их с HTX и продать", f"arbfix:{coin}")]]
     if c and not d and cfg:
@@ -926,8 +934,8 @@ async def do(callback, what, coin):
     elif what == "resume":
         await _run(A.cmd_resume, v, coin)
     elif what == "venue":
-        now = (A.arb.get("sell_ex") or {}).get(coin) == "bybit"
-        await _run(A.cmd_arb_sell, v, f"{coin} {'gate' if now else 'bybit'}")
+        now = "auto" if A.venue_auto(coin) else (A.arb.get("sell_ex") or {}).get(coin) or "gate"
+        await _run(A.cmd_arb_sell, v, f"{coin} {({'auto': 'bybit', 'bybit': 'gate', 'gate': 'auto'} if A.exchanges.BYBIT['key'] else {'gate': 'bybit'})[now]}")
     elif what == "mute":
         S.muted_until[f"{coin}USDT"] = time.time() + 3600
         S.schedule_save()
