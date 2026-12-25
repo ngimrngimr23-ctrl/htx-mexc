@@ -10779,7 +10779,7 @@ async def _stats_show(message):
 async def cmd_stats_now(message):
     if not await _guard(message):
         return
-    wait = await message.answer("⏳ Собираю историю по всем монетам… Обычно меньше минуты, первый раз — несколько минут.")
+    wait = await message.answer("⏳ Собираю историю по всем монетам… Обычно 2–3 минуты, первый раз дольше.")
 
     async def say(text):
         try:
