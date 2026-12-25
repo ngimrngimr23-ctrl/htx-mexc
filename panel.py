@@ -337,14 +337,18 @@ async def scr_coin(arg=""):
     c = A.arb.get("carry", {}).get(coin)
     rows, lines, htx_bids = [], [], None
     if cfg:
-        lines.append(f"🪙 <b>{coin}</b> · покупаю от <b>{cfg['pct']:g}%</b> · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {'Gate или Bybit' if auto else venue}")
-        if A.exchanges.BYBIT["key"] and cfg.get("net"):
-            try:
-                tg, tb = await asyncio.wait_for(asyncio.gather(A.dep_secs("gate", coin, cfg["net"]), A.dep_secs("bybit", coin, cfg["net"])), 5)
-                if tg or tb:
-                    lines.append(f"⏱ Депозит: Gate {A._dur(tg) if tg else '— не знаю'} · Bybit {A._dur(tb) if tb else '— нет или не знаю'}")
-            except Exception:
-                pass
+        lines.append(f"🪙 <b>{coin}</b> · покупаю от <b>{cfg['pct']:g}%</b> · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {' / '.join(['Gate'] + [A.venue_title(v) for v in A.AUTO_VENUES if A.venue_key(v)]) + ', где выгоднее' if auto else venue}")
+        others = [v for v in A.AUTO_VENUES if A.venue_key(v)]
+        if others and cfg.get("net"):
+            async def secs(v):
+                try:
+                    return await asyncio.wait_for(A.dep_secs(v, coin, cfg["net"]), 5)
+                except Exception:
+                    return None
+            ts = await asyncio.gather(*[secs(v) for v in ["gate"] + others])
+            if any(ts):
+                lines.append("⏱ Депозит: " + " · ".join(f"{A.venue_title(v)} {A._dur(t) if t else '— не знаю' if v == 'gate' else '— нет или не знаю'}"
+                                                        for v, t in zip(["gate"] + others, ts)))
         if cfg.get("auto"):
             lines.append("🌍 Взята с рынка: без сигналов уберётся сама.")
         if cfg.get("htx_symbol"):
@@ -987,7 +991,7 @@ async def do(callback, what, coin):
         await _run(A.cmd_resume, v, coin)
     elif what == "venue":
         now = "auto" if A.venue_auto(coin) else A.venue_set(coin) or "gate"
-        ring = [x for x in ("auto", "bybit", "bingx", "gate") if (x != "auto" or A.exchanges.BYBIT["key"]) and A.venue_key(x)]
+        ring = [x for x in ("auto", "bybit", "bingx", "gate") if (x != "auto" or any(A.venue_key(v) for v in A.AUTO_VENUES)) and A.venue_key(x)]
         nxt = ring[(ring.index(now) + 1) % len(ring)] if now in ring else "gate"
         await _run(A.cmd_arb_sell, v, f"{coin} {nxt if len(ring) > 1 else 'bybit'}")
     elif what == "mute":

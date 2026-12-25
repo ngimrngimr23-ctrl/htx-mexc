@@ -977,7 +977,21 @@ def by_ready(coin, venue="bybit"):
 def venue_set(coin):
     """Биржа продажи, заданная монете: сигналом (cfg["sell_ex"]) или вручную (/arb_sell). None — не задана."""
     c = coin.upper()
-    return (arb["coins"].get(c) or {}).get("sell_ex") or (arb.get("sell_ex") or {}).get(c)
+    cfg = arb["coins"].get(c) or {}
+    now = cfg.get("sell_ex") if cfg.get("sell_ex_until", float("inf")) > time.time() else None
+    return now or (arb.get("sell_ex") or {}).get(c)
+
+
+def venue_for_a_while(coin, venue, secs):
+    """Монета из списка secs сек. покупается с продажей на бирже сигнала; потом — как было. Настройки монеты не трогаем."""
+    cfg = arb["coins"][coin]
+    if venue_of(coin) != venue:
+        _venue_forget(coin)
+    if venue == "gate":
+        cfg.pop("sell_ex", None)
+        cfg.pop("sell_ex_until", None)
+    else:
+        cfg["sell_ex"], cfg["sell_ex_until"] = venue, time.time() + secs
 
 
 def venue_of(coin):
@@ -7495,10 +7509,10 @@ async def check_batches(d):
         await notify(f"✅ <b>{coin}</b>: партия {fmt(amount)} шт. ушла с HTX (заморожено {fmt(frozen)}).")
 
 
-# ---------- куда отправить с кошелька: Gate или Bybit ----------
+# ---------- куда отправить с кошелька: Gate, Bybit или BingX ----------
 #
 # Монета, которой ты не задал биржу продажи (режим «Авто»), покупается по цене Gate, а перед отправкой с кошелька бот сверяет
-# Gate и Bybit: где депозит зачислят заметно быстрее и где за эти монеты дают больше.
+# Gate, Bybit и BingX: где депозит зачислят заметно быстрее и где за эти монеты дают больше.
 
 DEP_FASTER = D("0.7")        # быстрее хотя бы на 30%…
 DEP_SAVE_SEC = 600           # …и хотя бы на 10 мин.: Ethereum, BNB и подобные везде примерно одинаковы
@@ -7537,14 +7551,16 @@ async def _net_block_sec(net):
 
 
 async def dep_secs(venue, coin, net):
-    """Обычный срок зачисления депозита (сек.): по своей истории, а для Bybit без истории — подтверждения × время блока. None — не знаем."""
+    """Обычный срок зачисления депозита (сек.): по своей истории, а для Bybit и BingX без истории — подтверждения × время блока. None — не знаем."""
     x = sorted((arb.get("dep_time") or {}).get(f"{venue}:{net}") or [])
     if x:
         return x[len(x) // 2]
     if f"{venue}:{net}" in DEP_SEED:
         return DEP_SEED[f"{venue}:{net}"]
-    if venue == "bybit" and exchanges.BYBIT["key"]:
-        n = next((n for n in await by_networks(coin) if matches_net(net, *gate_net_names(n))), None)
+    if venue in ("bybit", "bingx") and venue_key(venue):
+        with in_venue(venue):
+            nets = await gate_networks(coin)
+        n = next((n for n in nets if matches_net(net, *gate_net_names(n))), None)
         if n and n.get("conf"):
             return n["conf"] * await _net_block_sec(net) + 60
     return None
@@ -7561,61 +7577,107 @@ def _sold_for(bids, qty, fee):
     return (got + left * last * D("0.97")) * (1 - fee)
 
 
-def choose_venue(gate, bybit, t_gate, t_by):
-    """(куда, почему). gate / bybit — сколько $ дадут, t_* — сколько идёт депозит (None — не знаем)."""
-    if not t_gate or not t_by or gate <= 0:
-        return "gate", ""
-    diff = f"{(bybit / gate - 1) * 100:+.1f}%"
-    speed = f"депозит там {_dur(t_by)}, на \u2060Gate {_dur(t_gate)}"
-    if D(t_by) <= D(t_gate) * DEP_FASTER and t_gate - t_by >= DEP_SAVE_SEC:
-        return ("bybit", f"{speed}; курс {diff} к \u2060Gate") if bybit >= gate * DEP_WORSE_OK else ("gate", "")
-    slower = D(t_gate) <= D(t_by) * DEP_FASTER and t_by - t_gate >= DEP_SAVE_SEC
-    if bybit >= gate * DEP_PRICE and not slower:
-        return "bybit", f"курс там {diff} к \u2060Gate; {speed}"
-    return "gate", ""
+def choose_venue(gate, other, t_gate, t_other, a="gate", b="bybit"):
+    """(куда, почему): везти на биржу b вместо a? gate / other — сколько $ дадут там и там, t_* — сколько идёт депозит
+    (None — не знаем)."""
+    if not t_gate or not t_other or gate <= 0:
+        return a, ""
+    diff = f"{(other / gate - 1) * 100:+.1f}%"
+    speed = f"депозит там {_dur(t_other)}, на \u2060{venue_title(a)} {_dur(t_gate)}"
+    if D(t_other) <= D(t_gate) * DEP_FASTER and t_gate - t_other >= DEP_SAVE_SEC:
+        return (b, f"{speed}; курс {diff} к \u2060{venue_title(a)}") if other >= gate * DEP_WORSE_OK else (a, "")
+    slower = D(t_gate) <= D(t_other) * DEP_FASTER and t_other - t_gate >= DEP_SAVE_SEC
+    if other >= gate * DEP_PRICE and not slower:
+        return b, f"курс там {diff} к \u2060{venue_title(a)}; {speed}"
+    return a, ""
+
+
+AUTO_VENUES = ("bybit", "bingx")  # кроме Gate: биржи, где бот умеет продавать и сам решает, везти ли туда
 
 
 def venue_auto(coin):
-    return not venue_set(coin) and bool(exchanges.BYBIT["key"])
+    return not venue_set(coin) and any(venue_key(v) for v in AUTO_VENUES)
+
+
+async def _venue_offer(v, d, bal):
+    """Что даст биржа v за монеты сделки: (сколько $, срок депозита) или None — туда нельзя или невыгодно мало."""
+    coin, cfg = d["coin"], d["cfg"]
+    with in_venue(v):
+        nets, info, book, t = await asyncio.gather(gate_networks(coin), gate_symbol(gsym(coin)), gate_depth(gsym(coin)),
+                                                   dep_secs(v, coin, cfg["net"]))
+    n = next((n for n in nets if matches_net(cfg["net"], *gate_net_names(n))), None)
+    if not n or not n["deposit_ok"] or info["status"] != "tradable" or bal < D(str(n["dep_min"])):
+        return None
+    got = _sold_for(book[0], bal, D(str(exchanges.TAKER_FEE[v])) / 100)
+    if got < info["min_value"] * D("1.2"):
+        return None
+    # Та ли это монета: контракт там совпал с нашим, или депозит с этого кошелька уже зачисляли, или сумма пробная.
+    same = bool(d["token"] and n["contract"] and norm_contract(n["contract"]) == norm_contract(d["token"]))
+    if n["contract"] and d["token"] and not same:
+        return None
+    if v == "bingx" and not arb.get("bxs_ok"):
+        same = False  # на BingX с кошелька бота ещё ничего не продавали (счёт Fund, права ключа) — сначала малая сумма
+    if not (same or by_ready(coin, v) or got <= BY_TEST_USD * D("1.5")):
+        return None
+    return got, t
+
+
+async def _venue_base(v, d):
+    """Всё, что понадобится на бирже v дальше, — до переключения: иначе монеты встали бы на кошельке. Баланс или None."""
+    coin, cfg = d["coin"], d["cfg"]
+    with in_venue(v):
+        res = await resolve_coin(coin, dict(cfg))
+        _addr, memo = await gate_deposit_address(coin, res["gate_net"])
+        if not res["gate_deposit_ok"] or (memo and cfg["net"] not in MEMO_NETS):
+            return None
+        return await gate_free(coin)
 
 
 async def pick_venue(d, bal):
-    """Перед первой отправкой монет сделки: если Bybit выгоднее и там всё готово принять монету — сделка продаёт на Bybit."""
+    """Перед первой отправкой монет сделки: если на Bybit или BingX выгоднее и там всё готово принять монету — сделка
+    продаёт там. Сравниваем все биржи: каждую следующую — с лучшей из уже найденных."""
     coin, cfg = d["coin"], d["cfg"]
     if (d.get("venue") or "gate") != "gate" or not venue_auto(coin) or is_bx(d) or _dd(d, "forwarded") > 0 or d.get("sell") \
             or d.get("sell_try") or d.get("sell_manual"):
         return
+
+    async def ask(v):
+        try:
+            return v, await _venue_offer(v, d, bal)
+        except Exception as e:
+            print(f"[arb] {coin}: {venue_title(v)} не сравнил: {_err(e)[:150]}", flush=True)
+            return v, None
     try:
-        nets, info, t_by, t_gate = await asyncio.gather(by_networks(coin), by_symbol(gsym(coin)), dep_secs("bybit", coin, cfg["net"]),
-                                                        dep_secs("gate", coin, cfg["net"]))
-        n = next((n for n in nets if matches_net(cfg["net"], *gate_net_names(n))), None)
-        if not n or not n["deposit_ok"] or info["status"] != "tradable" or bal < D(str(n["dep_min"])):
-            return
-        gb, bb = (await gate_depth(gsym(coin)))[0], (await by_depth(gsym(coin)))[0]
-        got = {"gate": _sold_for(gb, bal, D("0.002")), "bybit": _sold_for(bb, bal, D(str(exchanges.TAKER_FEE["bybit"])) / 100)}
-        where, why = choose_venue(got["gate"], got["bybit"], t_gate, t_by)
-        if where != "bybit" or got["bybit"] < info["min_value"] * D("1.2"):
-            return
-        # Та ли это монета: контракт на Bybit совпал с нашим, или депозит с этого кошелька там уже зачисляли, или сумма пробная.
-        same = bool(d["token"] and n["contract"] and norm_contract(n["contract"]) == norm_contract(d["token"]))
-        if n["contract"] and d["token"] and not same:
-            return
-        if not (same or by_ready(coin) or got["bybit"] <= BY_TEST_USD * D("1.5")):
-            return
-        token = VENUE.set("bybit")
-        try:  # всё, что понадобится дальше, проверяем до переключения: иначе монеты встали бы на кошельке
-            res = await resolve_coin(coin, dict(cfg))
-            _addr, memo = await gate_deposit_address(coin, res["gate_net"])
-            if not res["gate_deposit_ok"] or (memo and cfg["net"] not in MEMO_NETS):
-                return
-            base = await gate_free(coin)
-        finally:
-            VENUE.reset(token)
+        rows, book, t_gate = await asyncio.gather(asyncio.gather(*[ask(v) for v in AUTO_VENUES if venue_key(v)]),
+                                                  gate_depth(gsym(coin)), dep_secs("gate", coin, cfg["net"]))
+        offers = {v: x for v, x in rows if x}
+        gate = (_sold_for(book[0], bal, D("0.002")), t_gate)
     except Exception as e:
-        print(f"[arb] {coin}: Gate или Bybit — не сравнил, отправляю на Gate: {_err(e)[:150]}", flush=True)
+        print(f"[arb] {coin}: биржи не сравнил, отправляю на Gate: {_err(e)[:150]}", flush=True)
         return
-    d["venue"], d["gate_baseline"], d["venue_why"] = "bybit", str(base), why
-    print(f"[arb] {coin}: продаю на Bybit — {why}".replace("\u2060", ""), flush=True)
+    while offers:
+        where, best = "gate", gate
+        for v, x in offers.items():
+            if choose_venue(best[0], x[0], best[1], x[1], where, v)[0] == v:
+                where, best = v, x
+        if where == "gate":
+            return
+        try:
+            base = await _venue_base(where, d)
+        except Exception as e:
+            print(f"[arb] {coin}: {venue_title(where)} не готова принять монету: {_err(e)[:150]}", flush=True)
+            base = None
+        if base is not None:
+            break
+        offers.pop(where)  # туда не вышло — выбираем из остальных
+    else:
+        return
+    why = (f"депозит там {_dur(best[1])}, на \u2060Gate {_dur(gate[1])}; курс {(best[0] / gate[0] - 1) * 100:+.1f}% к \u2060Gate")
+    for v, x in offers.items():
+        if v != where and x[1]:
+            why += f"\n     {venue_title(v)}: депозит {_dur(x[1])}, курс {(x[0] / gate[0] - 1) * 100:+.1f}% к \u2060Gate"
+    d["venue"], d["gate_baseline"], d["venue_why"] = where, str(base), why
+    print(f"[arb] {coin}: продаю на {venue_title(where)} — {why}".replace("\u2060", "").replace("\n", ";"), flush=True)
     await save()
 
 
@@ -7706,7 +7768,7 @@ async def transport_step(d):
     _dl_add("fill", lambda: {"c": coin, "ev": "fwd", "id": d["id"], "q": float(sent), "net": net,
                              "after": round(time.time() - waiting[0]["at"], 1)})
     why = d.pop("venue_why", "")
-    await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>" + (f"\n🏦 Почему Bybit: {why}" if why else ""),
+    await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>" + (f"\n🏦 Почему {venue_title(d['venue'])}: {why}" if why else ""),
                  kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                      text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
 
@@ -10725,10 +10787,21 @@ async def _auto_offer(coin, net, route_contract, halal_v, spread, net_spread, ga
     cfg0 = arb["coins"].get(coin)
     if cfg0 is not None and not (cfg0.get("auto") and _venue_movable(coin, venue)):
         now_on = "\u2060" + venue_title(venue_of(coin))
-        if not cfg0.get("auto"):  # добавлена вручную — её настройки не трогаем
-            return "" if venue == "gate" else (head + (
-                "монета уже в твоём списке" if venue_of(coin) == venue else
-                f"не беру — монета в твоём списке с продажей на {now_on}. Продавать на {venue_title(venue)}: /arb_sell {coin} {venue}"))
+        if not cfg0.get("auto"):  # добавлена вручную — покупаем по её проценту
+            if venue == "gate":
+                if cfg0.get("sell_ex_until") and coin not in deals:
+                    venue_for_a_while(coin, "gate", 0)  # спред снова на Gate
+                return ""
+            if coin in deals:
+                return head + "по монете уже идёт сделка"
+            if coin_stopped(coin):
+                return head + f"не беру — {STOP_WHY} (/arb_resume {coin})"
+            if (arb.get("sell_ex") or {}).get(coin) not in (None, venue):
+                return head + f"не беру — ты сам задал этой монете продажу на {now_on} (/arb_sell {coin} auto — пусть решает бот)"
+            if not venue_key(venue) or route_contract == "mismatch":
+                return head + "не беру — нет ключа биржи или контракты разные"
+            venue_for_a_while(coin, venue, FORCE_SEC)
+            return head + f"монета из твоего списка — {FORCE_SEC // 60} мин. покупаю её с продажей на {venue_title(venue)}, от её {cfg0['pct']:g}%"
         if (cfg0.get("sell_ex") or "gate") != venue:
             return head + f"монета уже в работе с продажей на {now_on}"
         cfg0["auto_until"] = time.time() + AUTO_TTL
@@ -10995,13 +11068,13 @@ async def cb_go(callback: types.CallbackQuery):
     chat_id = callback.message.chat.id
     ctx.chat_set(chat_id)
     venue = _go_venue(callback.data)
-    no = _go_other_venue(coin, venue)
+    no = _go_other_venue(coin, venue, FORCE_SEC)
     if no:
         await _alert(callback, no)
         return
     _unstop(coin)
     if coin in deals:
-        text = _reopen_text(coin, deals[coin], pct, FORCE_SEC)
+        text = _reopen_text(coin, deals[coin], pct, FORCE_SEC, venue)
         await save()
         await _alert(callback, _html_to_text(text + await spike_warn(coin)))
         return
@@ -11051,22 +11124,20 @@ def _go_venue(data):
     return {"bx": "bingx", "by": "bybit"}.get(data.rsplit(":", 1)[-1], "gate")
 
 
-def _go_other_venue(coin, venue):
-    """⚡ под сигналом с другой биржей продажи, чем у монеты в списке: временную монету переводим (убираем из списка,
-    добавится заново), по остальным — объясняем. '' — можно продолжать."""
-    if coin in deals:
-        now = deals[coin].get("venue") or "gate"
-        if venue != "gate" and now != venue:
-            return f"⚡ {coin}: по ней идёт сделка с продажей на {venue_title(now)} — сделку с продажей на {venue_title(venue)} начну, когда та закончится."
-        return ""
-    if coin not in arb["coins"] or venue_of(coin) == venue or (venue == "gate" and not arb["coins"][coin].get("sell_ex")):
+def _go_other_venue(coin, venue, secs):
+    """⚡ под сигналом с другой биржей продажи, чем у монеты в списке: на время ⚡ переводим монету на биржу сигнала.
+    Сделка по ней уже идёт — докупим в неё (_reopen_text). '' — можно продолжать, иначе почему нельзя."""
+    if not venue_key(venue):
+        return f"⚡ {coin}: ключ {venue_title(venue)} не задан — /arb_key {venue}"
+    if coin in deals or coin not in arb["coins"] or venue_of(coin) == venue \
+            or (venue == "gate" and not arb["coins"][coin].get("sell_ex")):
         return ""
     if _venue_movable(coin, venue):
         arb["coins"].pop(coin)
         _venue_forget(coin)
-        return ""
-    return (f"⚡ {coin}: в списке она с продажей на {venue_title(venue_of(coin))}, поэтому на {venue_title(venue)} не отправлю. "
-            f"Сменить: /arb_sell {coin} {venue}")
+    else:
+        venue_for_a_while(coin, venue, secs)
+    return ""
 
 
 def reopen_buying(d, pct, secs):
@@ -11083,7 +11154,7 @@ def reopen_buying(d, pct, secs):
     return True
 
 
-def _reopen_text(coin, d, pct, secs):
+def _reopen_text(coin, d, pct, secs, want="gate"):
     r = reopen_buying(d, pct, secs)
     if r is None:
         return f"⚡ <b>{coin}</b>: по ней идёт сделка, где продаёшь сам — докупать в неё не буду."
@@ -11091,8 +11162,10 @@ def _reopen_text(coin, d, pct, secs):
         busy = next((c for c, x in deals.items() if x is not d and x.get("buying") and not is_bx(x)), "?")
         return (f"⚡ <b>{coin}</b>: сейчас на HTX покупает сделка по <b>{busy}</b> — деньги её, докупать {coin} "
                 f"одновременно не буду. Нажми ⚡ ещё раз, когда та покупка закончится.")
+    there = "\u2060" + venue_title(d.get("venue"))
     return (f"⚡ <b>{coin}</b>: сделка по ней уже идёт — докупаю в неё {secs // 60} мин. от {pct:g}%: новые монеты "
-            f"выведу отдельной партией и продам на Gate вместе с остальными.")
+            f"выведу отдельной партией и продам на {there} вместе с остальными."
+            + (f" Покупаю, пока и на {there} выходит от {pct:g}%." if want != "gate" and want != (d.get("venue") or "gate") else ""))
 
 
 CUSTOM_GO_SEC = 20 * 60  # «⚡ Свой %»: столько минут бот отрабатывает монету с процентом, который ты написал
@@ -11137,12 +11210,12 @@ async def _go_add(coin, cfg, venue):
 async def go_custom(chat_id, coin, net, pct, venue="gate"):
     """Отработать монету CUSTOM_GO_SEC с процентом pct (уже с торговыми комиссиями). Текст ответа."""
     until = time.time() + CUSTOM_GO_SEC
-    no = _go_other_venue(coin, venue)
+    no = _go_other_venue(coin, venue, CUSTOM_GO_SEC)
     if no:
         return no
     _unstop(coin)
     if coin in deals:
-        text = _reopen_text(coin, deals[coin], pct, CUSTOM_GO_SEC)
+        text = _reopen_text(coin, deals[coin], pct, CUSTOM_GO_SEC, venue)
         await save()
         return text + await spike_warn(coin)
     cfg0 = arb["coins"].get(coin)
@@ -11543,7 +11616,7 @@ async def cmd_arb_sell(message: types.Message, command: CommandObject):
         if was != venue_of(coin):
             _venue_forget(coin)
         await save()
-        await message.answer(f"✅ <b>{coin}</b>: перед отправкой сам сравню Gate и Bybit — где быстрее зачислят и лучше курс.", parse_mode="HTML")
+        await message.answer(f"✅ <b>{coin}</b>: перед отправкой сам сравню {', '.join(['Gate'] + [venue_title(v) for v in AUTO_VENUES if venue_key(v)])} — где быстрее зачислят и лучше курс.", parse_mode="HTML")
         return
     if where in ("bybit", "bingx"):
         there = venue_title(where)

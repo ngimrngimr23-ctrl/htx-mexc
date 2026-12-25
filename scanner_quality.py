@@ -116,6 +116,13 @@ def find_route(direction, htx_chains, gate_nets):
     """
     if not htx_chains or not gate_nets:
         return {"state": "nodata", "contract": "unknown", "best": None, "pairs": []}
+    # Вывод или депозит закрыт во ВСЕХ сетях биржи — не важно, сопоставились ли названия (TLOS 25.12: на Gate депозит
+    # закрыт везде, а сигнал приходил с «не удалось проверить»). Монеты точно не перевести.
+    wd, dep = (htx_chains, gate_nets) if direction == "HTX" else (gate_nets, htx_chains)
+    if not any(n.get("withdraw") or n.get("withdraw_enable") for n in wd) \
+            or not any(n.get("deposit") or n.get("deposit_enable") for n in dep):
+        same = {norm_contract(h.get("ca")) for h in htx_chains} & {norm_contract(m.get("contract")) for m in gate_nets} - {None, ""}
+        return {"state": "closed", "contract": "ok" if same else "unknown", "best": None, "pairs": [], "mismatched": []}
 
     pairs, mismatched = [], []
     any_same = False

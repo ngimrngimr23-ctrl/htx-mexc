@@ -1175,6 +1175,8 @@ async def get_gate_contracts():
                 names = [name]
                 if len(name) > 4 and name.upper().endswith(("EVM", "ETH")):
                     names.append(name[:-3])  # SCROLLETH → SCROLL, ARBEVM → ARB
+                if name == "TLOS":
+                    names.append("TELOSZERO")  # у Gate «TLOS» — Telos Zero (TelosEVM у неё отдельно), у HTX — TELOSZERO
                 networks.append({
                     "network": name,
                     "names": names,
@@ -1750,6 +1752,16 @@ def quiet_auto(key, coin, spread, fees_pct, now, bingx=False):
     return coin not in a["coins"]
 
 
+def _net_names(nets):
+    """Названия сетей для сигнала: «TELOSZERO, ERC20 (закрыта)»."""
+    out = []
+    for n in nets or []:
+        name = next((x for x in n.get("names") or [] if x), "?")
+        shut = not any(n.get(k) for k in ("withdraw", "withdraw_enable", "deposit", "deposit_enable"))
+        out.append(html.escape(str(name)) + (" (закрыта)" if shut else ""))
+    return ", ".join(out[:5]) or "нет данных"
+
+
 def _bot_route(b, sl):
     """Связки с доп. биржами, которые бот отрабатывает сам."""
     return (b == "bingx" and sl in ("gate", "bybit")) or (b == "htx" and sl in ("bybit", "bingx"))
@@ -2052,7 +2064,8 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         elif route["state"] == "closed":
             tline, fline = f"🚚 ❌ Нет общей сети, где открыт вывод {B} и депозит {S}", ""
         elif route["state"] == "nomatch":
-            tline, fline = "🚚 ⚠️ Сети бирж не сопоставились — проверь вручную", ""
+            tline, fline = (f"🚚 ⚠️ Сети называются по-разному, не знаю, одна ли это сеть: {B} — {_net_names(nets(b, coin))}; "
+                            f"{S} — {_net_names(nets(sl, coin))}. Проверь вручную"), ""
         else:
             unknown = [x for x, n in ((B, nets(b, coin)), (S, nets(sl, coin))) if not n]
             bx_err = exchanges._nets_cache["bingx"].get("err")
@@ -2086,7 +2099,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         if not own:
             lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Сам бот возит HTX → Gate / Bybit / BingX и BingX → Gate / Bybit.</i>")
         elif route["state"] != "open":
-            lines.append("✋ <i>Сам не куплю: не нашёл у бирж общую сеть, где открыты вывод и депозит.</i>")
+            lines.append("✋ <i>Сам не куплю: не уверен, что у бирж есть общая сеть для этой монеты.</i>")
         else:
             try:
                 auto_line = (await offer() if arbitrage.arb.get("auto_on") else
@@ -2605,7 +2618,10 @@ async def scanner_task():
                 elif route["state"] == "closed":
                     transfer_lines.append(f"🚚 ❌ Нет общей сети, где открыт вывод {from_ex} и депозит {to_ex}")
                 elif route["state"] == "nomatch":
-                    transfer_lines.append("🚚 ⚠️ Не удалось получить данные о выводе и комиссии — проверь вручную")
+                    transfer_lines.append(
+                        "🚚 ⚠️ Сети называются по-разному, не знаю, одна ли это сеть: HTX — "
+                        f"{_net_names((c['htx_coin_status'] or {}).get('chains'))}; Gate — {_net_names(gate_contracts.get(base_coin))}. "
+                        "Проверь вручную")
                 else:
                     hs = c["htx_coin_status"]
                     leg = "вывод" if buy_ex == "HTX" else "ввод"
