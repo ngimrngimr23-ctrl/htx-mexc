@@ -629,7 +629,7 @@ def ex_menu_text():
     lines.append("Сети BingX: " + ("✅ по ключу" if exchanges.BINGX["key"] and not bx.get("err") else
                                    f"⚠️ {html.escape(str(bx.get('err')))}" if exchanges.BINGX["key"] else
                                    "❔ нужен ключ только на чтение — /arb_key bingx КЛЮЧ СЕКРЕТ"))
-    lines += ["", "Бот покупает сам на HTX и BingX, продаёт на Gate и Bybit. Остальные связки — только сигналы для ручной сделки. "
+    lines += ["", "Бот сам возит HTX → Gate / Bybit / BingX и BingX → Gate / Bybit. Остальные связки — только сигналы для ручной сделки. "
               "Сигнал не придёт, если на одной из бирж перевод закрыт."]
     return "\n".join(lines)
 
@@ -1750,6 +1750,11 @@ def quiet_auto(key, coin, spread, fees_pct, now, bingx=False):
     return coin not in a["coins"]
 
 
+def _bot_route(b, sl):
+    """Связки с доп. биржами, которые бот отрабатывает сам."""
+    return (b == "bingx" and sl in ("gate", "bybit")) or (b == "htx" and sl == "bingx")
+
+
 def _quiet_mark(key, now):
     for k in [k for k, t in _quiet_tried.items() if now - t > 3600]:
         _quiet_tried.pop(k)
@@ -1822,8 +1827,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             early = now - first < settings["spread_stable_sec"]
         prev = alert_memory.get(key)
         if early or (prev and now - prev["last_msg"] < settings["cooldown_min"] * 60):
-            if not (b == "bingx" and sl in ("gate", "bybit")
-                    and quiet_auto(key, pair[:-4], sp, fees[b] + fees[sl], now, bingx=True)):
+            if not (_bot_route(b, sl) and quiet_auto(key, pair[:-4], sp, fees[b] + fees[sl], now, bingx=b == "bingx")):
                 continue
             quiet.add((pair, b, sl))  # без сообщения — только автоарбитражу
         cands.append((sp, pair, b, sl, prev))
@@ -2011,12 +2015,24 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
                 market_ok = True
             else:
                 market_line = f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
+        async def offer():
+            """Предложить связку автоарбитражу всего рынка: строка для сигнала."""
+            if b == "bingx":
+                return await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl)
+            g = data["gate"].get(pair)
+            if g and g["bid"] >= qs["bid"] and sq.find_route_any(nets(b, coin), nets("gate", coin))["state"] == "open":
+                return "🤖 Автоарбитраж: на BingX не везу — на Gate цена не хуже, такие сделки беру через Gate"
+            return await arbitrage.auto_offer(coin, htx_net, route["contract"], halal_v, sp, net, qs["bid"], qb["ask"],
+                                              trade_fees, venue="bingx")
+
+        rb = route.get("best") or {}
+        htx_net = arbitrage.net_from_names(*((rb.get("buy") or {}).get("names") or []), *((rb.get("sell") or {}).get("names") or [])) \
+            if b == "htx" and rb else None
         if is_quiet:
             try:
-                auto_line = re.sub(r"<[^>]+>", "", await arbitrage.bx_auto(
-                    coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl))
+                auto_line = re.sub(r"<[^>]+>", "", await offer())
                 row["auto"] = auto_line[:300]
-                print(f"[auto bingx] {coin} сразу, спред {sp:.2f}%: {auto_line[:200]}", flush=True)
+                print(f"[auto {b}>{sl}] {coin} сразу, спред {sp:.2f}%: {auto_line[:200]}", flush=True)
                 if "не на что" in auto_line:  # сигнала не будет — о нехватке денег скажем отдельно
                     await arbitrage.note_once(
                         f"bxmoney:{coin}", f"❗️ <b>{coin}</b>: хотел купить на BingX → {names[sl]}, чистыми {net:+.2f}%, но на BingX "
@@ -2066,19 +2082,20 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             "",
             tline, *([fline] if fline else []), cline,
         ]
-        bx_gate = b == "bingx" and sl in ("gate", "bybit")  # эти связки бот отрабатывает сам
-        if not bx_gate:
-            lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Бот покупает на HTX и BingX, продаёт на Gate и Bybit.</i>")
-        elif route["state"] == "open":
+        own = _bot_route(b, sl)  # эти связки бот отрабатывает сам
+        if not own:
+            lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Сам бот возит HTX → Gate / Bybit / BingX и BingX → Gate / Bybit.</i>")
+        elif route["state"] != "open":
+            lines.append("✋ <i>Сам не куплю: не нашёл у бирж общую сеть, где открыты вывод и депозит.</i>")
+        else:
             try:
-                auto_line = (await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl)
-                             if arbitrage.arb.get("auto_on") else
+                auto_line = (await offer() if arbitrage.arb.get("auto_on") else
                              "🤖 Сам не беру — «🌍 Весь рынок» выключен (/coin). Купить можно кнопкой ⚡ ниже")
             except Exception as e:  # сбой автоарбитража не должен терять сигналы прохода
-                print(f"[auto bingx] {coin}: {type(e).__name__} {e}", flush=True)
-                auto_line = f"🤖 Автоарбитраж BingX: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
+                print(f"[auto {b}>{sl}] {coin}: {type(e).__name__} {e}", flush=True)
+                auto_line = f"🤖 Автоарбитраж: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
             lines.append(auto_line)
-            money = await arbitrage.bx_money(tradable)
+            money = await arbitrage.bx_money(tradable) if b == "bingx" else ""
             if money:
                 lines.append(money)
             row["auto"] = re.sub(r"<[^>]+>", "", auto_line)[:300]
@@ -2088,7 +2105,12 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             lines.append(halal_line)
         text = "\n".join(lines)
         rows_kb = []
-        if bx_gate and route["state"] == "open":
+        if b == "htx" and own and htx_net and route["state"] == "open":
+            rows_kb.append([InlineKeyboardButton(text=f"⚡ Отработать сейчас (от {thr:g}% чистыми)",
+                                                 callback_data=f"arbgo:{coin}:{htx_net}:{round(thr + trade_fees, 2):g}:bx"),
+                            InlineKeyboardButton(text="⚡ Свой % (20 мин)",
+                                                 callback_data=f"arbgox:{coin}:{htx_net}:{round(trade_fees, 4):g}:bx")])
+        if b == "bingx" and own and route["state"] == "open":
             # Сделка ботом: покупка на BingX, вывод сразу на Gate, продажа на Gate (как «⚡» у HTX→Gate).
             go_pct, by = round(thr + trade_fees, 2), ":by" if sl == "bybit" else ""
             rows_kb.append([InlineKeyboardButton(text=f"⚡ Отработать через BingX (от {thr:g}% чистыми)",

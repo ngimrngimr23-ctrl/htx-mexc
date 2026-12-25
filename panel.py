@@ -333,7 +333,7 @@ async def scr_coin(arg=""):
     coin = _coin(arg)
     cfg, d = A.arb["coins"].get(coin), A.deals.get(coin)
     auto = A.venue_auto(coin)
-    pair, venue = f"{coin}USDT", "Bybit" if (A.arb.get("sell_ex") or {}).get(coin) == "bybit" else "Gate"
+    pair, venue = f"{coin}USDT", A.venue_title(A.venue_set(coin))
     c = A.arb.get("carry", {}).get(coin)
     rows, lines, htx_bids = [], [], None
     if cfg:
@@ -984,8 +984,10 @@ async def do(callback, what, coin):
     elif what == "resume":
         await _run(A.cmd_resume, v, coin)
     elif what == "venue":
-        now = "auto" if A.venue_auto(coin) else (A.arb.get("sell_ex") or {}).get(coin) or "gate"
-        await _run(A.cmd_arb_sell, v, f"{coin} {({'auto': 'bybit', 'bybit': 'gate', 'gate': 'auto'} if A.exchanges.BYBIT['key'] else {'gate': 'bybit'})[now]}")
+        now = "auto" if A.venue_auto(coin) else A.venue_set(coin) or "gate"
+        ring = [x for x in ("auto", "bybit", "bingx", "gate") if (x != "auto" or A.exchanges.BYBIT["key"]) and A.venue_key(x)]
+        nxt = ring[(ring.index(now) + 1) % len(ring)] if now in ring else "gate"
+        await _run(A.cmd_arb_sell, v, f"{coin} {nxt if len(ring) > 1 else 'bybit'}")
     elif what == "mute":
         S.muted_until[f"{coin}USDT"] = time.time() + 3600
         S.schedule_save()
