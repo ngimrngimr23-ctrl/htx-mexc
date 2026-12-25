@@ -1733,6 +1733,29 @@ def htx_unbuyable(hpair, ask):
     return cap is not None and arbitrage.D(str(ask)) > cap
 
 
+QUIET_RETRY_SEC = 60
+_quiet_tried = {}  # связка → когда «тихо» предлагали автоарбитражу: повтор не чаще раза в минуту
+
+
+def quiet_auto(key, coin, spread, fees_pct, now, bingx=False):
+    """Сигнал слать рано (спред держится меньше /ss или идёт пауза /cd), но новую монету автоарбитраж может взять сразу:
+    /ss — условие для сообщений, а не для покупки. Все остальные проверки — те же."""
+    a = arbitrage.arb
+    if not a.get("auto_on") or not a.get("enabled") or now - _quiet_tried.get(key, 0) < QUIET_RETRY_SEC:
+        return False
+    if spread < float(a.get("auto_net_pct", 3)) + fees_pct:
+        return False
+    if bingx:
+        return bool(a.get("bx_on", True) and exchanges.BINGX["key"]) and coin not in arbitrage.deals
+    return coin not in a["coins"]
+
+
+def _quiet_mark(key, now):
+    for k in [k for k, t in _quiet_tried.items() if now - t > 3600]:
+        _quiet_tried.pop(k)
+    _quiet_tried[key] = now
+
+
 async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, gate_contracts):
     """Сигналы по связкам с дополнительными биржами (BingX, DigiFinex, Bybit, Bitunix): покупка на одной,
     продажа на другой, хотя бы одна из двух — новая. Фильтры те же, что у основного сканера:
@@ -1750,6 +1773,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     nets = await _multi_nets(data, htx_transfer, gate_contracts)
     pairs = set().union(*[set(data[k]) for k in new if k in data])
     cands, seen, dead = [], set(), []
+    quiet = set()
 
     def dead_route(pair, b, sl):
         """Связка, по которой монету не перевести (или это разные монеты) при включённых фильтрах /tr и /ca."""
@@ -1792,13 +1816,16 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
         sp, b, sl = best
         key = f"{pair}|{b}>{sl}"
         seen.add(key)
+        early = False
         if settings["spread_stable_sec"] > 0:
             first = spread_track.setdefault(key, now)
-            if now - first < settings["spread_stable_sec"]:
-                continue
+            early = now - first < settings["spread_stable_sec"]
         prev = alert_memory.get(key)
-        if prev and now - prev["last_msg"] < settings["cooldown_min"] * 60:
-            continue
+        if early or (prev and now - prev["last_msg"] < settings["cooldown_min"] * 60):
+            if not (b == "bingx" and sl in ("gate", "bybit")
+                    and quiet_auto(key, pair[:-4], sp, fees[b] + fees[sl], now, bingx=True)):
+                continue
+            quiet.add((pair, b, sl))  # без сообщения — только автоарбитражу
         cands.append((sp, pair, b, sl, prev))
     for k in [k for k in spread_track if "|" in k and k not in seen]:
         spread_track.pop(k, None)  # спред по связке упал ниже порога — отсчёт /ss заново
@@ -1830,7 +1857,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             memo.pop(k)
     debug_stats["multi_candidates"] = len(cands)
     try:
-        return await _multi_finish(cands, data, names, fees, thr, _log, log, nets, now)
+        return await _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, quiet)
     finally:
         try:
             for row in log.values():
@@ -1899,7 +1926,7 @@ async def _multi_nets(data, htx_transfer, gate_contracts):
     return nets
 
 
-async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
+async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, quiet=()):
     """Стаканы, чистый спред, халяль, медиана и текст сигнала по связкам с доп. биржами."""
 
     async def get_book(ex, pair):
@@ -1952,11 +1979,19 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
         if settings["min_profit_usd"] > 0 and tradable * net / 100 < settings["min_profit_usd"]:
             row["out"] = "mp"
             continue
+        is_quiet = (pair, b, sl) in quiet
+        if is_quiet:
+            row["out"] = "quiet"
+            if route["state"] != "open" or net < float(arbitrage.arb.get("auto_net_pct", 3)):
+                continue
         send, halal_line, halal_v = await halal_gate(coin, pair)
         if send is None:
             row["out"] = "halal_later"
             continue
-        alert_memory[f"{pair}|{b}>{sl}"] = {"time": prev["time"] if prev else now, "last_msg": now, "spread": sp}
+        if is_quiet:
+            _quiet_mark(f"{pair}|{b}>{sl}", now)
+        else:
+            alert_memory[f"{pair}|{b}>{sl}"] = {"time": prev["time"] if prev else now, "last_msg": now, "spread": sp}
         if not send:
             row["out"] = "halal"
             continue
@@ -1976,6 +2011,19 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
                 market_ok = True
             else:
                 market_line = f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
+        if is_quiet:
+            try:
+                auto_line = re.sub(r"<[^>]+>", "", await arbitrage.bx_auto(
+                    coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl))
+                row["auto"] = auto_line[:300]
+                print(f"[auto bingx] {coin} сразу, спред {sp:.2f}%: {auto_line[:200]}", flush=True)
+                if "не на что" in auto_line:  # сигнала не будет — о нехватке денег скажем отдельно
+                    await arbitrage.note_once(
+                        f"bxmoney:{coin}", f"❗️ <b>{coin}</b>: хотел купить на BingX → {names[sl]}, чистыми {net:+.2f}%, но на BingX "
+                                           f"нет денег. Переведи туда USDT.", every=6 * 3600)
+            except Exception as e:
+                print(f"[auto bingx] {coin}: {type(e).__name__} {e}", flush=True)
+            continue
         debug_stats["multi_alerts"] += 1
         row["out"] = "sent"
         B, S = names[b], names[sl]
@@ -2159,6 +2207,21 @@ async def _datalog_profiles(pair_map, gate_data, huobi_data, htx_transfer, gate_
             continue
 
 
+async def _auto_offer(c, halal_verdict):
+    """Кандидат сканера HTX→Gate → автоарбитражу всего рынка. Строка для сигнала."""
+    best, names = c["route"].get("best"), []
+    if best:
+        names = list(best["htx"].get("names", [])) + list(best["gate"].get("names", []))
+    try:
+        return await arbitrage.auto_offer(
+            c["base_coin"], arbitrage.net_from_names(*names) if names else None, c["route"]["contract"],
+            halal_verdict, c["best_spread"], c["net"], c["sell_price"], c["buy_price"],
+            settings["fee_htx_pct"] + settings["fee_gate_pct"])
+    except Exception as e:  # сбой автоарбитража не должен терять сигналы всего прохода
+        print(f"[auto] {c['base_coin']}: {type(e).__name__} {e}", flush=True)
+        return f"🤖 Автоарбитраж: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
+
+
 async def scanner_task():
     while True:
         try:
@@ -2287,13 +2350,14 @@ async def scanner_task():
                 buy_ex, sell_ex, best_spread, buy_price, sell_price, threshold = max(dir_candidates, key=lambda c: c[2])
 
                 # ============ ФИЛЬТР СТАБИЛЬНОСТИ СПРЕДА (/ss) ============
+                # Условие — только для сообщения: новую монету автоарбитраж берёт сразу (quiet_auto).
+                early = False
                 if settings["spread_stable_sec"] > 0:
-                    first_seen = spread_track.get(pair)
-                    if first_seen is None:
-                        spread_track[pair] = now
-                        continue  # первый раз видим спред выше порога — ждём подтверждения
-                    if (now - first_seen) < settings["spread_stable_sec"]:
-                        continue  # ещё не набрали нужную длительность
+                    early = now - spread_track.setdefault(pair, now) < settings["spread_stable_sec"]
+                may_quiet = buy_ex == "HTX" and quiet_auto(pair, pair[:-4], best_spread,
+                                                           settings["fee_htx_pct"] + settings["fee_gate_pct"], now)
+                if early and not may_quiet:
+                    continue  # ещё не набрали нужную длительность
                 debug_stats["passed_stability"] += 1
 
                 # Именно срез, а не replace("USDT", ""): replace вырезает ВСЕ вхождения.
@@ -2339,7 +2403,8 @@ async def scanner_task():
                     htx_coin_status is None or route["state"] == "nomatch")
                 prev = alert_memory.get(pair)
                 cooldown = UNKNOWN_WITHDRAW_COOLDOWN if withdraw_unknown else settings["cooldown_min"] * 60
-                if prev and (now - prev["last_msg"]) < cooldown:
+                quiet = early or bool(prev and (now - prev["last_msg"]) < cooldown)
+                if quiet and not may_quiet:
                     continue
                 debug_stats["passed_cooldown"] += 1
 
@@ -2350,6 +2415,7 @@ async def scanner_task():
                     "base_coin": base_coin, "htx_coin_status": htx_coin_status,
                     "hpair": hpair, "htx_base": htx_base,
                     "route": route, "prev": prev, "withdraw_unknown": withdraw_unknown,
+                    "quiet": quiet,
                 })
 
             if not candidates:
@@ -2362,7 +2428,7 @@ async def scanner_task():
             # считаем, сколько $ можно прокрутить, пока спред на очередном уровне
             # не ниже порога, и какой средний спред на этот объём. Кандидатов после
             # фильтров единицы, так что запросов немного; ограничиваем сверху.
-            candidates.sort(key=lambda c: c["best_spread"], reverse=True)
+            candidates.sort(key=lambda c: (c["quiet"], -c["best_spread"]))
             candidates = candidates[:MAX_DEPTH_CANDIDATES]
             all_candidates = list(candidates)  # для данных: каждый кандидат с итогом (/arb_data)
             books = await asyncio.gather(
@@ -2445,12 +2511,24 @@ async def scanner_task():
                 if median_blocked(pair, best_spread, now):
                     c["out"] = "median"
                     continue
+                if c["quiet"]:
+                    c["out"] = "quiet"
+                    if c["net"] is None or c["net"] < float(arbitrage.arb.get("auto_net_pct", 3)):
+                        continue
 
                 # ============ ХАЛЯЛЬ (после всех дешёвых фильтров, прямо перед отправкой) ============
                 send, halal_line, halal_verdict = await halal_gate(base_coin, pair)
                 if send is None:
                     c["out"] = "halal_later"
                     continue  # новых халяль-проверок за проход достаточно — эта монета в следующий
+                if c["quiet"]:
+                    # Сообщение слать рано, а купить можно: сверку с рынком auto_offer делает сам.
+                    _quiet_mark(pair, now)
+                    if send:
+                        auto_line = re.sub(r"<[^>]+>", "", await _auto_offer(c, halal_verdict))
+                        c["auto"] = auto_line[:300]
+                        print(f"[auto] {base_coin} сразу, спред {best_spread:.2f}%: {auto_line[:200]}", flush=True)
+                    continue
                 if not send:
                     c["out"] = "halal"
 
@@ -2562,17 +2640,7 @@ async def scanner_task():
                     lines.append(halal_line)
                 # Автоарбитраж всего рынка (/arb_auto): только HTX→Gate и только подтверждённые халяль.
                 if buy_ex == "HTX" and arbitrage.arb.get("auto_on"):
-                    names = []
-                    if route.get("best"):
-                        names = list(route["best"]["htx"].get("names", [])) + list(route["best"]["gate"].get("names", []))
-                    try:
-                        auto_line = await arbitrage.auto_offer(
-                            base_coin, arbitrage.net_from_names(*names) if names else None, route["contract"],
-                            halal_verdict, best_spread, c["net"], sell_price, buy_price,
-                            settings["fee_htx_pct"] + settings["fee_gate_pct"])
-                    except Exception as e:  # сбой автоарбитража не должен терять сигналы всего прохода
-                        print(f"[auto] {base_coin}: {type(e).__name__} {e}", flush=True)
-                        auto_line = f"🤖 Автоарбитраж: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
+                    auto_line = await _auto_offer(c, halal_verdict)
                     if auto_line:
                         lines.append(auto_line)
                         c["auto"] = re.sub(r"<[^>]+>", "", auto_line)[:300]
