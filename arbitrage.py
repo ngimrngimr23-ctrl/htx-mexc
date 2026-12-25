@@ -1059,10 +1059,23 @@ async def by_place(sym, side, tif, qty, price, cid=None):
                 "transferId": str(uuid.uuid4()), "coin": coin, "amount": dstr(min(fund, qty - free)),
                 "fromAccountType": "FUND", "toAccountType": "UNIFIED"})
             await asyncio.sleep(1)
-    r = await by_req("/v5/order/create", body={
-        "category": "spot", "symbol": bysym(sym), "side": side.capitalize(), "orderType": "Limit",
-        "timeInForce": tif.upper(), "qty": dstr(qty), "price": dstr(price), "orderLinkId": cid or "arb" + uuid.uuid4().hex[:24]})
+    body = {"category": "spot", "symbol": bysym(sym), "side": side.capitalize(), "orderType": "Limit",
+            "timeInForce": tif.upper(), "qty": dstr(qty), "price": dstr(price), "orderLinkId": cid or "arb" + uuid.uuid4().hex[:24]}
+    try:
+        r = await by_req("/v5/order/create", body=body)
+    except ExchangeError as e:
+        # Bybit не даёт продавать намного дешевле рынка: «Sell order price cannot be lower than 0.0646USDT (170194)»
+        # (WAVES 25.12: цель 0.062, покупатель на 0.0679 — отказ каждые 15 сек.). Ставим по её границе: это только дороже.
+        m = re.search(r"Sell order price cannot be lower than ([0-9]+(?:\.[0-9]+)?)", str(e))
+        if side != "sell" or not m or D(m.group(1)) <= D(price):
+            raise
+        body["price"] = m.group(1)
+        r = await by_req("/v5/order/create", body=body)
+        _by_price[str(r["orderId"])] = D(m.group(1))
     return str(r["orderId"])
+
+
+_by_price = {}  # ордер → цена, по которой он реально встал, если Bybit подняла её до своей границы
 
 
 BY_FINAL = {"Filled": "FILLED", "Cancelled": "CANCELED", "PartiallyFilledCanceled": "CANCELED", "Rejected": "CANCELED",
@@ -6050,7 +6063,7 @@ async def run_deal(d):
             else:
                 # Одна и та же ошибка у разных сделок — одно сообщение раз в 30 мин., а не по
                 # сообщению от каждой сделки каждые 5 мин.
-                key = re.sub(r"\d{5,}", "#", str(e))[:150]
+                key = re.sub(r"\d+\.\d+|\d{5,}", "#", str(e))[:150]
                 await note_once(f"dealerr:{key}", f"⚠️ <b>{d['coin']}</b>: ошибка в сделке: "
                                                   f"<code>{html.escape(str(e)[:300])}</code>\nПовторяю каждые 15 сек.; "
                                                   f"об этой ошибке — не чаще раза в 30 мин.", every=1800)
@@ -8202,7 +8215,7 @@ async def sell_step(d, alarm):
         if not enough(qty, price):
             return False
         oid = await _sell_place(d, sym, "gtc", qty, price, **meta)
-        d["sell"] = dict({"id": oid, "price": str(price), "qty": str(qty), "filled": "0", "quote": "0",
+        d["sell"] = dict({"id": oid, "price": str(_by_price.pop(oid, price)), "qty": str(qty), "filled": "0", "quote": "0",
                           "placed": now}, **meta)
         await save()
         return True
