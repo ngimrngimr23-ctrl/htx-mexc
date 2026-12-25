@@ -4142,7 +4142,7 @@ def alarm_end(aid):
 
 async def spam_loop():
     while True:
-        active = [a["text"] for a in alarms.values() if not a["acked"]]
+        active = [a["text"] for a in alarms.values() if not a["acked"]] if not halted() else []
         chat = ctx.chat_get()
         if active and chat:
             if time.time() < _tg_flood["until"]:  # Telegram попросил подождать — не долбим
@@ -4787,6 +4787,38 @@ SELL_PAUSE_SEC = 30
 
 
 STOP_WHY = "остановлено командой /arb_stop"
+HALT_WHY = "всё остановлено командой /arb_stop — продолжить: /arb_on"
+
+
+class Halted(Exception):
+    """/arb_stop без монеты: шаг сделки не начинаем, она замерла до /arb_on."""
+
+
+def halted():
+    """Остановлено всё, включая текущие сделки (/arb_stop без монеты), — до /arb on."""
+    return bool(arb.get("halt"))
+
+
+def _not_halted():
+    if halted():
+        raise Halted(HALT_WHY)
+
+
+async def _halt_deal(d, alarm):
+    """Сделка замирает: свои ордера на покупку и продажу снимаем, монеты остаются где есть."""
+    if alarm["id"]:
+        alarm_end(alarm["id"])
+        alarm["id"] = None
+    if d.get("order"):
+        await _cancel_order(d)
+    sym = gsym(d["coin"])
+    if d.get("sell_try") and not await _sell_recover(d, sym):
+        return
+    if d.get("sell"):
+        await _sell_cancel(d, sym)
+    d["halted"] = True
+    d["ladder_since"] = None  # продолжим — лесенка цен с начала
+    await save()
 
 
 def coin_stopped(coin):
@@ -6124,6 +6156,15 @@ async def run_deal(d):
             deals.pop(d["coin"], None)
             await save()
             return
+        if halted():
+            if not d.get("halted"):
+                try:
+                    await _halt_deal(d, alarm)
+                except Exception as e:  # ордер ещё не снялся или нет связи — повторим
+                    print(f"[arb] {d['coin']}: останавливаю сделку: {_err(e)[:120]}", flush=True)
+            await asyncio.sleep(2)
+            continue
+        d.pop("halted", None)
         try:
             if d["gate_baseline"] is None:
                 d["gate_baseline"] = str(await gate_free(d["coin"]))
@@ -6158,6 +6199,8 @@ async def run_deal(d):
             d.pop("_net_err_since", None)
             if deal_finished(d):
                 break
+        except Halted:
+            continue
         except TronNoGas as e:
             # Нет TRX на комиссию: повтор каждые 15 сек. только жжёт лимит запросов ноды — проверяем раз в минуту.
             await note_once(f"trxgas:{d['coin']}", f"⛽ <b>{d['coin']}</b>: {html.escape(str(e))}", every=3600)
@@ -6481,6 +6524,7 @@ async def buy_step(d):
         qty = clamp_qty(info, round_down(qty, info["step"]), price)  # лимит HTX на ордер; остальное — следующим
         if _stopping["on"]:
             return
+        _not_halted()
         if qty > 0 and qty >= info["min_qty"] and qty * price >= info["min_value"]:
             d["ioc"] = "pending"
             d["ioc_cid"], d["ioc_cid2"], d["ioc_at"] = "ioc" + uuid.uuid4().hex[:20], None, time.time()
@@ -6833,7 +6877,7 @@ def _csell_wanted(coin):
     c, cfg = arb.get("carry", {}).get(coin), arb["coins"].get(coin)
     # Продажа накопленного идёт и при выключенном автоарбитраже (/arb off): выключаются покупки, а не продажи.
     return bool(c and cfg and D(c["cost"]) >= 1 and arb.get("carry_htx_sell", True) and not arb["dry_run"]
-                and coin not in deals and (arb.get("carry_notes", {}).get(coin) or {}).get("again_at", 0) <= time.time()
+                and not halted() and coin not in deals and (arb.get("carry_notes", {}).get(coin) or {}).get("again_at", 0) <= time.time()
                 and not _in_rescue(coin, cfg))
 
 
@@ -7061,6 +7105,7 @@ async def cb_carry_withdraw(callback: types.CallbackQuery):
     coin = callback.data.split(":", 1)[1]
     cfg = arb["coins"].get(coin)
     why = ("Upstash не отвечает — попробуй позже" if not store["loaded"] else
+           HALT_WHY if halted() else
            "включён тестовый режим (/arb on)" if arb["dry_run"] else
            "по монете уже идёт сделка — она заберёт накопленное" if coin in deals else
            "этой партии на HTX уже нет" if coin not in arb.get("carry", {}) else
@@ -7368,6 +7413,9 @@ def _unconfirmed_deposit(err):
 
 
 async def withdraw_batch(d):
+    if halted():
+        d["wd_retry_at"] = time.time()  # купленное ещё на HTX: после /arb_on выведем
+        raise Halted(HALT_WHY)
     if time.time() < d.get("wd_retry_at", 0):
         return  # ждём подтверждения депозита на HTX — повтор по таймеру
     coin, cfg = d["coin"], d["cfg"]
@@ -7775,6 +7823,7 @@ async def transport_step(d):
         raise ExchangeError(f"Gate требует memo для {coin} в сети {NET_TITLES[net]} — эта сеть memo не поддерживает")
     if _stopping["on"]:
         return
+    _not_halted()
     with sending(f"пересылку {coin}"):
         d["forwarding"], d["forwarding_q"] = True, str(bal)
         await save()
@@ -8290,6 +8339,7 @@ async def bx_buy_step(d):
     if qty <= 0 or qty * price < max(info["min_value"], D(1)):
         await _idle(d, "у продавцов меньше минимального ордера BingX")
         return
+    _not_halted()
     d["ioc"], d["ioc_cid"], d["ioc_at"] = "pending", "bx" + uuid.uuid4().hex[:20], time.time()
     await save()
     try:
@@ -8371,6 +8421,9 @@ async def bx_stop_buying(d, why):
 async def bx_withdraw_batch(d):
     """Вывод купленного с BingX сразу на депозит Gate. Сначала пробуем вывести всё (если BingX берёт комиссию
     из суммы — на Gate придёт сумма минус комиссия), не принял — сумму за вычетом комиссии (тогда придёт вся)."""
+    if halted():
+        d["bx_wd_retry_at"] = time.time()
+        raise Halted(HALT_WHY)
     if time.time() < d.get("bx_wd_retry_at", 0):
         return  # BingX отказал в выводе — повтор по таймеру
     coin, route = d["coin"], d["bx"]
@@ -8711,6 +8764,7 @@ async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok, wa
 
 async def _sell_place(d, sym, tif, qty, price, **meta):
     """Ордер на продажу с нашим номером, записанным до отправки: ответ может не дойти, а ордер — встать."""
+    _not_halted()
     cid = "arb" + uuid.uuid4().hex[:20]
     d["sell_try"] = {"cid": cid, "tif": tif, "qty": str(qty), "price": str(price), "t": time.time(), "meta": meta}
     await save()
@@ -9224,6 +9278,18 @@ async def run_rescue(r):
                         continue
                     r.pop("cid")
                     await save()
+                if halted():
+                    if not r.get("halted"):
+                        if r["order_id"]:
+                            r["self_cancel"] = True
+                            await save()
+                            await htx_cancel(r["order_id"])
+                        r["halted"] = time.time()
+                        await save()
+                    await asyncio.sleep(2)
+                    continue
+                if r.get("halted"):
+                    r["created"] += time.time() - r.pop("halted")  # время остановки в ступени скидки не входит
                 if r["order_id"]:
                     o = await htx_order(r["order_id"])
                     if o["state"] == "filled":
@@ -9433,6 +9499,9 @@ async def cb_wd_fixed(callback: types.CallbackQuery):
         await callback.answer("Нет доступа")
         return
     coin = callback.data.split(":", 1)[1]
+    if halted():
+        await callback.answer(f"{coin}: {HALT_WHY}", show_alert=True)
+        return
     await callback.answer(f"✅ {coin}: снимаю продажу и вывожу снова")
     why = await wd_fixed(coin)
     if why:
@@ -12408,12 +12477,16 @@ async def cmd_wallet(message: types.Message):
 async def cmd_reset(message: types.Message, command: CommandObject):
     if not await _guard(message):
         return
-    if (command.args or "").strip().lower() != "да":
+    args = (command.args or "").split()
+    if not args or args[0].lower() != "да":
         await message.answer("Бот забудет сделки (монеты/ордера останутся как есть — разбирать вручную).\n"
                              "Подтверди: /arb_reset да  (или только одну: /arb_reset да PEPE)")
         return
-    coin = re.sub(r"[^A-Z0-9]", "", ((command.args or "").split()[1:] or [""])[0].upper())
-    if coin and coin in deals:
+    coin = re.sub(r"[^A-Z0-9]", "", " ".join(args[1:]).upper())
+    if coin and coin not in deals:
+        await message.answer(f"ℹ️ Сделки по {coin} нет. Идут: {', '.join(sorted(deals)) or 'никакие'}.")
+        return
+    if coin:
         deals[coin]["abandoned"] = True
         text = f"🧹 Сделка {coin} сброшена."
     else:
@@ -12445,22 +12518,33 @@ async def _stop_spam():
     return n, sorted(set(paused))
 
 
+async def halt_all():
+    """Остановить всё: покупки, выводы, пересылки, продажи. Возвращает ответ для чата."""
+    frozen = [f"• <b>{c}</b> — {deal_stage(d)}" for c, d in sorted(deals.items())]
+    frozen += [f"• <b>{r.get('sell_coin') or r['coin']}</b> — не вывелась, продавал на HTX" for r in rescues]
+    arb["halt"], arb["enabled"] = time.time(), False
+    for d in deals.values():
+        if d.get("buying"):
+            d["stop_req"] = True  # продолжим — докупать не будем, доведём купленное
+    await save()
+    return ("🛑 <b>Остановил всё</b>: не покупаю, не вывожу, не пересылаю и не продаю. Свои ордера на биржах снимаю."
+            + ("\n\nЗамерли сделки:\n" + "\n".join(frozen) + "\nМонеты остаются там, где сейчас. Что уже отправлено, доедет само."
+               if frozen else "\nСделок сейчас нет.")
+            + "\n\n▶️ Продолжить с того же места: /arb_on"
+            + ("\n🧹 Забрать сделку себе, чтобы бот о ней забыл: <code>/arb_reset да МОНЕТА</code>" if deals else ""))
+
+
 @router.message(Command("arb_stop"))
 async def cmd_arb_stop(message: types.Message, command: CommandObject):
-    """/arb_stop DIA — прекратить покупку: купленное довести до продажи, заявку снять, снова не покупать."""
+    """/arb_stop — остановить всё, включая текущие сделки (до /arb_on). /arb_stop DIA — прекратить покупку одной монеты:
+    купленное довести до продажи, заявку снять, снова не покупать."""
     if not await _guard(message):
         return
     coin = re.sub(r"[^A-Z0-9]", "", (command.args or "").upper())
     if len(coin) > 4 and coin.endswith("USDT"):
         coin = coin[:-4]
     if not coin:
-        buying = [c for c, d in deals.items() if d.get("buying")]
-        stopped = sorted(arb.get("stopped") or {})
-        await message.answer("🛑 Прекратить покупку монеты: <code>/arb_stop DIA</code>\n"
-                             f"Сейчас покупаю: {', '.join(buying) or 'ничего'}"
-                             + (f"\nЗаявки 🎣: {', '.join(sorted(_amb_orders()))}" if _amb_orders() else "")
-                             + (f"\nОстановлены: {', '.join(stopped)} — вернуть: <code>/arb_resume {stopped[0]}</code>"
-                                if stopped else ""), parse_mode="HTML")
+        await message.answer(await halt_all(), parse_mode="HTML")
         return
     d = deals.get(coin)
     if not d and coin not in arb["coins"] and coin not in _amb_orders() and coin not in arb.get("carry", {}):
@@ -13440,7 +13524,7 @@ BOT_COMMANDS = [
     ("arb_set", "Параметры лесенки и проверок"),
     ("arb_wallet", "Кошельки бота"),
     ("arb_key", "Ключи Gate и Aptos без Render, IP бота"),
-    ("arb_stop", "Прекратить покупку монеты: DIA"),
+    ("arb_stop", "Остановить всё, и текущие сделки. Одну монету: /arb_stop DIA"),
     ("arb_money", "Движение USDT: пороги вывода с Gate и Bybit, сколько держать на HTX"),
     ("arb_resume", "Снять паузу с монеты после /stop и /arb_stop"),
     ("stop", "Остановить спам"),

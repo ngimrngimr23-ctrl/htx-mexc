@@ -72,11 +72,16 @@ def mode():
 
 async def set_mode(m):
     A.arb["enabled"] = m != "off"
+    was_halted = A.halted()
     if m != "off":
         A.arb["dry_run"] = m == "test"
+        A.arb.pop("halt", None)
+    elif was_halted:
+        return "🛑 Уже остановлено всё, и текущие сделки тоже. Продолжить: /arb_on"
     again = A.carry_sell_again() if m == "on" else []
     await A.save()
-    running = f" Идущие сделки ({', '.join(A.deals)}) доведу до конца." if A.deals and m != "on" else ""
+    running = (f" Продолжаю остановленные сделки: {', '.join(A.deals)}." if was_halted and A.deals else
+               f" Идущие сделки ({', '.join(A.deals)}) доведу до конца." if A.deals and m != "on" else "")
     return {"on": "💸 Автоарбитраж включён: покупаю и продаю на реальные деньги.",
             "test": "🧪 Тест: ничего не покупаю, только пишу, что купил бы.",
             "off": "⏸ Автоарбитраж выключен: ничего не покупаю. Накопленные монеты продаю дальше."}[m] + running + (
@@ -199,7 +204,7 @@ def _spreads():
 
 async def scr_home(arg=""):
     m = mode()
-    lines = [f"🤖 <b>Автоарбитраж</b>: {MODES[m]}"]
+    lines = [f"🤖 <b>Автоарбитраж</b>: {'🛑 остановлено всё, и текущие сделки. Продолжить: /arb_on' if A.halted() else MODES[m]}"]
     if A._store_warning():
         lines.append(A._store_warning())
 
