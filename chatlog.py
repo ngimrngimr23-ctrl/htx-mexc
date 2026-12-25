@@ -12,7 +12,7 @@ KEEP = 300
 DIR = os.environ.get("STATE_DIRECTORY")  # задаёт systemd (StateDirectory); нет — не пишем
 PATH = os.path.join(DIR.split(":")[0], "chat.jsonl") if DIR else None
 log = collections.deque(maxlen=KEEP)
-_state = {"timer": None}
+_state = {"timer": None, "chat": lambda: None}
 
 _ADDR = re.compile(r"0x[0-9a-fA-F]{40}\Z")
 _SECRET_CMD = re.compile(r"^\s*/(arb_key|server)(@\w+)?\b", re.I)
@@ -77,8 +77,10 @@ OLD = os.path.join(DIR.split(":")[0], "history.jsonl") if DIR else None
 async def backfill(ub, username, days=14, limit=5000):
     """Один раз: прошлая переписка с этим ботом (и только с ним) через юзербот — в history.jsonl, с той же очисткой от ключей.
     Видно последнее состояние сообщений: прежние экраны и нажатия Telegram не хранит."""
-    if not OLD or os.path.exists(OLD):
+    if not OLD or (os.path.exists(OLD) and os.path.getsize(OLD)):
         return
+    bot_id, main = None, _state["chat"]()  # чат, куда бот пишет: личка или группа с ним
+    where = "группа" if isinstance(main, int) and main < 0 else "личка"
     for _ in range(60):
         if ub.ready:
             break
@@ -87,6 +89,8 @@ async def backfill(ub, username, days=14, limit=5000):
         return
     rows, offset, since = [], 0, time.time() - days * 86400
     try:
+        if where == "группа":
+            bot_id, username = (await ub.client.get_entity(username)).id, main
         while len(rows) < limit:
             msgs = await ub.client.get_messages(username, limit=100, offset_id=offset)
             for m in msgs:
@@ -94,6 +98,8 @@ async def backfill(ub, username, days=14, limit=5000):
                 if ts < since:
                     msgs = []
                     break
+                if bot_id and not m.out and m.sender_id != bot_id:
+                    continue  # в группе берём только твои сообщения и бота
                 rows.append({"t": round(ts), "who": "ты" if m.out else "bot", "id": m.id, "text": clean(m.message or "[файл]", mine=bool(m.out)),
                              "kb": [[b.text for b in row] for row in m.buttons] if m.buttons else None,
                              "edited": round(m.edit_date.timestamp()) if getattr(m, "edit_date", None) else None})
@@ -105,7 +111,7 @@ async def backfill(ub, username, days=14, limit=5000):
         with os.fdopen(fd, "w") as f:
             f.writelines(json.dumps({k: v for k, v in x.items() if v is not None}, ensure_ascii=False) + "\n" for x in reversed(rows))
         os.replace(OLD + ".tmp", OLD)
-        print(f"[чат] прошлая переписка: {len(rows)} сообщений за {days} дн.", flush=True)
+        print(f"[чат] прошлая переписка: {len(rows)} сообщений за {days} дн. ({where})", flush=True)
     except Exception as e:
         print(f"[чат] прошлую переписку не прочитал: {type(e).__name__} {str(e)[:150]}", flush=True)
 
@@ -131,7 +137,7 @@ _KINDS = {"SendMessage": "сообщение", "EditMessageText": "замени�
 async def on_request(make_request, bot, method):
     kind = _KINDS.get(type(method).__name__)
     chat = getattr(method, "chat_id", None)
-    if not kind or (kind == "всплыло" and not method.text) or (chat is not None and not (isinstance(chat, int) and chat > 0)):
+    if not kind or (kind == "всплыло" and not method.text) or (chat is not None and not (isinstance(chat, int) and (chat > 0 or chat == _state["chat"]()))):
         return await make_request(bot, method)  # канал и служебные запросы не пишем
     rec = {"t": round(time.time(), 1), "who": "bot", "do": kind, "id": getattr(method, "message_id", None),
            "text": clean(re.sub(r"<[^>]+>", "", getattr(method, "text", None) or getattr(method, "caption", None) or "")),
@@ -148,7 +154,8 @@ async def on_request(make_request, bot, method):
     return res
 
 
-def setup(dp, bot):
+def setup(dp, bot, chat):
+    _state["chat"] = chat
     if PATH:
         load()
         add({"t": round(time.time(), 1), "who": "bot", "do": "запуск", "text": ""})

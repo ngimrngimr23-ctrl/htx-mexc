@@ -282,7 +282,7 @@ async def _only_admins_callbacks(handler, event, data):
         return None
     return await handler(event, data)
 
-chatlog.setup(dp, bot)  # после проверки доступа: чужие сообщения не пишем
+chatlog.setup(dp, bot, lambda: settings["chat_id"])  # после проверки доступа: чужие сообщения не пишем
 
 # Одна общая HTTP-сессия на всё время жизни бота вместо создания новой сессии
 # (= новый TCP+TLS handshake) на КАЖДЫЙ запрос. Инициализируется в main() —
