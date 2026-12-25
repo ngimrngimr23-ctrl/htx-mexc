@@ -74,11 +74,13 @@ async def set_mode(m):
     A.arb["enabled"] = m != "off"
     if m != "off":
         A.arb["dry_run"] = m == "test"
+    again = A.carry_sell_again() if m == "on" else []
     await A.save()
     running = f" Идущие сделки ({', '.join(A.deals)}) доведу до конца." if A.deals and m != "on" else ""
     return {"on": "💸 Автоарбитраж включён: покупаю и продаю на реальные деньги.",
             "test": "🧪 Тест: ничего не покупаю, только пишу, что купил бы.",
-            "off": "⏸ Автоарбитраж выключен: новых сделок не начинаю."}[m] + running
+            "off": "⏸ Автоарбитраж выключен: ничего не покупаю. Накопленные монеты продаю дальше."}[m] + running + (
+                f"\n🏷 Ставлю на продажу то, что копится на HTX: {', '.join(again)}." if again else "")
 
 
 # ---------- настройки ----------

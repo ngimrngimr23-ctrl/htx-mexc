@@ -5402,7 +5402,7 @@ async def _amb_sync():
     for coin, o in list(orders.items()):
         if o.get("pending"):
             await _amb_resolve_pending(coin, o)
-    open_rows = None
+    open_rows, by_hand = None, []
     try:
         rows = await htx_req("GET", "/v1/order/openOrders", {
             "account-id": str(await htx_account_id()), "side": "buy", "size": 500}) or []
@@ -5433,6 +5433,8 @@ async def _amb_sync():
             final = st["state"] in ("filled", "canceled", "partial-canceled")
         await _amb_account(coin, o, filled, cash)
         if final:
+            if st["state"] != "filled" and not o.get("cancel_at"):
+                by_hand.append(coin)  # закрыта не исполнением и не нами
             _amb_closed(coin, o)
         elif o.get("cancel_at") and time.time() - o["cancel_at"] > 10:
             await _amb_cancel(coin, o.get("cancel_why") or "повтор снятия")  # прошлое снятие не подтвердилось
@@ -5443,7 +5445,23 @@ async def _amb_sync():
                 and (await _amb_wd_now(coin, arb["carry"][coin], _books[coin]["gbids"]))[0]:
             # купленное раньше (до этой версии / цена Gate выросла) — тоже сразу
             await _amb_cancel(coin, "комиссия вывода мала против прибыли — вывожу купленное сразу")
+    if by_hand:
+        await _hand_stop(by_hand)
     await save()
+
+
+async def _hand_stop(coins):
+    """Заявку на покупку сняли руками на HTX — деньги нужны самому: покупки выключаем до /arb on. Продажи идут дальше."""
+    if not arb["enabled"]:
+        return
+    arb["enabled"] = False
+    for d in deals.values():
+        if d.get("buying"):
+            d["stop_req"] = True  # купленное доведём, докупать не будем
+    print(f"[amb] заявки сняты вручную ({', '.join(coins)}) — покупки выключены до /arb on", flush=True)
+    await notify(f"✋ Заявка на покупку снята вручную: {', '.join(f'<b>{c}</b>' for c in coins)}. Больше ничего не покупаю, пока не включишь: "
+                 f"/arb_on\nНакопленные монеты продаю дальше.", kb=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                     text="▶️ Снова покупать", callback_data="p:mode:on")]]))
 
 
 async def _amb_place(coin, pl):
@@ -5517,6 +5535,11 @@ async def ambush_pass():
             await save()
         return
     await _amb_sync()
+    if not arb["enabled"]:  # заявку сняли руками — покупки только что выключены: снимаем и остальные
+        for c in list(orders):
+            await _amb_cancel(c, "покупки выключены")
+        await save()
+        return
     buying = any(d.get("buying") and not is_bx(d) for d in deals.values())  # идёт покупка в сделке — деньги её
     await spike_prefetch([(c, _books[c]["gbids"][0][0]) for c, cfg in list(arb["coins"].items())
                           if c not in deals and not coin_paused(c) and not _spike_ok(cfg) and (amb_on or c in forced)
@@ -6672,6 +6695,7 @@ HTX_TRADE_FEE = D("0.002")
 CSELL_POLL_SEC = 5
 CSELL_MOVE = D("0.002")   # цена Gate сдвинулась хотя бы на столько — переставляем
 CSELL_MIN_SEC = 15        # и не чаще (если не дешевеет)
+CSELL_HAND_SEC = 60       # ордер снят руками: столько ждём (вдруг монеты нужны самому), потом ставим снова
 _csell_locks = {}
 
 
@@ -6764,8 +6788,9 @@ async def _csell_sync(coin):
     if c:
         c["t"] = time.time()  # монеты разморозились только что: баланс HTX может отставать
     if st["state"] != "filled" and not o.get("mine"):
-        _csell_note(coin)["nosell"] = True
-        await notify(f"ℹ️ <b>{coin}</b>: ордер на продажу на HTX отменён вручную — эту партию на HTX больше не продаю.")
+        _csell_note(coin)["again_at"] = time.time() + CSELL_HAND_SEC
+        await note_once("csellhand", f"ℹ️ <b>{coin}</b>: ордер на продажу снят вручную — через минуту поставлю снова (и по другим монетам, что "
+                                     f"копятся, тоже). Совсем не продавать их на HTX: /arb_set htxsell off", every=3600)
     return None
 
 
@@ -6806,9 +6831,19 @@ async def _carry_unsell(coin):
 
 def _csell_wanted(coin):
     c, cfg = arb.get("carry", {}).get(coin), arb["coins"].get(coin)
-    return bool(c and cfg and D(c["cost"]) >= 1 and arb.get("carry_htx_sell", True) and arb["enabled"] and not arb["dry_run"]
-                and coin not in deals and not (arb.get("carry_notes", {}).get(coin) or {}).get("nosell")
+    # Продажа накопленного идёт и при выключенном автоарбитраже (/arb off): выключаются покупки, а не продажи.
+    return bool(c and cfg and D(c["cost"]) >= 1 and arb.get("carry_htx_sell", True) and not arb["dry_run"]
+                and coin not in deals and (arb.get("carry_notes", {}).get(coin) or {}).get("again_at", 0) <= time.time()
                 and not _in_rescue(coin, cfg))
+
+
+def carry_sell_again():
+    """/arb on: ордера на продажу накопленного — снова и сразу. Возвращает монеты, по которым они встанут."""
+    for n in arb.get("carry_notes", {}).values():
+        n.pop("again_at", None)
+        n.pop("nosell", None)
+    _csell_fail.clear()
+    return sorted(c for c in arb.get("carry", {}) if _csell_wanted(c))
 
 
 @by_coin
@@ -6876,7 +6911,7 @@ def _csell_zero(coin):
 async def carry_mode(coin, zero):
     """Кнопки «Продать в ноль» / «По цене Gate»: по какой цене стоять на HTX с этой партией."""
     n = _csell_note(coin)
-    n.pop("nosell", None)
+    n.pop("again_at", None)
     if zero:
         n["sell"] = "zero"
     else:
@@ -6998,7 +7033,7 @@ async def _carry_offer(coin, q, cost, gbids, fee, gas, hush=False):
         if cfg and gbids and q > 0 and not arb["dry_run"]:
             info = await htx_symbol(hsym(coin, cfg))
             price = max(round_down(gbids[0][0], info["tick"]), round_up(cost / q / (1 - HTX_TRADE_FEE) ** 2, info["tick"]))
-            if arb.get("carry_htx_sell", True) and not (arb.get("carry_notes", {}).get(coin) or {}).get("nosell") \
+            if arb.get("carry_htx_sell", True) \
                     and q * price >= info["min_value"]:
                 o = _csell().get(coin)
                 price = D(o["price"]) if o else price
