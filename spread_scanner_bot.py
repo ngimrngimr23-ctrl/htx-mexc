@@ -2689,6 +2689,9 @@ async def main():
         ub_task = asyncio.create_task(ub.keep_connected())  # не задерживает старт; не вышло — повторит
         _background_tasks.add(ub_task)
         ub_task.add_done_callback(_background_tasks.discard)
+        old_chat = asyncio.create_task(chatlog.backfill(ub, (await bot.get_me()).username))
+        _background_tasks.add(old_chat)
+        old_chat.add_done_callback(_background_tasks.discard)
         scanner = asyncio.create_task(scanner_task())
         arb_tasks = await arbitrage.start()
         await dp.start_polling(bot)

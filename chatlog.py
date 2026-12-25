@@ -29,7 +29,7 @@ def clean(text, mine=False):
     def hide(m):
         s = m.group(0)
         return s if _ADDR.match(s) else f"{s[:6]}…{s[-4:]}" if not mine else "…скрыто…"
-    return re.sub(r"[A-Za-z0-9+/=_-]{32,}" if mine else r"(?<![A-Za-z0-9])(?:0x)?[0-9a-fA-F]{64}(?![A-Za-z0-9])", hide, t)[:4000]
+    return re.sub(r"[A-Za-z0-9+/=_-]{20,}" if mine else r"(?<![A-Za-z0-9])(?:0x)?[0-9a-fA-F]{64}(?![A-Za-z0-9])", hide, t)[:4000]
 
 
 def _kb(markup):
@@ -69,6 +69,45 @@ def load():
             log.extend(json.loads(line) for line in f)
     except Exception:
         pass
+
+
+OLD = os.path.join(DIR.split(":")[0], "history.jsonl") if DIR else None
+
+
+async def backfill(ub, username, days=14, limit=5000):
+    """Один раз: прошлая переписка с этим ботом (и только с ним) через юзербот — в history.jsonl, с той же очисткой от ключей.
+    Видно последнее состояние сообщений: прежние экраны и нажатия Telegram не хранит."""
+    if not OLD or os.path.exists(OLD):
+        return
+    for _ in range(60):
+        if ub.ready:
+            break
+        await asyncio.sleep(10)
+    else:
+        return
+    rows, offset, since = [], 0, time.time() - days * 86400
+    try:
+        while len(rows) < limit:
+            msgs = await ub.client.get_messages(username, limit=100, offset_id=offset)
+            for m in msgs:
+                ts = m.date.timestamp() if m.date else 0
+                if ts < since:
+                    msgs = []
+                    break
+                rows.append({"t": round(ts), "who": "ты" if m.out else "bot", "id": m.id, "text": clean(m.message or "[файл]", mine=bool(m.out)),
+                             "kb": [[b.text for b in row] for row in m.buttons] if m.buttons else None,
+                             "edited": round(m.edit_date.timestamp()) if getattr(m, "edit_date", None) else None})
+            if not msgs:
+                break
+            offset = msgs[-1].id
+            await asyncio.sleep(1)  # не злить Telegram
+        fd = os.open(OLD + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.writelines(json.dumps({k: v for k, v in x.items() if v is not None}, ensure_ascii=False) + "\n" for x in reversed(rows))
+        os.replace(OLD + ".tmp", OLD)
+        print(f"[чат] прошлая переписка: {len(rows)} сообщений за {days} дн.", flush=True)
+    except Exception as e:
+        print(f"[чат] прошлую переписку не прочитал: {type(e).__name__} {str(e)[:150]}", flush=True)
 
 
 async def on_message(handler, event, data):
