@@ -371,10 +371,13 @@ async def scr_auto(arg=""):
 
 async def scr_money(arg=""):
     text = A._money_text().split("\n\nИзменить:")[0]
+    if A.exchanges.BYBIT["key"]:
+        text += f"\n\nВ адресной книге Bybit должен быть адрес бота для Arbitrum One:\n{A._evm_addr_text()}"
     gate, by = bool(A.arb.get("gate_sweep")), bool(A.arb.get("by_sweep", True))
     return text, _kb(
         [_b(f"Gate: от {A.arb.get('gate_sweep_min', 700):g}$", "p:ask:m_gate"), _b("Gate: " + ("✅" if gate else "⏸"), "p:do:mgate")],
         [_b(f"Bybit: от {A.arb.get('by_sweep_min', 10):g}$", "p:ask:m_bybit"), _b("Bybit: " + ("✅" if by else "⏸"), "p:do:mbybit")],
+        [_b(f"Bybit через Arbitrum: от {float(A.arb.get('by_arb_min', 300) or 0):g}$", "p:ask:m_byarb")],
         [_b(f"Держать на HTX: {float(A.arb.get('topup_usd') or 0):g}$", "p:ask:m_htx")],
         [_b("🔑 Ключи бирж", "p:do:keys"), _b("👛 Кошельки", "p:do:wallet")],
         [_b("🖥 Сервер", "p:do:server"), _b("🔄", "p:money"), HOME])
@@ -610,9 +613,10 @@ ASKS = {
     "channel": "📢 Напиши канал, например <code>@mychannel</code> (бот должен быть там админом)",
     "m_gate": "💸 С какой суммы выводить USDT с Gate? Сейчас от {cur}$. Напиши число от 10",
     "m_bybit": "💸 С какой суммы выводить USDT с Bybit? Сейчас от {cur}$. Напиши число от 10",
+    "m_byarb": "💸 Если Aptos на Bybit закрыт, с какой суммы выводить через Arbitrum? Сейчас от {cur}$. Напиши число от 10, 0 — не выводить",
     "m_htx": "💸 Сколько USDT держать на HTX? Сейчас {cur}$. Напиши число, 0 — не пополнять",
 }
-_MONEY = {"m_gate": "gate_sweep_min", "m_bybit": "by_sweep_min", "m_htx": "topup_usd"}
+_MONEY = {"m_gate": "gate_sweep_min", "m_bybit": "by_sweep_min", "m_byarb": "by_arb_min", "m_htx": "topup_usd"}
 
 
 async def ask(message, key, arg=""):
@@ -711,6 +715,8 @@ async def on_number(message: types.Message):
         pending.pop(message.chat.id, None)
         if key == "m_htx":
             A.arb["topup_usd"] = min(v, 1e6)
+        elif key == "m_byarb":
+            A.arb["by_arb_min"] = max(min(v, 1e6), float(A.GATE_SWEEP_FLOOR)) if v > 0 else 0.0
         elif v <= 0:
             A.arb["gate_sweep" if key == "m_gate" else "by_sweep"] = False
         else:

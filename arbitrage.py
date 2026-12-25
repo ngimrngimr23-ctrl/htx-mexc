@@ -250,6 +250,7 @@ arb = {
     # Выводим весь остаток, когда накопилось от by_sweep_min. /arb_money bybit 50 | off
     "by_sweep": True,
     "by_sweep_min": 10.0,
+    "by_arb_min": 300.0,    # Aptos на Bybit закрыт — выводим в Arbitrum на кошелёк бота, но от такой суммы: комиссия там больше
     # Автоарбитраж всего рынка (/arb_auto): монету из сигнала сканера HTX→Gate бот берёт сам,
     # если она халяль, контракт на HTX и Gate совпал, сеть поддерживается и рынок (@SpreaderApp)
     # подтверждает цену. auto_net_pct — мин. ЧИСТЫЙ спред (после торговых комиссий и вывода).
@@ -8480,7 +8481,7 @@ async def finish_deal(d, recheck=False):
         log = arb.setdefault("by_sells", [])
         log.append({"t": time.time(), "c": d["coin"], "q": str(sold), "usd": str(proceeds)})
         del log[:-1000]
-        out_note += ("\n💵 USDT от продажи на Bybit — выведу сам через Aptos (/arb_money)." if arb.get("by_sweep", True)
+        out_note += ("\n💵 USDT от продажи на Bybit — выведу сам (/money)." if arb.get("by_sweep", True)
                      else "\n💵 USDT от продажи лежат на Bybit — на HTX их переводишь сам.")
     bought = sum(D(b.get("bought", b["qty"])) for b in d["batches"] if b["ok"])
     hist = arb.setdefault("history", [])
@@ -12118,24 +12119,52 @@ def _by_say(text):
     by_sweep_status.update(t=time.time(), text=text)
 
 
-async def by_aptos_chain():
-    """Сеть Aptos у USDT на Bybit: код, комиссия, минимум. Закрыт вывод или контракт не наш — ошибка."""
+async def by_usdt_chain(title):
+    """Сеть USDT на Bybit («Aptos» / «Arbitrum»): код, комиссия, минимум. Закрыт вывод или контракт не наш — ошибка."""
     rows = (await by_req("/v5/asset/coin/query-info", {"coin": "USDT"})).get("rows") or []
-    c = next((c for r in rows for c in r.get("chains") or []
-              if "APTOS" in f"{c.get('chain')} {c.get('chainType')}".upper() or str(c.get("chain")).upper() == "APT"), None)
+    names = lambda c: re.findall(r"[A-Z0-9]+", f"{c.get('chain')} {c.get('chainType')}".upper())
+    want = {"Aptos": {"APTOS", "APT"}, "Arbitrum": {"ARBI", "ARBITRUM"}}[title]
+    c = next((c for r in rows for c in r.get("chains") or [] if want & set(names(c)) and "NOVA" not in names(c)), None)
     if not c:
-        raise ExchangeError("на Bybit нет вывода USDT в сети Aptos")
+        raise ExchangeError(f"на Bybit нет вывода USDT в сети {title}")
     if str(c.get("chainWithdraw")) != "1" or c.get("withdrawFee") in (None, ""):
-        raise ExchangeError("Bybit закрыл вывод USDT в сети Aptos")
+        raise ExchangeError(f"Bybit закрыл вывод USDT в сети {title}")
     ca = str(c.get("contractAddress") or "").lower()
-    if ca and ca != APTOS_USDT:
-        raise ExchangeError(f"на Bybit другой контракт USDT в Aptos ({ca[:14]}…) — не вывожу")
+    if ca and ca != (APTOS_USDT if title == "Aptos" else ARB_USDT.lower()):
+        raise ExchangeError(f"на Bybit другой контракт USDT в {title} ({ca[:14]}…) — не вывожу")
     return {"chain": c["chain"], "fee": D(c["withdrawFee"]), "pct": D(c.get("withdrawPercentageFee") or 0),
             "min": D(c.get("withdrawMin") or 0)}
 
 
+async def by_aptos_way():
+    """Aptos: сеть Bybit и адрес бота. Деньги не должны застрять на кошельке: нужен APT на газ и открытый депозит HTX."""
+    ch = await by_usdt_chain("Aptos")
+    if await aptos_apt_balance() < APTOS_MAX_GAS * 150:
+        raise ExchangeError(f"на кошельке бота в Aptos мало APT на газ (нужно от {fmt(D(APTOS_MAX_GAS * 150) / D(10) ** 8)}) — "
+                            f"USDT застряли бы там")
+    await htx_usdt_deposit_address("apt", APTOS_USDT)
+    address = aptos_keys()[2]
+    if not re.fullmatch(r"0x[0-9a-f]{64}", address):
+        raise ExchangeError("адрес кошелька бота в Aptos неправильный — не вывожу")
+    return ch, address
+
+
+async def by_arb_way():
+    """Arbitrum: сеть Bybit и адрес бота — с теми же проверками (ETH на газ, депозит HTX открыт)."""
+    ch = await by_usdt_chain("Arbitrum")
+    net = await _evm_net_by_chain_id(42161, "Arbitrum One")
+    address = evm_account(net).address
+    if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+        raise ExchangeError("адрес кошелька бота в Arbitrum неправильный — не вывожу")
+    if await evm_balance(net, None) <= 0:
+        raise ExchangeError("на кошельке бота в Arbitrum нет ETH на газ — USDT застряли бы там")
+    await htx_usdt_deposit_address(net, ARB_USDT)
+    return ch, address
+
+
 async def by_sweep_step():
-    """USDT с Bybit → кошелёк бота в Aptos: весь остаток, когда накопилось от порога. Дальше — пополнение HTX."""
+    """USDT с Bybit → кошелёк бота: весь остаток, когда накопилось от порога. Сеть — Aptos, а пока она закрыта — Arbitrum
+    (от by_arb_min). Дальше — пополнение HTX."""
     if not exchanges.BYBIT["key"] or not arb.get("by_sweep", True) or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
         return
     w = arb.get("by_sweep_wd")
@@ -12165,19 +12194,24 @@ async def by_sweep_step():
     if amount < max(D(str(arb.get("by_sweep_min") or 0)), D(GATE_SWEEP_FLOOR)):
         _by_say(f"можно вывести {fmt(amount)} USDT — до порога ещё не накопилось")
         return
-    ch = await by_aptos_chain()
+    title = "Aptos"
+    try:
+        ch, address = await by_aptos_way()
+    except ExchangeError as e:
+        if _is_net_error(e):
+            raise
+        need = D(str(arb.get("by_arb_min") or 0))
+        if need <= 0:
+            raise
+        if amount < need:
+            _by_say(f"на Bybit {fmt(amount)} USDT. {_err(e)}. В сети Arbitrum вывожу от {fmt(need)}$ — коплю")
+            return
+        title = "Arbitrum"
+        ch, address = await by_arb_way()
     fee = ch["fee"] + amount * ch["pct"]
     if amount < ch["min"] or fee > amount * D("0.02"):
         _by_say(f"{fmt(amount)} USDT: минимум Bybit {fmt(ch['min'])}, комиссия {fmt(fee)} — коплю")
         return
-    # Деньги не должны застрять на кошельке в Aptos: нужен APT на газ и открытый депозит HTX в этой сети.
-    if await aptos_apt_balance() < APTOS_MAX_GAS * 150:
-        raise ExchangeError(f"на кошельке бота в Aptos мало APT на газ (нужно от {fmt(D(APTOS_MAX_GAS * 150) / D(10) ** 8)}) — "
-                            f"USDT застряли бы там")
-    await htx_usdt_deposit_address("apt", APTOS_USDT)
-    address = aptos_keys()[2]
-    if not re.fullmatch(r"0x[0-9a-f]{64}", address):
-        raise ExchangeError("адрес кошелька бота в Aptos неправильный — не вывожу")
     with sending("вывод USDT с Bybit"):
         if uta > 0:  # вывод — со счёта Funding: только с него видно, что уходит ровно эта сумма
             await by_req("/v5/asset/transfer/inter-transfer", body={
@@ -12198,7 +12232,7 @@ async def by_sweep_step():
         arb["by_sweep_wd"] = {"id": str(r["id"]), "amount": str(amount), "t": time.time()}
         await save()
     _by_say(f"вывел {fmt(amount)} USDT")
-    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети Aptos на кошелёк бота <code>{address}</code> "
+    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети {title} на кошелёк бота <code>{address}</code> "
                  f"(комиссия {fmt(fee)} USDT). Дальше — на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
 
 
@@ -12213,11 +12247,20 @@ async def by_sweep_loop():
                 print(f"[arb] вывод с Bybit: {t[:200]}", flush=True)
                 hint = ""
                 if "/withdraw" in t or "ключ" in t:
-                    hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а адрес "
-                            f"{_aptos_addr_text()} (сеть Aptos) добавлен в адресную книгу вывода.")
+                    hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а в адресную "
+                            f"книгу вывода добавлены адреса бота: {_aptos_addr_text()} (сеть Aptos) и {_evm_addr_text()} (сеть Arbitrum One).")
                 await note_once("by_sweep_err" + re.sub(r"\d{6,}|:", "#", t)[:80], f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
                                                 f"Выключить: /arb_money bybit off", every=6 * 3600)
         await asyncio.sleep(60)
+
+
+def _evm_addr_text():
+    """Адрес бота в Arbitrum (у сети может быть свой ключ)."""
+    try:
+        net = next((n for n, x in arb.get("networks", {}).items() if x.get("chain_id") == 42161), "eth")
+        return f"<code>{evm_account(net).address}</code>"
+    except Exception:
+        return "?"
 
 
 def _money_text():
@@ -12233,14 +12276,16 @@ def _money_text():
             + (f"• <b>Gate</b>: вывожу, когда накопилось от <b>{arb.get('gate_sweep_min', 700):g}$</b> (Arbitrum)" if gate_on else
                "• <b>Gate</b>: вывод выключен" + ("" if RELAY["acct"] else " — нет ключа промежуточного кошелька (/arb_key relay)"))
             + (st(gate_sweep_status) if gate_on else "")
-            + (f"\n• <b>Bybit</b>: вывожу всё, когда накопилось от <b>{arb.get('by_sweep_min', 10):g}$</b> (Aptos)" if by_on else
+            + (f"\n• <b>Bybit</b>: вывожу всё, когда накопилось от <b>{arb.get('by_sweep_min', 10):g}$</b> в Aptos"
+               + (f", а пока он закрыт — в Arbitrum от <b>{arb.get('by_arb_min', 300):g}$</b>" if arb.get("by_arb_min", 300) else "") if by_on else
                "\n• <b>Bybit</b>: вывод выключен" + ("" if exchanges.BYBIT["key"] else " — нет ключа (/arb_key bybit)"))
             + (st(by_sweep_status) if by_on else "")
             + (f"\n• <b>HTX</b>: держу <b>{fmt(level)}$</b> — перевожу с кошелька бота ровно столько, сколько не хватает"
                if level > 0 else "\n• <b>HTX</b>: пополнение выключено") + (st(topup_status) if level > 0 else "")
             + "\n\nИзменить:\n<code>/arb_money gate 700</code> · <code>/arb_money bybit 50</code> · <code>/arb_money htx 1000</code>\n"
               "Выключить: <code>/arb_money bybit off</code> (так же gate, htx)"
-            + f"\n\nBybit → Aptos: в адресную книгу вывода Bybit добавь адрес бота (сеть Aptos)\n<code>{apt}</code>")
+            + f"\n\nBybit → Aptos: в адресную книгу вывода Bybit добавь адрес бота (сеть Aptos)\n<code>{apt}</code>"
+            + f"\nBybit → Arbitrum: туда же адрес (сеть Arbitrum One)\n{_evm_addr_text()}")
 
 
 @router.message(Command("arb_money"))
