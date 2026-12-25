@@ -112,6 +112,8 @@ async def on_request(make_request, bot, method):
 def setup(dp, bot):
     if PATH:
         load()
+        add({"t": round(time.time(), 1), "who": "bot", "do": "запуск", "text": ""})
+        flush()
         dp.message.outer_middleware(on_message)
         dp.callback_query.outer_middleware(on_callback)
         bot.session.middleware(on_request)
