@@ -245,6 +245,56 @@ async def scr_home(arg=""):
 PAGE = 30
 
 
+@A.by_deal
+async def _deal_bid(d):
+    return (await A.gate_depth(A.gsym(d["coin"])))[0][0][0]
+
+
+async def _held():
+    """Купленное и ещё не проданное: [(монета, где, шт., закупка $, уже выручено $, цена закупки, цена покупателя сейчас или None)]."""
+    rows = []
+    for c, d in A.deals.items():
+        q = A._dd(d, "unw_qty") + sum((D(b["amount"]) for b in d["batches"]), D(0)) - A._dd(d, "sold_qty")
+        cost = A._dd(d, "unw_cost") + sum((D(b["cost"]) for b in d["batches"]), D(0))
+        if q > 0 and cost >= 1:
+            stage = A.deal_stage(d)
+            rows.append((c, stage.replace("Gate", "Bybit") if d.get("venue") == "bybit" else stage, q, cost, A._dd(d, "proceeds"), cost / (q + A._dd(d, "sold_qty")), _deal_bid(d)))
+    for c, v in A.arb.get("carry", {}).items():
+        if D(v["cost"]) >= 1:
+            rows.append((c, "копится на HTX" + (", продаю там" if c in A._csell() else ""), D(v["qty"]), D(v["cost"]), D(0), D(v["cost"]) / D(v["qty"]), A._venue_bid(c)))
+    for r in A.rescues:
+        q = D(r.get("qty") or 0) - D(r.get("sold") or 0)
+        if q > 0:
+            c = r.get("sell_coin") or r["coin"]
+            rows.append((c, "⚠️ аварийно продаю на HTX", q, q * D(r.get("breakeven") or 0), D(0), D(r.get("breakeven") or 0), A._venue_bid(c)))
+
+    async def price(coro):
+        try:
+            return await asyncio.wait_for(coro, 6)
+        except Exception:
+            return None
+    bids = await asyncio.gather(*[price(r[6]) for r in rows])
+    return [r[:6] + (b,) for r, b in zip(rows, bids)]
+
+
+async def held_text():
+    """«Висят сейчас»: по каждой монете — закупка, цена сейчас и сколько выйдет, если продать по ней."""
+    rows, lines, total, whole = await _held(), [], D(0), True
+    for c, where, q, cost, got, buy, bid in rows:
+        if bid is None:
+            whole = False
+            lines.append(f"• <b>{c}</b> на {float(cost):.2f}$: цену сейчас не узнал · {where}")
+            continue
+        pnl = q * bid * (1 - A.HTX_TRADE_FEE) + got - cost
+        total += pnl
+        lines.append(f"{'🟢' if pnl >= 0 else '🔴'} <b>{c}</b>: <b>{A._signed(pnl)}</b> ({float(pnl / cost * 100) if cost else 0:+.1f}%) · куплено на {float(cost):.2f}$\n"
+                     f"    {A.fmt(buy)} → сейчас {A.fmt(bid)} · {where}")
+    if not rows:
+        return "📌 <b>Висят сейчас</b>: ничего, всё продано"
+    return "📌 <b>Висят сейчас</b>\n" + "\n".join(lines) + (
+        f"\nВсего: <b>{A._signed(total)}</b>" + ("" if whole else " (без тех, где не узнал цену)") if len(rows) > 1 else "")
+
+
 async def scr_coins(arg=""):
     coins = sorted(A.arb["coins"])
     page = min(int(arg) if arg.isdigit() else 0, max(0, (len(coins) - 1) // PAGE))
@@ -258,6 +308,7 @@ async def scr_coins(arg=""):
         nav.append(_b("▶️", f"p:coins:{page + 1}"))
     text = (f"🪙 <b>Монеты: {len(coins)}</b>\nНажми на монету или просто напиши её название. Число — от какого спреда покупаю.\n"
             "🔄 идёт сделка · 🛑 не покупаю · 📦 копится на HTX · 🌍 взята с рынка")
+    text += "\n\n" + await held_text()
     if sp:
         text += "\n\nСпред сейчас: " + ", ".join(f"{c} {float(x):+.1f}%" for x, c in _spreads()[:8])
     return text, _kb(*_pairs([_b(f"{mark(c)}{c} {A.arb['coins'][c]['pct']:g}%", f"p:coin:{c}") for c in show], 3), nav,
