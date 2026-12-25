@@ -4666,7 +4666,7 @@ class _WhyNot(dict):
 
 
 why_not = _WhyNot()
-_INFO_KEYS = ("addr1", "carrymsg", "ambhold", "bxwd", "dealerr", "auth", "forceok", "forceerr", "resume")  # это не отказ по монете, а пояснение
+_INFO_KEYS = ("selllow", "addr1", "carrymsg", "ambhold", "bxwd", "dealerr", "auth", "forceok", "forceerr", "resume")  # это не отказ по монете, а пояснение
 
 
 def _html_to_text(t):
@@ -6224,6 +6224,8 @@ async def run_deal(d):
         await asyncio.sleep(arb["poll_sec"] if d["buying"] or d["sell"] else 3)
     if alarm["id"]:
         alarm_end(alarm["id"])
+    if not d.get("too_small"):
+        await _sell_tail(d)
     await finish_deal(d)
     deals.pop(d["coin"], None)
     await save()
@@ -8925,8 +8927,10 @@ async def sell_step(d, alarm):
                 b.get("fwd_at") or 0 for b in d["batches"]) > 3600:
             # Монеты дошли, но вся партия меньше минимального ордера: сделка висела бы вечно и не давала покупать монету
             # (EGLD на 1.6$ — с 18 по 24.12).
+            ok = await _sell_tail(d)
             await notify(f"ℹ️ <b>{coin}</b>: партия на {fmt(left * breakeven)}$ меньше минимального ордера биржи "
-                         f"({fmt(info['min_value'])}$) — продать её нельзя. {fmt(new)} шт. остаются на бирже продажи, сделку закрываю.")
+                         f"({fmt(info['min_value'])}$). " + (d["tail"] if ok else f"{fmt(new)} шт. остаются на бирже продажи.")
+                         + " Сделку закрываю.")
             d["sell_dust"] = d["too_small"] = True
     if not s and not has_more:
         if d["ladder_since"] is not None or d.get("sell_pause_until"):
@@ -8972,7 +8976,7 @@ async def sell_step(d, alarm):
                 lim = max(D(s["price"]) * (1 - D(str(arb["step_pct"])) / 100), floor)
                 nxt = [p for p in live if p >= lim]
                 if nxt and await replace(nxt[0], mode="bid", stage=1):
-                    await _sell_alarm(d, alarm, target, breakeven, floor)
+                    await _sell_alarm(d, alarm, breakeven, floor, bids[0][0] if bids else None)
                     return
             # Постояли на обеих ценах — снимаем и ждём, пока появятся покупатели.
             await _sell_cancel(d, sym)
@@ -8986,7 +8990,7 @@ async def sell_step(d, alarm):
             return
         d["sell_pause_until"] = None
         if await replace(live[0], mode="bid", stage=0):
-            await _sell_alarm(d, alarm, target, breakeven, floor)
+            await _sell_alarm(d, alarm, breakeven, floor, bids[0][0] if bids else None)
         return
 
     # 2б) Покупателей мало: лесенка от безубытка, −step_pct% каждые step_sec до пола,
@@ -9011,7 +9015,7 @@ async def sell_step(d, alarm):
     if s and D(s["price"]) == price and not has_more:
         return
     if await replace(price, mode="ladder"):
-        await _sell_alarm(d, alarm, target, breakeven, floor)
+        await _sell_alarm(d, alarm, breakeven, floor, bids[0][0] if bids else None)
 
 
 async def _sell_cancel(d, sym):
@@ -9031,19 +9035,52 @@ async def _sell_cancel(d, sym):
     d["sell"] = None
 
 
-async def _sell_alarm(d, alarm, target, breakeven, floor):
-    s = d["sell"]
-    price = D(s["price"])
-    how = ("по ордерам на покупку" + (" (следующий покупатель)" if s.get("stage") else "")
-           if s.get("mode") == "bid" else "лесенкой")
-    text = (f"<b>{d['coin']}</b>: не удалось продать на Gate с плановой выгодой (цель {fmt(target)}). "
-            f"Продаю {how}: лимитка {fmt(D(s['qty']))} шт. по {fmt(price)} "
-            f"({(price / breakeven - 1) * 100:+.2f}% к безубытку {fmt(breakeven)})"
-            + (" — это пол, ниже не опускаю." if price <= floor else "."))
-    if alarm["id"] is None:
-        alarm["id"] = alarm_start(text, deal=d)
+async def _sell_alarm(d, alarm, breakeven, floor, bid):
+    """Плановой выгоды сейчас нет. Пока продаём не дешевле закупки — молчим; дороже покупателей нет — одно сообщение."""
+    if bid is not None and bid >= breakeven:
+        return
+    price = D(d["sell"]["price"])
+    if bid is None or bid < floor:
+        text = (f"⚠️ <b>{d['coin']}</b>: цена на Gate упала ниже, чем я могу поставить. Покупают по {fmt(bid) if bid else '—'}, "
+                f"а дешевле {fmt(floor)} я не продаю (закупка {fmt(breakeven)}). Мой ордер стоит по {fmt(price)} и ждёт покупателя.")
     else:
-        alarm_update(alarm["id"], text)
+        text = (f"⚠️ <b>{d['coin']}</b>: цена на Gate упала ниже закупки. Продаю по {fmt(price)} "
+                f"({(price / breakeven - 1) * 100:+.2f}% к закупке {fmt(breakeven)}), дешевле {fmt(floor)} не опускаю.")
+    await note_once(f"selllow:{d['id']}{'x' if bid is None or bid < floor else ''}", text, every=6 * 3600)
+
+
+TAIL_OVER = D("1.15")   # остаток меньше минимального ордера биржи: лимитку ставим не дороже покупателя больше чем на 15%
+
+
+async def _sell_tail(d):
+    """Сделка кончается, а на бирже продажи остались её монеты (меньше минимального ордера по рынку): ставим их лимиткой
+    чуть дороже — так сумма дотягивает до минимума (CORE 25.12: 2.71$ при минимуме 3$). True — ордер стоит."""
+    if d.get("sell_manual") or d.get("manual_sold") or d.get("sell") or d.get("sell_try") or halted() or d.get("gate_baseline") is None:
+        return False
+    try:
+        coin, sym = d["coin"], gsym(d["coin"])
+        info = await gate_symbol(sym)
+        qty = round_down(await gate_free(coin) - D(d["gate_baseline"]), info["step"])
+        be = deal_breakeven(d)
+        if qty <= 0 or qty < info["min_qty"] or not be or qty * be < D("0.3"):
+            return False
+        bids, _ = await gate_depth(sym)
+        if not bids:
+            return False
+        price = max(bids[0][0], round_up(be, info["tick"]))
+        if qty * price < info["min_value"]:
+            price = round_up(info["min_value"] / qty, info["tick"])
+        if price > bids[0][0] * TAIL_OVER:
+            return False
+        oid = await gate_place(sym, "sell", "gtc", qty, price, cid="tail" + uuid.uuid4().hex[:16])
+    except Exception as e:
+        print(f"[arb] {d['coin']}: остаток не выставил: {_err(e)[:120]}", flush=True)
+        return False
+    tails = arb.setdefault("tails", [])
+    tails.append({"t": time.time(), "c": coin, "v": d.get("venue") or "gate", "id": oid})
+    del tails[:-30]
+    d["tail"] = f"Остаток {fmt(qty)} шт. выставил лимиткой по {fmt(price)}: по рынку он меньше минимального ордера биржи."
+    return True
 
 
 UNSETTLED_CHECK_SEC = 300       # сделки без найденных продаж: как часто перепроверять историю Gate
@@ -9144,6 +9181,7 @@ async def finish_deal(d, recheck=False):
         f"Выведено с {buy_ex_title(d)} (после комиссий): {fmt(d['qty'])} шт., дошло до Gate: {fmt(d['forwarded'])} шт.\n"
         f"Продано на Gate: {fmt(d['sold_qty'])} шт. за {fmt(proceeds)}$ (по {_px(proceeds, sold)})\n{gas_line}"
         f"Итог: <b>{pnl:+.2f}$</b> ({(pnl / cost * 100 if cost else 0):+.2f}%)" + out_note
+        + (f"\n🏷 {d['tail']}" if d.get("tail") else "")
         + ("\n<i>Итог найден при повторной проверке истории Gate.</i>" if recheck else ""))
     return True
 
@@ -10415,8 +10453,8 @@ async def usdt_capital():
         jobs.append(one("промежуточный", evm_usdt(42161, "Arbitrum One", ARB_USDT, RELAY["acct"])))
     if exchanges.BINGX["key"]:
         async def bx_usdt():
-            free, locked = await bx_balance("USDT")
-            return free + locked
+            (free, locked), fund = await asyncio.gather(bx_balance("USDT"), bxs_fund("USDT"))
+            return free + locked + fund
         jobs.append(one("BingX", bx_usdt()))
     if exchanges.BYBIT["key"]:
         async def by_usdt():
@@ -12523,6 +12561,13 @@ async def halt_all():
     frozen = [f"• <b>{c}</b> — {deal_stage(d)}" for c, d in sorted(deals.items())]
     frozen += [f"• <b>{r.get('sell_coin') or r['coin']}</b> — не вывелась, продавал на HTX" for r in rescues]
     arb["halt"], arb["enabled"] = time.time(), False
+    for t in arb.pop("tails", []):  # лимитки на остатки закрытых сделок
+        if time.time() - t["t"] < 30 * 86400:
+            with in_venue(t["v"]):
+                try:
+                    await asyncio.wait_for(gate_cancel(gsym(t["c"]), t["id"]), 8)
+                except Exception as e:
+                    print(f"[arb] {t['c']}: лимитку остатка не снял: {_err(e)[:100]}", flush=True)
     for d in deals.values():
         if d.get("buying"):
             d["stop_req"] = True  # продолжим — докупать не будем, доведём купленное
@@ -12632,6 +12677,8 @@ TOPUP_NETS = [
 # Сети, где можно задать свой кошелёк командой /arb_key <имя> КЛЮЧ: имя → (chain id, как искать сеть).
 EVM_KEY_NETS = {"avax": (43114, "avax")}
 TOPUP_MIN = D(10)            # меньше не переводим
+TOPUP_SEND = D(100)          # и мелкими добавками не гоняем: ждём, пока не хватит хотя бы стольких (или половины порога)
+TOPUP_TELL_SEC = 3 * 3600    # о пополнениях — одним сообщением не чаще
 TOPUP_COOLDOWN = 2 * 60      # после перевода столько не переводим снова (деньги в пути)
 TOPUP_LATE_SEC = 15 * 60     # перевод не зачислился на HTX за столько — пишем в чат
 TOPUP_HOLD_AFTER_ERROR = 30 * 60  # перевод ушёл, а подтверждение не получили — столько не шлём снова
@@ -12799,7 +12846,9 @@ async def topup_step():
                    f"пока деньги идут")
         return
     need = need_level - have
-    if need < TOPUP_MIN:
+    if need < max(TOPUP_MIN, min(TOPUP_SEND, need_level / 2)):
+        if need > 0:
+            _topup_say(f"на HTX {fmt(have)} USDT — не хватает {fmt(need)}, переведу, когда наберётся {fmt(min(TOPUP_SEND, need_level / 2))}")
         return
     # Где на кошельке есть USDT: сначала сеть, где его больше.
     options = []
@@ -12880,8 +12929,13 @@ async def topup_step():
     arb.setdefault("topup_wait", []).append({"t": t_send, "amount": str(sent), "tx": str(tx), "title": title})
     await save()
     _topup_say(f"перевёл {fmt(sent)} USDT ({title})")
-    await notify(f"💵 На HTX {fmt(have)} USDT — меньше {fmt(need_level)}. Перевёл {fmt(sent)} USDT "
-                 f"с кошелька бота в сети {title} на депозит HTX ({chain}).\ntx: <code>{tx}</code>")
+    told = arb.setdefault("topup_told", {"t": 0, "n": 0, "usd": "0"})
+    told["n"], told["usd"] = told["n"] + 1, str(D(told["usd"]) + sent)
+    if time.time() - told["t"] >= TOPUP_TELL_SEC:
+        many = f" (с прошлого сообщения — {told['n']} переводов на {fmt(D(told['usd']))} USDT)" if told["n"] > 1 else ""
+        arb["topup_told"] = {"t": time.time(), "n": 0, "usd": "0"}
+        await save()
+        await notify(f"💵 Пополнил HTX: {fmt(sent)} USDT, сеть {title}{many}.\ntx: <code>{tx}</code>")
 
 
 GATE_SWEEP_FLOOR = 10       # меньше не выводим: комиссия вывода съест заметную долю

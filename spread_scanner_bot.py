@@ -1435,7 +1435,7 @@ def schedule_save():
 def _recent_alerts():
     """Недавние сигналы — чтобы после перезапуска (обновления) бот не слал их заново: пауза /cd продолжается."""
     now = time.time()
-    return {k: a for k, a in list(alert_memory.items()) if now - a["last_msg"] < max(settings["cooldown_min"] * 60, 3600)}
+    return {k: a for k, a in list(alert_memory.items()) if now - a["last_msg"] < max(settings["cooldown_min"] * 60, REPEAT_MAX_SEC)}
 
 
 seen_updates = collections.deque(maxlen=200)  # номера обработанных сообщений и нажатий Telegram
@@ -1762,6 +1762,30 @@ def _net_names(nets):
     return ", ".join(out[:5]) or "нет данных"
 
 
+REPEAT_GROW = 0.5         # сигнал по той же связке повторяем, если спред вырос хотя бы на столько…
+REPEAT_GONE_SEC = 1800    # …или пропадал на полчаса и появился снова…
+REPEAT_MAX_SEC = 3 * 3600  # …или прошло три часа
+
+
+def seen_already(prev, spread, now, cooldown):
+    """Об этом спреде уже писали, и ничего нового (TLOS 25.12: 45 одинаковых сигналов за 1 ч 45 мин.)."""
+    if not prev:
+        return False
+    if now - (prev.get("seen") or prev["last_msg"]) >= REPEAT_GONE_SEC:
+        prev["back"] = True  # спред пропадал и вернулся — это новый случай, пока о нём не написали
+    prev["seen"] = now
+    if now - prev["last_msg"] < cooldown:
+        return True
+    return not prev.get("back") and spread < prev["spread"] + REPEAT_GROW and now - prev["last_msg"] < REPEAT_MAX_SEC
+
+
+def _keep_auto(coin, venue="gate"):
+    """Спред держится, а сигнал не повторяем: монету, взятую с рынка, из списка не убираем."""
+    cfg = arbitrage.arb["coins"].get(coin)
+    if cfg and cfg.get("auto") and (cfg.get("sell_ex") or "gate") == venue:
+        cfg["auto_until"] = time.time() + arbitrage.AUTO_TTL
+
+
 def _bot_route(b, sl):
     """Связки с доп. биржами, которые бот отрабатывает сам."""
     return (b == "bingx" and sl in ("gate", "bybit")) or (b == "htx" and sl in ("bybit", "bingx"))
@@ -1838,7 +1862,10 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
             first = spread_track.setdefault(key, now)
             early = now - first < settings["spread_stable_sec"]
         prev = alert_memory.get(key)
-        if early or (prev and now - prev["last_msg"] < settings["cooldown_min"] * 60):
+        known = seen_already(prev, sp, now, settings["cooldown_min"] * 60)
+        if known and b == "htx":
+            _keep_auto(pair[:-4], sl)
+        if early or known:
             if not (_bot_route(b, sl) and quiet_auto(key, pair[:-4], sp, fees[b] + fees[sl], now, bingx=b == "bingx")):
                 continue
             quiet.add((pair, b, sl))  # без сообщения — только автоарбитражу
@@ -2439,7 +2466,10 @@ async def scanner_task():
                     htx_coin_status is None or route["state"] == "nomatch")
                 prev = alert_memory.get(pair)
                 cooldown = UNKNOWN_WITHDRAW_COOLDOWN if withdraw_unknown else settings["cooldown_min"] * 60
-                quiet = early or bool(prev and (now - prev["last_msg"]) < cooldown)
+                known = seen_already(prev, best_spread, now, cooldown)
+                if known and buy_ex == "HTX":
+                    _keep_auto(base_coin)
+                quiet = early or known
                 if quiet and not may_quiet:
                     continue
                 debug_stats["passed_cooldown"] += 1

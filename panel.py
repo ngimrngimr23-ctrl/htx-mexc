@@ -242,6 +242,7 @@ async def scr_home(arg=""):
     spam = [a for a in A.alarms.values() if not a["acked"]]
     return "\n".join(lines), _kb(
         [_b("🔕 Остановить спам", "arb_stop_spam")] if spam else [],
+        [_b("▶️ Продолжить всё", "p:mode:on") if A.halted() else _b("🛑 Остановить всё", "p:halt")],
         [_b(("✅ " if m == k else "") + t, f"p:mode:{k}") for k, t in (("on", "💸 Торговать"), ("test", "🧪 Тест"), ("off", "⏸ Выкл"))],
         [_b("🪙 Монеты", "p:coins"), _b("🌐 Сети", "p:nets")],
         [_b("💸 Деньги", "p:money"), _b("📡 Сигналы", "p:sig")],
@@ -1081,6 +1082,16 @@ async def on_button(callback: types.CallbackQuery):
         note = await set_mode(arg)
         await ok(note[:200])
         await show(callback.message, "home", edit=True)
+    elif name == "halt":
+        await ok()
+        if arg == "yes":
+            await callback.message.edit_text(await A.halt_all(), parse_mode="HTML", reply_markup=_kb([_b("▶️ Продолжить всё", "p:mode:on"), HOME]))
+        else:
+            now = f"Сейчас идут: {', '.join(sorted(A.deals))}." if A.deals else "Сделок сейчас нет."
+            await callback.message.edit_text(
+                f"🛑 <b>Остановить всё?</b>\n{now}\nНе буду покупать, выводить, пересылать и продавать, пока не нажмёшь «Продолжить».\n"
+                "Если нужно только не покупать новое — хватит «⏸ Выкл».", parse_mode="HTML",
+                reply_markup=_kb([_b("🛑 Да, остановить", "p:halt:yes"), _b("⬅️ Нет", "p:home")]))
     elif name == "full":
         await ok()
         await A.cmd_arb(Via(callback))
