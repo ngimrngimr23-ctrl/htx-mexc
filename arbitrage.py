@@ -3602,10 +3602,11 @@ async def htx_address_status(currency, chain, address, fee=None):
             return True, ("в адресной книге" if kind == "монета" else "общий адрес на сеть")
     except Exception as e:
         address_book_errors[currency.upper()] = str(e)[:200]
-    if arb.get("addr_ok", {}).get(key):
-        return True, "по нему уже проходил вывод через API"
+    # Отказ по самой монете важнее, чем удачные выводы других монет (CORE 25.12: по BNB/ETH адрес работал, а для CORE нет).
     if currency.upper() in arb.get("addr_bad", {}).get(key, []):
         return False, "HTX уже отклонял вывод на него как на временный"
+    if arb.get("addr_ok", {}).get(key):
+        return True, "по нему уже проходил вывод через API (если для этой сети адреса в книге HTX нет, HTX откажет — тогда скажу)"
     return None, "в книге через API не виден (общий адрес HTX не показывает) — проверкой станет первый вывод"
 
 
@@ -3614,7 +3615,9 @@ def remember_address(address, currency, ok):
     key = _addr_key(address)
     if ok:
         arb.setdefault("addr_ok", {})[key] = True
-        arb.setdefault("addr_bad", {}).pop(key, None)
+        bad = arb.setdefault("addr_bad", {}).get(key) or []
+        if currency.upper() in bad:
+            bad.remove(currency.upper())
     else:
         bad = arb.setdefault("addr_bad", {}).setdefault(key, [])
         if currency.upper() not in bad:
@@ -5032,7 +5035,7 @@ async def engine_loop():
                     if _gone.get(c, 0) > now:
                         why_not[c] = (now, "пары нет на бирже (делистинг) — не проверяю, загляну через 6 ч")
                 coins = [(c, cfg) for c, cfg in arb["coins"].items()
-                         if cfg.get("htx_symbol") and not coin_paused(c) and c not in deals and _gone.get(c, 0) <= now]
+                         if cfg.get("htx_symbol") and not coin_paused(c) and c not in deals and not _in_rescue(c, cfg) and _gone.get(c, 0) <= now]
                 opps = await asyncio.gather(*[check_opportunity(c, cfg) for c, cfg in coins],
                                             return_exceptions=True)
                 found = []
@@ -5128,9 +5131,10 @@ def _amb_orders():
 
 
 def _in_rescue(coin, cfg):
-    """Монету сейчас аварийно продаём на HTX — покупать её заявкой нельзя (выкупим свои же монеты)."""
+    """Монету сейчас аварийно продаём на HTX (или «Исправил» забирает её остаток на вывод) — покупать её нельзя: выкупим
+    свои же монеты, а новая сделка перехватит остаток."""
     hc = hcoin(coin, cfg)
-    return any(r.get("coin") == hc for r in rescues)
+    return coin in _fix_busy or any(r.get("coin") == hc for r in rescues)
 
 
 def _forced(cfg):
@@ -6062,8 +6066,8 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
             why = f"адрес бота для вывода с HTX не принят ({how})"
             await note_once(f"book:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но не покупаю — {why}.\n"
                                             f"{address_book_hint(res['htx_ticker'], res['htx_chain'], addr)}\n"
-                                            f"Проверить: /arb_htx {res['htx_ticker']} (раздел 4)",
-                            every=DAILY)
+                                            f"Добавишь — нажми «исправил», и снова буду покупать.",
+                            every=DAILY, kb=InlineKeyboardMarkup(inline_keyboard=[[_fix_btn(coin)]]))
             return False
     if not arb["dry_run"] and cfg.get("net") == "trx" and res.get("token"):
         # TRC20: купленное пересылать с кошелька на Gate — без TRX на комиссию монеты застрянут на кошельке.
@@ -6204,7 +6208,7 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                 await amb_release(need - free0)
         except Exception as e:
             print(f"[amb] {coin}: не освободил деньги из заявок: {_err(e)}", flush=True)
-    if coin in deals or coin_stopped(coin) or any(x.get("buying") and not is_bx(x) for x in deals.values()):
+    if coin in deals or coin_stopped(coin) or _in_rescue(coin, cfg) or any(x.get("buying") and not is_bx(x) for x in deals.values()):
         return False  # пока шли проверки, сделку начали кнопкой (или монету остановили) — второй покупки не надо
     d = new_deal(coin, cfg, res)
     deals[coin] = d  # место занято сразу: ниже есть ожидания
@@ -8813,6 +8817,8 @@ async def _bx_start(coin, pct, secs, auto, venue):
                        + f". USDT на BingX: {fmt(usdt)}. Реальные сделки: /arb on")
     if coin in deals:
         return False, f"⚡ <b>{coin}</b>: сделка по ней уже началась, пока я проверял сети."
+    if coin in _fix_busy:
+        return False, f"⚡ <b>{coin}</b>: сначала вывожу с HTX то, что уже куплено. Нажми ещё раз через минуту."
     cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto), "spike_ok": not auto}
     d = new_deal(coin, cfg, {"token": None})
     d.update(venue=venue, buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
@@ -9603,6 +9609,14 @@ async def _last_buys_unit(sym, qty):
 
 
 _fix_busy = set()
+FIX_IN_DEAL = "ничего нажимать не нужно"
+
+
+def _fix_in_deal(d):
+    """По монете уже идёт сделка: что будет с монетами, оставшимися на HTX."""
+    if not is_bx(d) and (d["buying"] or _dd(d, "unw_qty") > 0):
+        return f"их заберёт и выведет сделка, которая уже идёт, — {FIX_IN_DEAL}"
+    return "прошлая партия ещё едет или продаётся, эти монеты выведу после неё — нажми, когда та сделка закончится"
 
 
 async def wd_fixed(coin):
@@ -9611,7 +9625,7 @@ async def wd_fixed(coin):
     if not cfg:
         return "монеты нет в списке автоарбитража, добавь её снова"
     if coin in deals:
-        return "по монете уже идёт сделка"
+        return _fix_in_deal(deals[coin])
     if coin in _fix_busy:
         return "уже вывожу"
     _fix_busy.add(coin)
@@ -9645,15 +9659,15 @@ async def wd_fixed(coin):
             await asyncio.sleep(1)
         qty = min(free, D(rec["qty"])) if rec.get("qty") else free
         unit = D(rec.get("unit") or 0) or (await _last_buys_unit(sym, qty) if qty > 0 else None) or await _venue_bid(coin)
-        if qty * unit < 1:
-            arb.get("wd_failed", {}).pop(coin, None)
-            await save()
-            return "на HTX этих монет уже нет (проданы или выведены)"
-        if coin in deals:
-            return "по монете уже идёт сделка"
         for bad in arb.get("addr_bad", {}).values():
             if hc.upper() in bad:
                 bad.remove(hc.upper())
+        if qty * unit < 1:
+            arb.get("wd_failed", {}).pop(coin, None)
+            await save()
+            return "на HTX этих монет уже нет (проданы или выведены). Адрес считаю исправленным, покупать снова буду"
+        if coin in deals:
+            return _fix_in_deal(deals[coin])
         arb.get("paused", {}).pop(coin, None)
         arb.get("wd_failed", {}).pop(coin, None)
         _carry_put(coin, {"qty": str(qty), "cost": str(qty * unit), "ratio": None, "pct": cfg.get("pct"), "t": time.time()})
@@ -9686,7 +9700,9 @@ async def cb_wd_fixed(callback: types.CallbackQuery):
         return
     await callback.answer(f"✅ {coin}: снимаю продажу и вывожу снова")
     why = await wd_fixed(coin)
-    if why:
+    if why and FIX_IN_DEAL in why:
+        await notify(f"✅ <b>{coin}</b>: монеты, что остались на HTX: {html.escape(why)}.")
+    elif why:
         await notify(f"⚠️ <b>{coin}</b>: не вывел — {html.escape(why)}.",
                      kb=None if "уже" in why else InlineKeyboardMarkup(inline_keyboard=[[_fix_btn(coin)]]))
 
