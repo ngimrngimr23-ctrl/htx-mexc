@@ -960,12 +960,15 @@ def in_venue(v):
 
 
 def by_ready(coin, venue="bybit"):
-    """Депозит монеты с кошелька бота на Bybit / BingX уже зачислялся. На BingX хватает любой монеты той же сети:
-    путь (сеть, счёт, продажа) уже проверен, а контракт самой монеты сверяется перед покупкой."""
+    """Депозит монеты с кошелька бота на Bybit / BingX уже зачислялся. На BingX хватает любой монеты той же сети, на Bybit
+    для монет из сигналов HTX → Bybit — любой монеты вообще (как в pick_venue): путь уже проверен, а контракт самой
+    монеты сверяется перед покупкой."""
+    cfg = arb["coins"].get(coin.upper()) or (deals.get(coin.upper()) or {}).get("cfg") or {}
     if venue == "bingx":
-        ok, cfg = arb.get("bxs_ok") or {}, arb["coins"].get(coin.upper()) or (deals.get(coin.upper()) or {}).get("cfg") or {}
+        ok = arb.get("bxs_ok") or {}
         return coin.upper() in ok or bool(cfg.get("net") and cfg["net"] in ok.values())
-    return bool((arb.get("by_ok") or {}).get(coin.upper()))
+    ok = arb.get("by_ok") or {}
+    return bool(ok.get(coin.upper()) or (ok and cfg.get("sell_ex") == "bybit"))
 
 
 def venue_set(coin):
@@ -4365,7 +4368,8 @@ async def _candles(coin, sec, limit):
     """Свечи Gate по sec сек. (10 / 60 / 300): (шаг, свечи). Пары на Gate нет (монета только на Bybit) — свечи Bybit,
     короче минуты у неё нет. Свеча — (начало, закрытие, оборот $)."""
     sym = gsym(coin)
-    if (VENUE.get() or venue_of(coin)) == "bingx":
+    where = VENUE.get() or venue_of(coin)  # рывок ищем там, где будем продавать
+    if where == "bingx":
         sec = max(sec, 60)
         async with http().get(f"https://open-api.bingx.com/openApi/spot/v1/market/kline?symbol={coin.upper()}-USDT&interval={sec // 60}m"
                               f"&limit={limit}&timestamp={int(time.time() * 1000)}", timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -4374,6 +4378,8 @@ async def _candles(coin, sec, limit):
             raise ExchangeError(f"BingX: свечи {coin} — {str(data.get('msg') or 'пусто')[:100]}")
         return sec, sorted((int(x[0]) // 1000, float(x[4]), float(x[7])) for x in data["data"])
     try:
+        if where == "bybit":
+            raise ExchangeError("INVALID_CURRENCY")  # продаём на Bybit — свечи ниже
         rows = await gate_req("GET", "/spot/candlesticks", {"currency_pair": sym, "interval": f"{sec}s" if sec < 60 else f"{sec // 60}m",
                                                             "limit": limit}, signed=False)
         return sec, [(int(x[0]), float(x[2]), float(x[1])) for x in rows or []]
@@ -5818,19 +5824,20 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         await note_once(f"dep:{coin}", f"ℹ️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но на Gate закрыт депозит в этой сети — пропускаю.",
                         every=DAILY)
         return False
-    if VENUE.get() == "bingx" and not arb["dry_run"]:
+    if VENUE.get() in ("bybit", "bingx") and not arb["dry_run"]:
+        there = venue_title(VENUE.get())
         # Адрес и счёт проверяем до покупки: иначе монеты встали бы на кошельке бота.
         try:
             _a, memo = await gate_deposit_address(coin, res["gate_net"])
             await gate_free(coin)
             if memo and cfg["net"] not in MEMO_NETS:
-                raise ExchangeError(f"BingX требует memo, а в сети {NET_TITLES[cfg['net']]} бот его не передаёт")
+                raise ExchangeError(f"{there} требует memo, а в сети {NET_TITLES[cfg['net']]} бот его не передаёт")
             if (await gate_symbol(gsym(coin)))["status"] != "tradable":
-                raise ExchangeError("BingX не даёт продавать эту пару через API")
+                raise ExchangeError(f"{there} не даёт продавать эту пару через API")
         except Exception as e:
-            why_not[coin] = (time.time(), f"продажа на BingX не готова: {_err(e)[:150]}")
+            why_not[coin] = (time.time(), f"продажа на {there} не готова: {_err(e)[:150]}")
             if not _is_net_error(e):
-                await note_once(f"bxs:{coin}", f"⛔ <b>{coin}</b>: не покупаю для продажи на BingX — {html.escape(_err(e)[:250])}", every=DAILY)
+                await note_once(f"bxs:{coin}", f"⛔ <b>{coin}</b>: не покупаю для продажи на {there} — {html.escape(_err(e)[:250])}", every=DAILY)
             return False
     if not arb["dry_run"]:
         addr = wallet_address(cfg["net"])
@@ -10701,7 +10708,7 @@ def _venue_forget(coin):
 
 
 async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gate_bid, htx_ask, trade_fees, venue="gate"):
-    """Сигнал сканера HTX → Gate (или → BingX: venue) → брать ли монету в автоарбитраж всего рынка."""
+    """Сигнал сканера HTX → Gate (или → Bybit / BingX: venue) → брать ли монету в автоарбитраж всего рынка."""
     args = (coin, net, route_contract, halal_v, spread, net_spread, gate_bid, htx_ask, trade_fees, venue)
     if venue == "gate":
         return await _auto_offer(*args)  # монете может быть вручную задан Bybit — биржу выберет venue_of
@@ -10718,7 +10725,7 @@ async def _auto_offer(coin, net, route_contract, halal_v, spread, net_spread, ga
         if not cfg0.get("auto"):  # добавлена вручную — её настройки не трогаем
             return "" if venue == "gate" else (head + (
                 "монета уже в твоём списке" if venue_of(coin) == venue else
-                f"не беру — монета в твоём списке с продажей на {now_on}. Продавать на BingX: /arb_sell {coin} bingx"))
+                f"не беру — монета в твоём списке с продажей на {now_on}. Продавать на {venue_title(venue)}: /arb_sell {coin} {venue}"))
         if (cfg0.get("sell_ex") or "gate") != venue:
             return head + f"монета уже в работе с продажей на {now_on}"
         cfg0["auto_until"] = time.time() + AUTO_TTL
@@ -11037,8 +11044,8 @@ async def cb_go(callback: types.CallbackQuery):
 
 
 def _go_venue(data):
-    """Кнопки ⚡ HTX: «arbgo:МОНЕТА:СЕТЬ:ПРОЦЕНТ» — продажа на Gate, с «:bx» в конце — на BingX."""
-    return "bingx" if data.endswith(":bx") else "gate"
+    """Кнопки ⚡ HTX: «arbgo:МОНЕТА:СЕТЬ:ПРОЦЕНТ» — продажа на Gate, с «:bx» в конце — на BingX, с «:by» — на Bybit."""
+    return {"bx": "bingx", "by": "bybit"}.get(data.rsplit(":", 1)[-1], "gate")
 
 
 def _go_other_venue(coin, venue):
@@ -11046,8 +11053,8 @@ def _go_other_venue(coin, venue):
     добавится заново), по остальным — объясняем. '' — можно продолжать."""
     if coin in deals:
         now = deals[coin].get("venue") or "gate"
-        if venue == "bingx" and now != venue:
-            return f"⚡ {coin}: по ней идёт сделка с продажей на {venue_title(now)} — сделку с BingX начну, когда та закончится."
+        if venue != "gate" and now != venue:
+            return f"⚡ {coin}: по ней идёт сделка с продажей на {venue_title(now)} — сделку с продажей на {venue_title(venue)} начну, когда та закончится."
         return ""
     if coin not in arb["coins"] or venue_of(coin) == venue or (venue == "gate" and not arb["coins"][coin].get("sell_ex")):
         return ""

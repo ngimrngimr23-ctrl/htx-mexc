@@ -1752,7 +1752,7 @@ def quiet_auto(key, coin, spread, fees_pct, now, bingx=False):
 
 def _bot_route(b, sl):
     """Связки с доп. биржами, которые бот отрабатывает сам."""
-    return (b == "bingx" and sl in ("gate", "bybit")) or (b == "htx" and sl == "bingx")
+    return (b == "bingx" and sl in ("gate", "bybit")) or (b == "htx" and sl in ("bybit", "bingx"))
 
 
 def _quiet_mark(key, now):
@@ -2021,9 +2021,9 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
                 return await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl)
             g = data["gate"].get(pair)
             if g and g["bid"] >= qs["bid"] and sq.find_route_any(nets(b, coin), nets("gate", coin))["state"] == "open":
-                return "🤖 Автоарбитраж: на BingX не везу — на Gate цена не хуже, такие сделки беру через Gate"
+                return f"🤖 Автоарбитраж: на {names[sl]} не везу — на Gate цена не хуже, такие сделки беру через Gate"
             return await arbitrage.auto_offer(coin, htx_net, route["contract"], halal_v, sp, net, qs["bid"], qb["ask"],
-                                              trade_fees, venue="bingx")
+                                              trade_fees, venue=sl)
 
         rb = route.get("best") or {}
         htx_net = arbitrage.net_from_names(*((rb.get("buy") or {}).get("names") or []), *((rb.get("sell") or {}).get("names") or [])) \
@@ -2106,10 +2106,11 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         text = "\n".join(lines)
         rows_kb = []
         if b == "htx" and own and htx_net and route["state"] == "open":
+            to = ":by" if sl == "bybit" else ":bx"
             rows_kb.append([InlineKeyboardButton(text=f"⚡ Отработать сейчас (от {thr:g}% чистыми)",
-                                                 callback_data=f"arbgo:{coin}:{htx_net}:{round(thr + trade_fees, 2):g}:bx"),
+                                                 callback_data=f"arbgo:{coin}:{htx_net}:{round(thr + trade_fees, 2):g}{to}"),
                             InlineKeyboardButton(text="⚡ Свой % (20 мин)",
-                                                 callback_data=f"arbgox:{coin}:{htx_net}:{round(trade_fees, 4):g}:bx")])
+                                                 callback_data=f"arbgox:{coin}:{htx_net}:{round(trade_fees, 4):g}{to}")])
         if b == "bingx" and own and route["state"] == "open":
             # Сделка ботом: покупка на BingX, вывод сразу на Gate, продажа на Gate (как «⚡» у HTX→Gate).
             go_pct, by = round(thr + trade_fees, 2), ":by" if sl == "bybit" else ""
