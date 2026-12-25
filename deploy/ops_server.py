@@ -4,11 +4,13 @@
 пускают ли биржи IP сервера. Только чтение — ничего на сервере не меняет. Слушает 127.0.0.1:8088.
   GET /ops/status[?bot=<имя>]           версия кода, бот запущен ли, IP, память, диск (другой бот — /opt/<имя>)
   GET /ops/logs?lines=500&since=...     журнал (unit=htx-bot | htx-update | htx-ops | caddy | <имя>-bot | <имя>-update)
+  GET /ops/chat                         последние сообщения чата с ботом и нажатия (без ключей, chatlog.py)
   GET /ops/check                        доступ к API бирж и Telegram с этого сервера
 Заголовок: Authorization: Bearer <токен из /etc/htx-ops/token>.
 """
 import hmac
 import json
+import os
 import re
 import subprocess
 import time
@@ -18,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
 APP = "/opt/htx-mexc"
+CHAT = "/var/lib/htx-bot/chat.jsonl"
 TOKEN = open("/etc/htx-ops/token").read().strip()
 UNITS = {"htx-bot", "htx-update", "htx-ops", "caddy"}
 # Другие боты на этом сервере: службы <имя>-bot и <имя>-update (их ставят свои скрипты установки).
@@ -107,6 +110,12 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r"^[a-z0-9][a-z0-9_-]{0,40}$", name):
                 return self._send(400, {"error": "bot"})
             return self._send(200, status(name))
+        if path == "/ops/chat":
+            try:  # папку может менять пользователь bot: по ссылкам не ходим
+                with os.fdopen(os.open(CHAT, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+                    return self._send(200, f.read(4_000_000), "text/plain")
+            except OSError as e:
+                return self._send(404, {"error": type(e).__name__})
         if path == "/ops/check":
             return self._send(200, {name: fetch(url) for name, url in CHECKS.items()})
         if path == "/ops/logs":

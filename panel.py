@@ -236,9 +236,9 @@ async def scr_home(arg=""):
     return "\n".join(lines), _kb(
         [_b("🔕 Остановить спам", "arb_stop_spam")] if spam else [],
         [_b(("✅ " if m == k else "") + t, f"p:mode:{k}") for k, t in (("on", "💸 Торговать"), ("test", "🧪 Тест"), ("off", "⏸ Выкл"))],
-        [_b("🪙 Монеты", "p:coins"), _b("💸 Деньги", "p:money")],
-        [_b("📡 Сигналы", "p:sig"), _b("📈 Прибыль", "p:stats")],
-        [_b("⚙️ Настройки", "p:set"), _b("📖 Справка", "help:menu")],
+        [_b("🪙 Монеты", "p:coins"), _b("🌐 Сети", "p:nets")],
+        [_b("💸 Деньги", "p:money"), _b("📡 Сигналы", "p:sig")],
+        [_b("📈 Прибыль", "p:stats"), _b("⚙️ Настройки", "p:set"), _b("📖 Справка", "help:menu")],
         [_b("🔄 Обновить", "p:home"), _b("📋 Подробно", "p:full")])
 
 
@@ -408,7 +408,7 @@ async def scr_set(arg=""):
 
 async def scr_extra(arg=""):
     return "🔧 <b>Дополнительно</b>\n" + _lines(("spam",)), _kb(
-        *_buttons(("spam",)), [_b("🌐 Свои сети", "p:do:net"), _b("🔑 Ключи бирж", "p:do:keys")],
+        *_buttons(("spam",)), [_b("🌐 Сети", "p:nets"), _b("🔑 Ключи бирж", "p:do:keys")],
         [_b("🔧 Воронка сканера", "p:do:debug"), _b("📊 Состояние", "p:do:status")], [_b("⬅️ Настройки", "p:set"), HOME])
 
 
@@ -430,7 +430,140 @@ async def scr_stats(arg=""):
                                  [_b("📦 Данные за 7 дней", "p:do:data7"), _b("📦 За 20 дней", "p:do:data20")], [HOME])
 
 
-SCREENS = {"home": scr_home, "coins": scr_coins, "coin": scr_coin, "auto": scr_auto, "money": scr_money, "sig": scr_sig,
+# ---------- сети ----------
+
+# Здесь ходит только своя монета сети, и комиссия берётся из неё самой: отдельный газ не нужен.
+SELF_PAID = {"waves", "egld", "xec", "ultima", "atom", "band", "verona"}
+GAS_MIN = {"sol": 2_100_000, "sui": 10_000_000}
+DECIMALS = {"sui": 9, "sol": 9, "trx": 6}
+_gas_seen = {}  # сеть → (когда, хватает ли (None — не узнали), сколько)
+
+
+async def _gas(net):
+    """(хватает ли газа на пересылку, сколько его) — None, если нода не ответила. Кэш 60 сек."""
+    hit = _gas_seen.get(net)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1], hit[2]
+
+    async def ask_node():
+        bal = await A.wallet_balance(net, None)
+        if net == "trx":
+            need = A.TRON_MIN_TRX
+        elif net in GAS_MIN:
+            need = GAS_MIN[net]
+        else:
+            need = int(await A.rpc(net, "eth_gasPrice", []), 16) * A.EVM_TOKEN_GAS
+        return bal >= max(need, 1), D(bal) / D(10) ** DECIMALS.get(net, 18)
+    try:
+        ok, have = await asyncio.wait_for(ask_node(), 7)
+    except Exception:
+        return None, None
+    _gas_seen[net] = (time.time(), ok, have)
+    return ok, have
+
+
+def _net_coins(net):
+    return sorted(c for c, cfg in A.arb["coins"].items() if cfg.get("net") == net)
+
+
+async def _net_line(net):
+    """(значок, строка о газе)"""
+    if net in SELF_PAID:
+        return "✅", "газ не нужен, комиссия берётся из самой монеты"
+    ok, have = await _gas(net)
+    coin = A.NATIVE_COIN[net]
+    if ok is None:
+        return "❔", "нода не ответила, сколько газа — не знаю"
+    return ("✅", f"газ есть: {fmt(have)} {coin}") if ok else ("⛔", f"нет {coin} на газ")
+
+
+async def scr_nets(arg=""):
+    nets = sorted(A.NET_TITLES, key=lambda n: (not _net_coins(n), n in A.BUILTIN_NETS, A.NET_TITLES[n]))
+    info = await asyncio.gather(*[_net_line(n) for n in nets])
+    lines = ["🌐 <b>Сети</b>", "Через них бот пересылает монеты с HTX на Gate. Нажми на сеть: там адрес для пополнения и её монеты.", ""]
+    for n, (mark, text) in zip(nets, info):
+        coins = _net_coins(n)
+        if coins or (mark != "✅" and n not in A.BUILTIN_NETS):
+            lines.append(f"{mark} <b>{html.escape(A.NET_TITLES[n])}</b>: {html.escape(text)}" + (f" · {', '.join(coins[:8])}" if coins else " · монет нет"))
+    return "\n".join(lines), _kb([_b("➕ Добавить сеть", "p:newnet")],
+                                 *_pairs([_b(f"{m} {A.NET_TITLES[n]}", f"p:net:{n}") for n, (m, _) in zip(nets, info)]),
+                                 [_b("🔄 Обновить", "p:nets"), HOME])
+
+
+async def scr_net(arg=""):
+    if arg not in A.NET_TITLES:
+        return await scr_nets()
+    title, own, coins = html.escape(A.NET_TITLES[arg]), arg in A.arb.get("networks", {}), _net_coins(arg)
+    mark, text = await _net_line(arg)
+    lines = [f"🌐 <b>{title}</b>", f"{mark} {html.escape(text)}"]
+    try:
+        addr = A.wallet_address(arg)
+        if arg not in SELF_PAID:
+            lines.append(f"\nПополнить газ: отправь {A.NATIVE_COIN[arg]} в сети <b>{title}</b> на адрес\n<code>{addr}</code>")
+        else:
+            lines.append(f"\nКошелёк бота: <code>{addr}</code>")
+    except Exception as e:
+        lines.append(f"\n⚠️ Кошелёк: {html.escape(str(e)[:150])}")
+    lines.append(f"\nТвои монеты в ней: {', '.join(coins) or 'пока нет'}")
+    drop = [_b("🗑 Убрать сеть", f"p:sure:netdel:{arg}")] if own and not coins and arg not in A.PRESET_NETS else []
+    return "\n".join(lines), _kb([_b("➕ Монету в этой сети", f"p:netcoin:{arg}")], *_pairs([_b(c, f"p:coin:{c}") for c in coins[:30]], 4),
+                                 drop, [_b("🔄 Обновить", f"p:net:{arg}"), _b("⬅️ Сети", "p:nets")])
+
+
+async def ask_net(message, key, arg=""):
+    """Вопрос прямо на этом же экране, с кнопкой «Отмена»."""
+    for other in (A.pending_add, A.pending_go, S.menu_pending):
+        other.pop(message.chat.id, None)
+    pending[message.chat.id] = {"key": key, "arg": arg, "ts": time.time()}
+    text = ("➕ <b>Новая сеть</b>\nНапиши её название, например <code>Manta</code> или <code>Linea</code>. Остальное найду сам: ноды, номер сети и "
+            "монету для газа.\nПодходят сети, похожие на Ethereum." if key == "newnet" else
+            f"➕ <b>Монета в сети {html.escape(A.NET_TITLES[arg])}</b>\nНапиши монету и процент, например <code>PEPE 1.5</code>")
+    kb = _kb([_b("⬅️ Отмена", "p:nets" if key == "newnet" else f"p:net:{arg}")])
+    try:
+        await message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    except Exception:
+        await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+def _have_net(chain):
+    cid = chain.get("chainId")
+    return next((n for n, x in A.arb.get("networks", {}).items() if x.get("chain_id") == cid and n in A.NET_TITLES),
+                next((n for n, i in A.EVM_CHAIN_IDS.items() if i == cid and n in A.NET_TITLES), None))
+
+
+async def add_net(message, query, chain_id=None):
+    """Найти сеть по названию и добавить; подходит несколько — выбор кнопками."""
+    name = A.parse_net(re.sub(r"[^A-Za-z0-9_]", "", query))
+    if name:
+        await show(message, "net", name, note="ℹ️ Эта сеть уже есть.\n\n")
+        return
+    try:
+        chain, similar = await A.find_evm_chain(query if chain_id is None else None, chain_id)
+    except Exception:
+        await message.answer("❌ Список сетей сейчас не отвечает. Попробуй ещё раз через минуту.", reply_markup=_kb([_b("➕ Ещё раз", "p:newnet"), _b("⬅️ Сети", "p:nets")]))
+        return
+    if chain is None and similar:
+        await message.answer(f"Под «{html.escape(query)}» подходит несколько сетей. Какая нужна?", reply_markup=_kb(
+            *[[_b(f"{c.get('name')} · газ {(c.get('nativeCurrency') or {}).get('symbol')}"[:60], f"p:addnet:{c['chainId']}")] for c in similar[:8]],
+            [_b("⬅️ Отмена", "p:nets")]))
+        return
+    if chain is None:
+        await message.answer(f"❌ Не нашёл сеть «{html.escape(query)}» среди похожих на Ethereum. Проверь название: оно видно на бирже при выводе монеты.",
+                             reply_markup=_kb([_b("➕ Другое название", "p:newnet"), _b("⬅️ Сети", "p:nets")]))
+        return
+    if _have_net(chain):
+        await show(message, "net", _have_net(chain), note="ℹ️ Эта сеть уже есть.\n\n")
+        return
+    wait = await message.answer(f"⏳ Проверяю ноды сети {chain.get('name')}…")
+    try:
+        name, _, _ = await A.discover_network(query if chain_id is None else str(chain.get("name")))
+    except A.ExchangeError as e:
+        await message.answer(f"❌ {html.escape(str(e)[:400])}", reply_markup=_kb([_b("⬅️ Сети", "p:nets")]))
+        return
+    await show(wait, "net", name, edit=True, note="✅ Сеть добавлена.\n\n")
+
+
+SCREENS = {"nets": scr_nets, "net": scr_net, "home": scr_home, "coins": scr_coins, "coin": scr_coin, "auto": scr_auto, "money": scr_money, "sig": scr_sig,
            "sigmore": scr_sigmore, "bl": scr_bl, "halal": scr_halal, "set": scr_set, "extra": scr_extra, "stats": scr_stats}
 
 
@@ -493,6 +626,49 @@ NUM = r"^\s*\d[\d\s]*(?:[.,]\d+)?\s*[%$]?\s*$"
 
 def _num(text):
     return float(re.sub(r"[\s%$]", "", text).replace(",", "."))
+
+
+@router.message(F.text, lambda m: (pending.get(m.chat.id) or {}).get("key") in ("newnet", "netcoin") and not m.text.startswith("/")
+                and m.text not in S.MENU_KEYS)
+async def on_net_text(message: types.Message):
+    """Ответ на «Новая сеть» и «Монета в этой сети»."""
+    p = _waiting(message)
+    m = re.match(COIN_TEXT, message.text)
+    if not p or (p["key"] == "newnet" and m and m.group(2)):  # «MANTA 1.4 manta» — это монета, а не сеть
+        raise SkipHandler
+    if not await A._guard(message):
+        return
+    if p["key"] == "newnet":
+        q = message.text.strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._()-]{1,40}", q):
+            await message.answer("❌ Напиши название сети латиницей, например Linea", reply_markup=_kb([_b("⬅️ Отмена", "p:nets")]))
+            return
+        pending.pop(message.chat.id, None)
+        await add_net(message, q)
+        return
+    if not m or not m.group(2) or not 0 < float(m.group(2).replace(",", ".")) <= 100:
+        await message.answer("❌ Напиши монету и процент, например PEPE 1.5", reply_markup=_kb([_b("⬅️ Отмена", f"p:net:{p['arg']}")]))
+        return
+    pending.pop(message.chat.id, None)
+    await _run(A.cmd_add, message, f"{_coin(m.group(1))} {m.group(2).replace(',', '.')} {p['arg']}")
+
+
+@router.message(Command("arb_net"))
+async def cmd_nets(message: types.Message, command: CommandObject):
+    a = (command.args or "").split()
+    if not a:
+        if await A._guard(message):
+            await show(message, "nets")
+        return
+    # «/arb_net add manta 1.4 manta» — хотели добавить монету.
+    if a[0].lower() == "add" and len(a) in (3, 4) and re.fullmatch(r"\d+(?:[.,]\d+)?%?", a[2]):
+        await _run(A.cmd_add, message, " ".join([a[1], a[2].rstrip("%")] + a[3:]))
+        return
+    if a[0].lower() == "add" and len(a) >= 2 and not any(x.startswith("http") for x in a):
+        if await A._guard(message):
+            await add_net(message, " ".join(a[1:]))
+        return
+    raise SkipHandler
 
 
 @router.message(F.text.regexp(NUM))
@@ -674,6 +850,7 @@ async def cmd_screen(message: types.Message, command: CommandObject):
 # ---------- кнопки ----------
 
 SURE = {
+    "netdel": ("🗑 Убрать сеть <b>{c}</b>? Кошелёк и деньги в ней останутся, добавить снова можно в любой момент.", "🗑 Да, убрать"),
     "del": ("🗑 Убрать <b>{c}</b> из автоарбитража?", "🗑 Да, убрать"),
     "reset": ("🧹 Забыть сделку по <b>{c}</b>? Бот перестанет её вести, а монеты и ордера останутся как есть — дальше сам.", "🧹 Да, забыть"),
     "confirm": ("🔏 Подтвердить контракт <b>{c}</b> вручную? Делай это, только если сам сверил, что на HTX и Gate это одна монета.",
@@ -696,6 +873,9 @@ async def _carry_hint(coin):
 async def do(callback, what, coin):
     """Действие кнопки. Возвращает экран, который показать после него (или None)."""
     v = Via(callback)
+    if what == "netdel":
+        await _run(A.cmd_net, v, f"del {coin}")
+        return "nets", ""
     if what == "stop":
         await _run(A.cmd_arb_stop, v, coin)
     elif what == "resume":
@@ -738,7 +918,7 @@ async def do(callback, what, coin):
         return "sigmore", ""
     else:
         f, args = {"keys": (A.cmd_key, ""), "wallet": (A.cmd_wallet, None), "server": (A.cmd_server, ""), "ex": (S.ex_cmd, None),
-                   "debug": (S.debug_cmd, None), "status": (S.status_cmd, None), "net": (A.cmd_net, ""), "fullstats": (A.cmd_stats, None),
+                   "debug": (S.debug_cmd, None), "status": (S.status_cmd, None), "fullstats": (A.cmd_stats, None),
                    "data7": (dataexport.cmd_data, "7"), "data20": (dataexport.cmd_data, "20")}[what]
         await _run(f, v, args)
         return None
@@ -763,8 +943,16 @@ async def on_button(callback: types.CallbackQuery):
         except Exception:
             pass  # нажатие устарело — само действие важнее
     if name in SCREENS:
+        if (pending.get(callback.message.chat.id) or {}).get("key") in ("newnet", "netcoin"):
+            pending.pop(callback.message.chat.id)  # «Отмена»
         await ok()
         await show(callback.message, name, arg, edit=True)
+    elif name == "newnet" or (name == "netcoin" and arg in A.NET_TITLES):
+        await ok()
+        await ask_net(callback.message, name, arg)
+    elif name == "addnet" and arg.isdigit():
+        await ok("Добавляю")
+        await add_net(callback.message, "", int(arg))
     elif name == "mode" and arg in MODES:
         note = await set_mode(arg)
         await ok(note[:200])
@@ -793,7 +981,7 @@ async def on_button(callback: types.CallbackQuery):
         text, yes = SURE[arg]
         extra = await _carry_hint(rest[1]) if arg == "carry" else ""
         await callback.message.edit_text(text.format(c=rest[1], x=extra), parse_mode="HTML", reply_markup=_kb(
-            [_b(yes, f"p:do:{arg}:{rest[1]}"), _b("⬅️ Нет", f"p:coin:{rest[1]}")]))
+            [_b(yes, f"p:do:{arg}:{rest[1]}"), _b("⬅️ Нет", f"p:net:{rest[1]}" if arg == "netdel" else f"p:coin:{rest[1]}")]))
     elif name == "do":
         if arg != "carry":
             await ok()

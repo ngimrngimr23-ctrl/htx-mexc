@@ -10,6 +10,9 @@ EnvironmentFile=/opt/htx-mexc/.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/htx-mexc/venv/bin/python spread_scanner_bot.py
 Restart=always
+# Папка для записи чата с ботом (chatlog.py): /var/lib/htx-bot, доступ — только владельцу.
+StateDirectory=htx-bot
+StateDirectoryMode=0700
 RestartSec=5
 TimeoutStopSec=90
 

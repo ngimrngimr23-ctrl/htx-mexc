@@ -16,6 +16,7 @@ import time
 import os
 
 import arbitrage
+import chatlog
 import dataexport
 import datalog
 import exchanges
@@ -280,6 +281,8 @@ async def _only_admins_callbacks(handler, event, data):
     if arbitrage.ADMIN_IDS and event.from_user.id not in arbitrage.ADMIN_IDS:
         return None
     return await handler(event, data)
+
+chatlog.setup(dp, bot)  # после проверки доступа: чужие сообщения не пишем
 
 # Одна общая HTTP-сессия на всё время жизни бота вместо создания новой сессии
 # (= новый TCP+TLS handshake) на КАЖДЫЙ запрос. Инициализируется в main() —
@@ -2697,6 +2700,7 @@ async def main():
         if state_retry is not None:
             state_retry.cancel()
         try:
+            chatlog.flush()
             await arbitrage.quiet_stop()  # начатую пересылку / покупку — до конца
         except Exception as e:
             print(f"[arb] остановка: {type(e).__name__} {e}", flush=True)
