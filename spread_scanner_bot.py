@@ -1972,7 +1972,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
                     debug_stats["multi_median_blocked"] = debug_stats.get("multi_median_blocked", 0) + 1
                     row["out"] = "median"
                     continue
-                market_line = "📊 Рынок: " + html.escape(why_m.replace("к Gate", f"к {names[sl]}"))
+                market_line = "📊 Рынок: " + html.escape(why_m.replace("к Gate", f"к {names[sl]}").replace("на HTX и Gate", f"на {names[b]} и {names[sl]}"))
                 market_ok = True
             else:
                 market_line = f"📊 Рынок: не проверено ({html.escape(str(spr.get('note') or '')[:80])})"
@@ -2020,14 +2020,19 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
         ]
         bx_gate = b == "bingx" and sl == "gate"
         if not bx_gate:
-            lines.append("<i>Сигнал по доп. биржам — только для ручной сделки (автоарбитраж: HTX→Gate и BingX→Gate).</i>")
-        elif arbitrage.arb.get("auto_on") and route["state"] == "open":
+            lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Бот умеет HTX → Gate / Bybit и BingX → Gate.</i>")
+        elif route["state"] == "open":
             try:
-                auto_line = await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok)
+                auto_line = (await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable)
+                             if arbitrage.arb.get("auto_on") else
+                             "🤖 Сам не беру — «🌍 Весь рынок» выключен (/coin). Купить можно кнопкой ⚡ ниже")
             except Exception as e:  # сбой автоарбитража не должен терять сигналы прохода
                 print(f"[auto bingx] {coin}: {type(e).__name__} {e}", flush=True)
                 auto_line = f"🤖 Автоарбитраж BingX: не беру — ошибка проверки ({html.escape(type(e).__name__)})"
             lines.append(auto_line)
+            money = await arbitrage.bx_money(tradable)
+            if money:
+                lines.append(money)
             row["auto"] = re.sub(r"<[^>]+>", "", auto_line)[:300]
         if market_line:
             lines.append(market_line)

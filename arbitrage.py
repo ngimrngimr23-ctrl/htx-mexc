@@ -8214,7 +8214,27 @@ async def bx_key_rights():
     return "\n".join(out)
 
 
-async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok):
+_bx_usdt = {"t": 0.0, "v": None}
+
+
+async def bx_money(want=None):
+    """Для сигнала: сколько USDT свободно на BingX и хватит ли на want $. '' — не узнали."""
+    if not exchanges.BINGX["key"]:
+        return ""
+    try:
+        if time.time() - _bx_usdt["t"] > 60:
+            _bx_usdt.update(v=(await asyncio.wait_for(bx_balance("USDT"), 8))[0], t=time.time())
+    except Exception:
+        return ""
+    have = _bx_usdt["v"]
+    if have < 5:
+        return f"❗️ <b>На BingX нет денег</b>: свободно {float(have):.2f} USDT. Переведи туда USDT, иначе покупать не на что."
+    if want and have < D(str(want)) * D("0.9"):
+        return f"⚠️ На BingX свободно {float(have):.2f} USDT, а прокрутить можно ~{float(want):.0f}$ — куплю только часть."
+    return f"💰 На BingX свободно {float(have):.2f} USDT"
+
+
+async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok, want=None):
     """Сигнал BingX → Gate → автоарбитраж всего рынка (те же условия, что у HTX → Gate). Строка для сигнала."""
     head = "🤖 Автоарбитраж BingX: "
     if not arb.get("bx_on", True):
@@ -8241,6 +8261,10 @@ async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok):
     hit = _spike_now(coin.upper())
     if hit and D(str(net_spread)) < D(str(hit[0])):
         return head + "не беру — " + spike_text(coin.upper())
+    _bx_usdt["t"] = 0.0  # перед покупкой — свежий баланс
+    money = await bx_money(want)
+    if "нет денег" in money:
+        return head + "<b>хотел купить, но не на что</b>"  # сколько свободно — отдельной строкой рядом
     ok, text = await bx_start(coin, float(need) + float(trade_fees), 0, auto=True)
     return head + (("<b>взял в работу</b>, покупаю при чистом спреде ≥ %s%%" % fmt(need)) if ok
                    else "не беру — " + re.sub(r"<[^>]+>", "", text)[:200])
