@@ -284,7 +284,7 @@ async def scr_coin(arg=""):
     cfg, d = A.arb["coins"].get(coin), A.deals.get(coin)
     pair, venue = f"{coin}USDT", "Bybit" if (A.arb.get("sell_ex") or {}).get(coin) == "bybit" else "Gate"
     c = A.arb.get("carry", {}).get(coin)
-    rows, lines = [], []
+    rows, lines, htx_bids = [], [], None
     if cfg:
         lines.append(f"🪙 <b>{coin}</b> · покупаю от <b>{cfg['pct']:g}%</b> · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {venue}")
         if cfg.get("auto"):
@@ -292,6 +292,7 @@ async def scr_coin(arg=""):
         if cfg.get("htx_symbol"):
             try:
                 (gb, _), (hb, ha) = await _coin_books(coin, cfg)
+                htx_bids = hb
                 sp = (gb[0][0] / ha[0][0] - 1) * 100
                 lines.append(f"Спред сейчас: <b>{float(sp):+.2f}%</b> (HTX {fmt(ha[0][0])} → {venue} {fmt(gb[0][0])})")
             except Exception as e:
@@ -304,7 +305,7 @@ async def scr_coin(arg=""):
         lines.append(f"🔄 Сделка: {A.deal_stage(d)}, куплено на {float(A._dd(d, 'bought_cost') or A._dd(d, 'cost')):.2f}$")
     if c and D(c["cost"]) >= 1:
         lines.append(f"📦 Копится на HTX: {fmt(D(c['qty']))} шт., куплено на {float(D(c['cost'])):.2f}$"
-                     + (f"; продаю там по {fmt(D(A._csell()[coin]['price']))}" if coin in A._csell() else ""))
+                     + (f"; продаю там {'в ноль ' if A._csell_zero(coin) else ''}по {fmt(D(A._csell()[coin]['price']))}" if coin in A._csell() else ""))
     o = A._amb_orders().get(coin)
     if o:
         lines.append(f"🎣 Заявка на HTX: {fmt(D(o['qty']))} шт. по {fmt(D(o['price']))}")
@@ -326,9 +327,13 @@ async def scr_coin(arg=""):
         rows += [[_b("➕ В автоарбитраж", f"p:ask:addpct:{coin}")]]
     if cfg or d or c or stopped:
         rows += [[_b("▶️ Снова покупать", f"p:do:resume:{coin}") if stopped else _b("🛑 Не покупать", f"p:do:stop:{coin}")]
-                 + ([_b(f"🏦 Продавать на {'Gate' if venue == 'Bybit' else 'Bybit'}", f"p:do:venue:{coin}")] if cfg else [])]
+                 + ([_b(f"🏦 Продажа: {venue}", f"p:do:venue:{coin}")] if cfg else [])]
     if c and not d and cfg:
         rows += [[_b("🚚 Вывести накопленное и продать", f"p:sure:carry:{coin}")]]
+        if D(c["cost"]) >= 1:
+            now = A.carry_now(coin, htx_bids) if htx_bids else None
+            rows += [[_b("🏷 По цене Gate", f"p:do:gateprice:{coin}") if A._csell_zero(coin) else _b("0️⃣ Продать в ноль", f"p:do:zero:{coin}"),
+                      _b("💵 По текущей" + (": купят часть" if now and now[3] > D(c["qty"]) * D("0.05") else f": {A._signed(now[1])}" if now else ""), f"p:now:{coin}")]]
     rows += [[_b("🔊 Вернуть сигналы", f"p:do:unmute:{coin}") if _muted(coin) else _b("🔕 Заглушить на час", f"p:do:mute:{coin}"),
               _b("✅ Убрать из ЧС", f"p:do:bl:{coin}") if pair in S.blacklist else _b("🚫 В чёрный список", f"p:do:bl:{coin}")],
              [_b("🔎 Сети", f"p:do:nets:{coin}"), _b("🕌 Халяль", f"p:do:halal:{coin}")]
@@ -870,6 +875,27 @@ async def _carry_hint(coin):
         return ""
 
 
+async def ask_now(message, coin):
+    """«Продать по текущей»: сколько выйдет прямо сейчас — и только потом кнопка продажи."""
+    c, back = A.arb.get("carry", {}).get(coin), [_b("⬅️ Нет", f"p:coin:{coin}")]
+    try:
+        if not c or coin in A.deals:
+            raise A.ExchangeError("этой партии на HTX уже нет" if not c else "по монете идёт сделка, она заберёт накопленное")
+        hb, _ = await asyncio.wait_for(A.htx_depth(A.hsym(coin, A.arb["coins"].get(coin) or {})), 6)
+        got, pnl, last, rest = A.carry_now(coin, hb)
+        if not last:
+            raise A.ExchangeError("на HTX сейчас нет покупателей")
+    except Exception as e:
+        await message.edit_text(f"⚠️ <b>{coin}</b>: {html.escape(str(e)[:200] or 'HTX не ответила')}.", parse_mode="HTML", reply_markup=_kb(back))
+        return
+    text = (f"💵 Продать <b>{coin}</b> на HTX прямо сейчас?\nКуплено на {float(D(c['cost'])):.2f}$, получишь ~{float(got):.2f}$\n"
+            f"Итог: <b>{A._signed(pnl)}</b> ({float(pnl / D(c['cost']) * 100):+.1f}%)")
+    if rest > D(c["qty"]) * D("0.01"):
+        text += f"\nПокупателей не хватает: {fmt(rest)} шт. останутся копиться."
+    text += f"\nДешевле {fmt(last)} не продам."
+    await message.edit_text(text, parse_mode="HTML", reply_markup=_kb([_b(f"💵 Да, продать ({A._signed(pnl)})", f"p:do:now:{coin}:{last.normalize():f}")], back))
+
+
 async def do(callback, what, coin):
     """Действие кнопки. Возвращает экран, который показать после него (или None)."""
     v = Via(callback)
@@ -905,6 +931,12 @@ async def do(callback, what, coin):
     elif what == "del":
         await _run(A.cmd_del, v, coin)
         return "coins", ""
+    elif what in ("zero", "gateprice"):
+        await A.carry_mode(coin, what == "zero")
+    elif what == "now":
+        why = await A.carry_sell_now(coin, D(callback.data.split(":")[4]))
+        if why:
+            await callback.message.answer(f"⚠️ <b>{coin}</b>: {html.escape(why)}.", parse_mode="HTML")
     elif what == "carry":
         await A.cb_carry_withdraw(SimpleNamespace(from_user=callback.from_user, data=f"arbwd:{coin}", message=callback.message, answer=callback.answer))
         return None
@@ -982,11 +1014,14 @@ async def on_button(callback: types.CallbackQuery):
         extra = await _carry_hint(rest[1]) if arg == "carry" else ""
         await callback.message.edit_text(text.format(c=rest[1], x=extra), parse_mode="HTML", reply_markup=_kb(
             [_b(yes, f"p:do:{arg}:{rest[1]}"), _b("⬅️ Нет", f"p:net:{rest[1]}" if arg == "netdel" else f"p:coin:{rest[1]}")]))
+    elif name == "now":
+        await ok()
+        await ask_now(callback.message, arg)
     elif name == "do":
         if arg != "carry":
             await ok()
         after = await do(callback, arg, rest[1] if len(rest) > 1 else "")
         if after:
-            await show(callback.message, *after, edit=arg in ("mgate", "mbybit", "mute", "unmute"))
+            await show(callback.message, *after, edit=arg in ("mgate", "mbybit", "mute", "unmute", "zero", "gateprice"))
     else:
         await ok("Кнопка устарела — открой /arb")

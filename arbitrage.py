@@ -6746,6 +6746,9 @@ async def _csell_step(coin):
         # Не ниже закупки: комиссия HTX и с покупки (монетами), и с этой продажи.
         floor = round_up(unit / (1 - HTX_TRADE_FEE) ** 2, info["tick"])
         price = max(round_down(gbids[0][0], info["tick"]), floor)
+        if _csell_zero(coin):  # «Продать в ноль»: отбить закупку и комиссии HTX, лишь бы ушло
+            bid = _amb_orders().get(coin)
+            price = max(floor, D(bid["price"]) + info["tick"]) if bid else floor  # своей же заявке 🎣 не продаём
         free, _ = await htx_balance(hc)
         left = _csell_left(coin)
         want = clamp_qty(info, round_down(min(D(c["qty"]), free + left), info["step"]), price, side="sell")
@@ -6777,6 +6780,93 @@ async def _csell_step(coin):
         if sent.get("price") is not None:
             o["price"] = str(sent["price"])
         await save()
+
+
+def _csell_zero(coin):
+    return (arb.get("carry_notes", {}).get(coin) or {}).get("sell") == "zero"
+
+
+async def carry_mode(coin, zero):
+    """Кнопки «Продать в ноль» / «По цене Gate»: по какой цене стоять на HTX с этой партией."""
+    n = _csell_note(coin)
+    n.pop("nosell", None)
+    if zero:
+        n["sell"] = "zero"
+    else:
+        n.pop("sell", None)
+    _csell_fail.pop(coin, None)
+    await save()
+    if coin in _csell():
+        _csell()[coin]["placed"] = 0  # переставить сразу
+
+
+def carry_now(coin, hbids):
+    """Продажа накопленного покупателям HTX прямо сейчас: (получим $, итог $, цена последнего покупателя, сколько не купят)."""
+    c = arb["carry"][coin]
+    left, got, last = D(c["qty"]) * (1 - HTX_TRADE_FEE), D(0), None
+    for p, q in _without_my_bid(coin, hbids):
+        take = min(left, q)
+        if take <= 0:
+            break
+        got, left, last = got + take * p, left - take, p
+    total = D(c["qty"]) * (1 - HTX_TRADE_FEE)
+    got *= 1 - HTX_TRADE_FEE
+    return got, got - D(c["cost"]) * (total - left) / total, last, left
+
+
+async def carry_sell_now(coin, limit):
+    """«Продать по текущей»: накопленное — покупателям HTX не дешевле limit, остаток остаётся копиться. Возвращает, почему не вышло."""
+    cfg = arb["coins"].get(coin) or {}
+    if arb["dry_run"]:
+        return "включён тестовый режим"
+    if coin in _amb_orders():
+        await _amb_cancel(coin, "продажа накопленного по кнопке")
+        if coin in _amb_orders():
+            return "HTX ещё не сняла заявку 🎣, нажми через минуту"  # иначе продали бы сами себе
+    async with _csell_lock(coin):
+        if not await _csell_cancel(coin):
+            return "HTX ещё не сняла прежний ордер, нажми через минуту"
+        c = arb.get("carry", {}).get(coin)
+        if not c:
+            return None if (arb.get("carry_sold") or {}).get(coin) else "этой партии на HTX уже нет"
+        info = await htx_symbol(hsym(coin, cfg))
+        for _ in range(6):  # монеты из-под снятого ордера размораживаются не мгновенно
+            free, _x = await htx_balance(hcoin(coin, cfg))
+            if free >= D(c["qty"]) * D("0.99"):
+                break
+            await asyncio.sleep(1)
+        qty = clamp_qty(info, round_down(min(D(c["qty"]), free), info["step"]), limit, side="sell")
+        if qty <= 0 or qty < info["min_qty"] or qty * limit < info["min_value"]:
+            return f"партия меньше минимального ордера HTX ({fmt(info['min_value'])}$)"
+        if coin in deals or arb.get("carry", {}).get(coin) is not c or _stopping["on"]:
+            return "по монете началась сделка, она заберёт накопленное"
+        cid = "csn" + uuid.uuid4().hex[:20]
+        o = _csell()[coin] = {"id": None, "cid": cid, "price": str(limit), "qty": str(qty), "filled": "0", "cash": "0", "mine": True,
+                              "unit": str(D(c["cost"]) / D(c["qty"])), "placed": time.time()}
+        await save()
+        try:
+            o["id"] = await htx_place(hsym(coin, cfg), "sell-ioc", qty, limit, client_id=cid)
+        except ExchangeError as e:
+            if not _is_net_error(e):
+                _csell().pop(coin, None)
+                await save()
+                return f"HTX не приняла ордер: {_err(e)[:150]}"
+        except Exception:
+            pass  # ответ потерялся — найдём ордер по своему номеру ниже
+        for _ in range(8):
+            try:
+                if not await _csell_sync(coin):
+                    break
+            except Exception as e:
+                print(f"[arb] {coin}: продажа по текущей, жду итог: {_err(e)[:100]}", flush=True)
+            await asyncio.sleep(1)
+        await save()
+        if coin in _csell():
+            return "HTX не ответила, чем закончилась продажа. Уточню сам и напишу итог"
+        if D(o["filled"]) <= 0:
+            return "покупатели ушли, по этой цене никто не купил. Монеты на месте"
+    await _csell_report(coin, final=True)
+    return None
 
 
 _csell_fail = {}  # монета → когда HTX отказала в ордере: повтор не раньше чем через 5 мин.
