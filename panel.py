@@ -553,6 +553,8 @@ async def _net_line(net):
     coin = A.NATIVE_COIN[net]
     if ok is None:
         return "❔", "нода не ответила, сколько газа — не знаю"
+    if not ok and net not in A.BUILTIN_NETS and coin in A.NET_ALIASES[net] and all(c == coin for c in _net_coins(net)):
+        return "✅", f"для {coin} газ не нужен, для других монет этой сети понадобится {coin}"
     return ("✅", f"газ есть: {fmt(have)} {coin}") if ok else ("⛔", f"нет {coin} на газ")
 
 

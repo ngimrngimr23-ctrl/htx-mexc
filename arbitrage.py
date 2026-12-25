@@ -156,6 +156,9 @@ PRESET_NETS = {
     "manta": {"rpc": "https://pacific-rpc.manta.network/http",
               "rpcs": ["https://pacific-rpc.manta.network/http", "https://manta-pacific.drpc.org", "https://1rpc.io/manta"],
               "native": "ETH", "aliases": ["MANTA", "MANTAETH", "MANTAPACIFIC"], "chain_id": 169, "title": "Manta Pacific"},
+    "core": {"rpc": "https://rpc.coredao.org",
+             "rpcs": ["https://rpc.coredao.org", "https://rpcar.coredao.org", "https://core.drpc.org", "https://1116.rpc.thirdweb.com"],
+             "native": "CORE", "aliases": ["CORE", "COREDAO"], "chain_id": 1116, "title": "Core"},
 }
 
 
