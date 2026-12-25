@@ -1327,7 +1327,22 @@ async def gate_total(asset):
     return free + locked
 
 
-async def gate_trades(sym, since, until):
+async def gate_trades_live(until):
+    """Сделки текущей недели по всем парам Gate сразу: {пара: строки}. None — не вышло, тогда по каждой паре отдельно."""
+    out, t = {}, until - until % WEEK
+    try:
+        for page in range(1, 30):
+            rows = await _hist_req(gate_req, "GET", "/spot/my_trades", {"from": int(t), "to": int(until), "limit": 1000, "page": page}) or []
+            for r in rows:
+                out.setdefault(r["currency_pair"], []).append(r)
+            if len(rows) < 1000:
+                return out or None  # пусто — подозрительно: переспросим по парам
+    except Exception as e:
+        print(f"[arb] Gate не отдала сделки по всем парам сразу: {_err(e)[:120]}", flush=True)
+    return None
+
+
+async def gate_trades(sym, since, until, live=None):
     """Все свои исполнения по паре на Gate за [since, until] (сек.). Gate отдаёт историю окнами не длиннее
     30 дней и не больше 100 страниц — берём окнами по 7 дней; прошедшие окна — из памяти."""
     async def fetch(t, end):
@@ -1342,7 +1357,7 @@ async def gate_trades(sym, since, until):
         return out
     return await _windowed("gate", sym, since, until, fetch, _GATE_FIELDS,
                            lambda r: float(r.get("create_time_ms") or 0) / 1000 or float(r.get("create_time") or 0),
-                           lambda r: r.get("id"))
+                           lambda r: r.get("id"), live=live)
 
 
 @_bybit("by_sold_since")
@@ -4118,6 +4133,131 @@ async def _notify_worker():
                 break
 
 
+# ---------- одна сделка — одно сообщение ----------
+#
+# Шаги сделки (покупки, вывод, пересылка, продажа) не шлём отдельными сообщениями: у сделки одна карточка, она обновляется.
+# В конце карточка убирается, вместо неё приходит итог 🏁.
+
+CARD_EDIT_SEC = 4     # чаще одну карточку не правим
+CARD_PX_SEC = 60      # ничего не изменилось — раз в столько освежаем цену
+
+
+async def deal_note(d, text, kb=None):
+    """Шаг сделки: попадёт в её карточку. Не идущая сделка — обычное сообщение."""
+    if getattr(ctx, "bot", None) is None or deals.get(d["coin"]) is not d:
+        await notify(text, kb=kb)
+
+
+def deal_card(d):
+    """Карточка сделки: что сделано и что сейчас. '' — показывать ещё нечего."""
+    q, c = _dd(d, "bought_qty"), _dd(d, "bought_cost")
+    out = d.get("batches") or []
+    if q <= 0 and not out and _dd(d, "unw_qty") <= 0:
+        return ""
+    src, dst = buy_ex_title(d), "\u2060" + venue_title(d.get("venue"))
+    lines = [f"🔄 <b>{d['coin']}</b> · {src} → {dst}"]
+    if q > 0:
+        lines.append(f"🟢 Купил {fmt(q)} шт. на {fmt(c.quantize(D('0.01')))}$" + (", ещё покупаю" if d.get("buying") else ""))
+    else:
+        cost = _dd(d, "unw_cost") + sum((D(b["cost"]) for b in out), D(0))
+        lines.append(f"📦 Накопленное на {fmt(cost.quantize(D('0.01')))}$")
+    total = lambda rows: fmt(sum((D(b["amount"]) for b in rows), D(0)))
+    if _dd(d, "unw_qty") > 0 and not d.get("buying"):
+        lines.append(f"⏳ Ждёт вывода с {src}: {fmt(_dd(d, 'unw_qty'))} шт.")
+    going, wallet = [b for b in out if not b.get("ok")], [b for b in out if b.get("ok") and not b.get("fwd")]
+    if going:
+        lines.append(f"📤 Вывожу с {src}: {total(going)} шт.")
+    if wallet:
+        lines.append(f"✅ Ушло с {src}, жду на кошельке: {total(wallet)} шт.")
+    if _dd(d, "forwarded") > 0:
+        lines.append(f"🚚 Отправил на {dst}: {fmt(_dd(d, 'forwarded'))} шт."
+                     + (f"\n     tx: <code>{html.escape(d['card_tx'])}</code>" if d.get("card_tx") else ""))
+        if d.get("card_why"):
+            lines.append(f"🏦 Почему {dst}: {d['card_why']}")
+    if d.get("credit_at"):
+        lines.append(f"📥 {dst} зачислил")
+    if _dd(d, "sold_qty") > 0:
+        lines.append(f"💰 Продал {fmt(_dd(d, 'sold_qty'))} шт. на {fmt(_dd(d, 'proceeds').quantize(D('0.01')))}$")
+    if d.get("sell"):
+        lines.append(f"🏷 Стоит ордер: {fmt(D(d['sell']['qty']))} шт. по {fmt(D(d['sell']['price']))}")
+    if d.get("sell_manual"):
+        lines.append("✋ Продаёшь сам")
+    if halted():
+        lines.append("🛑 Остановлено, продолжить: /arb_on")
+    return "\n".join(lines)
+
+
+async def _card_step(d):
+    text, now = deal_card(d), time.time()
+    if not text or now - d.get("card_t", 0) < CARD_EDIT_SEC or now < _tg_flood["until"] or d.get("card_done"):
+        return
+    if text == d.get("card_key") and now - d.get("card_t", 0) < CARD_PX_SEC:
+        return
+    chat = ctx.chat_get() or next(iter(ADMIN_IDS), None)
+    if not chat:
+        return
+    x = _px_snap(f"<b>{d['coin']}</b>")
+    if x:
+        await _px_fresh(x)
+    kb = None if d.get("sell_manual") or _dd(d, "forwarded") <= 0 else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=f"✋ Не продавать на {venue_title(d.get('venue'))} — продам сам", callback_data=f"arbmanual:{d['id']}")]])
+    full, first = text + (_px_line(x) if x else ""), not d.get("card_id")
+    d["card_t"] = now
+    try:
+        if first:
+            m = await ctx.bot.send_message(chat, full, parse_mode="HTML", reply_markup=kb)
+            d["card_id"], d["card_chat"] = m.message_id, chat
+        else:
+            await ctx.bot.edit_message_text(full, chat_id=d["card_chat"], message_id=d["card_id"], parse_mode="HTML", reply_markup=kb)
+    except TelegramRetryAfter as e:
+        _tg_flood["until"] = time.time() + e.retry_after
+        return
+    except Exception as e:
+        t = str(e).lower()
+        if "not modified" not in t:
+            if "not found" in t or "can't be edited" in t:
+                d.pop("card_id", None)  # сообщение удалили — пришлём новое
+            else:
+                print(f"[arb] {d['coin']}: карточка сделки: {_err(e)[:120]}", flush=True)
+            return
+    changed, d["card_key"] = text != d.get("card_key"), text
+    if d.get("card_done"):  # пока отправляли, сделка закончилась
+        await _card_delete(d)
+    elif first or changed:
+        await save()
+
+
+async def _card_delete(d):
+    mid = d.pop("card_id", None)
+    if mid:
+        try:
+            await ctx.bot.delete_message(d["card_chat"], mid)
+        except Exception as e:
+            try:  # старше 48 ч Telegram удалять не даёт — тогда хотя бы не выглядит идущей
+                await ctx.bot.edit_message_text(f"☑️ <b>{d['coin']}</b>: сделка закончена, итог ниже.", chat_id=d["card_chat"],
+                                                message_id=mid, parse_mode="HTML")
+            except Exception:
+                pass
+            print(f"[arb] {d['coin']}: карточку не убрал: {_err(e)[:100]}", flush=True)
+
+
+async def card_close(d):
+    """Сделка закончилась: итог пришёл отдельным сообщением, карточка больше не нужна."""
+    d["card_done"] = True
+    if getattr(ctx, "bot", None) is not None:
+        await _card_delete(d)
+
+
+async def card_loop():
+    while True:
+        await asyncio.sleep(1.5)
+        for d in list(deals.values()):
+            try:
+                await _card_step(d)
+            except Exception as e:
+                print(f"[arb] карточка сделки: {type(e).__name__} {_err(e)[:120]}", flush=True)
+
+
 STOP_KB = InlineKeyboardMarkup(inline_keyboard=[[
     InlineKeyboardButton(text="🛑 Остановить спам", callback_data="arb_stop_spam")]])
 
@@ -4176,7 +4316,7 @@ store = {"loaded": False, "err": None}
 _saved = {}  # ключ Upstash → что в нём сейчас лежит (одно и то же не переписываем)
 # «Когда последний раз смотрели» меняется каждые несколько секунд; ради одного этого
 # в Upstash не пишем — после перезапуска проверка просто случится сразу.
-_VOLATILE = ("last_wallet_check", "last_gate_check")
+_VOLATILE = ("last_wallet_check", "last_gate_check", "card_t")
 
 
 _save_lock = {"loop": None, "lock": None}
@@ -6154,6 +6294,7 @@ async def run_deal(d):
             if alarm["id"]:
                 alarm_end(alarm["id"])
             deals.pop(d["coin"], None)
+            await card_close(d)
             await save()
             return
         if halted():
@@ -6227,6 +6368,7 @@ async def run_deal(d):
     if not d.get("too_small"):
         await _sell_tail(d)
     await finish_deal(d)
+    await card_close(d)
     deals.pop(d["coin"], None)
     await save()
 
@@ -6555,7 +6697,7 @@ async def buy_step(d):
                 d["buy_at"] = time.time()
                 if d["probe_left"] is not None:
                     d["probe_left"] = str(D(d["probe_left"]) - st["cash"])
-                await notify(f"🟢 <b>{coin}</b>: выкупил на HTX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
+                await deal_note(d, f"🟢 <b>{coin}</b>: выкупил на HTX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
                              f"(ср. {fmt(st['cash'] / st['filled'])})")
             # Сколько было в стаканах при этом проценте без ограничения деньгами — отсюда видно,
             # сколько недокупили из-за баланса HTX.
@@ -7537,7 +7679,7 @@ async def withdraw_batch(d):
     was = (f"куплено сейчас {fmt(unw_q - extra_q)} шт. + лежало на HTX {fmt(extra_q)} шт., всего на {fmt(unw_c)}$"
            if extra_q > 0 else f"куплено {fmt(unw_q)} шт. на {fmt(unw_c)}$")
     what = "вывожу накопленное с HTX" if d.pop("from_carry", None) else "вывожу всё с HTX"
-    await notify(f"📤 <b>{coin}</b>: {what} — {fmt(amount)} шт. ({was}; "
+    await deal_note(d, f"📤 <b>{coin}</b>: {what} — {fmt(amount)} шт. ({was}; "
                  f"комиссия вывода {fmt(res['htx_fee'])} шт.; безубыток {fmt(unw_c / amount)}) "
                  f"в сети {res['htx_chain']}; проверю через {arb['check_sec']} сек."
                  + (" Ордер на покупку продолжает стоять." if d["order"] else ""))
@@ -7591,7 +7733,7 @@ async def check_batches(d):
         _add(d, "qty", b["qty"])
         _add(d, "cost", b["cost"])
         d["probe_left"] = None  # первая партия дошла до вывода — проба пройдена
-        await notify(f"✅ <b>{coin}</b>: партия {fmt(amount)} шт. ушла с HTX (заморожено {fmt(frozen)}).")
+        await deal_note(d, f"✅ <b>{coin}</b>: партия {fmt(amount)} шт. ушла с HTX (заморожено {fmt(frozen)}).")
 
 
 # ---------- куда отправить с кошелька: Gate, Bybit или BingX ----------
@@ -7854,7 +7996,8 @@ async def transport_step(d):
     _dl_add("fill", lambda: {"c": coin, "ev": "fwd", "id": d["id"], "q": float(sent), "net": net,
                              "after": round(time.time() - waiting[0]["at"], 1)})
     why = d.pop("venue_why", "")
-    await notify(f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>" + (f"\n🏦 Почему {venue_title(d['venue'])}: {why}" if why else ""),
+    d["card_tx"], d["card_why"] = str(tx), why
+    await deal_note(d, f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>" + (f"\n🏦 Почему {venue_title(d['venue'])}: {why}" if why else ""),
                  kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                      text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
 
@@ -8363,7 +8506,7 @@ async def bx_buy_step(d):
                              "ha": float(asks[0][0]), "gb": float(gbids[0][0])})
     if st["filled"] > 0:
         d["idle_since"] = None
-        await notify(f"🟢 <b>{coin}</b>: выкупил на BingX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
+        await deal_note(d, f"🟢 <b>{coin}</b>: выкупил на BingX {fmt(st['filled'])} шт. на {fmt(st['cash'])}$ "
                      f"(ср. {fmt(st['cash'] / st['filled'])})")
     else:
         await _idle(d, "ордер на BingX исполняется на 0")
@@ -8532,7 +8675,7 @@ async def bx_withdraw_batch(d):
     await save()
     _dl_add("fill", lambda: {"c": coin, "ev": "wd", "ex": "bingx", "id": d["id"], "q": float(amount),
                              "usd": float(unw_c), "fee": float(fee), "chain": route["net"]})
-    await notify(f"📤 <b>{coin}</b>: вывожу с BingX сразу на Gate {fmt(amount)} шт. (куплено {fmt(unw_q)} шт. на "
+    await deal_note(d, f"📤 <b>{coin}</b>: вывожу с BingX сразу на Gate {fmt(amount)} шт. (куплено {fmt(unw_q)} шт. на "
                  f"{fmt(unw_c)}$; комиссия вывода {fmt(fee)} шт.; на Gate придёт ~{fmt(got)}, безубыток "
                  f"{fmt(unw_c / got)}) в сети {html.escape(route['net'])}"
                  + (f", memo <code>{html.escape(memo)}</code>" if memo else "") + ".")
@@ -8594,7 +8737,8 @@ async def bx_check_batches(d):
             _add(d, "forwarded", b["amount"])
             _dl_add("fill", lambda: {"c": coin, "ev": "wd_ok", "ex": "bingx", "id": d["id"], "q": float(D(b["amount"])),
                                      "after": round(b["ok_at"] - b["at"], 1)})
-            await notify(f"🚚 <b>{coin}</b>: вывод с BingX выполнен — {fmt(b['amount'])} шт. едут на Gate"
+            d["card_tx"] = str(rec.get("txId") or "")
+            await deal_note(d, f"🚚 <b>{coin}</b>: вывод с BingX выполнен — {fmt(b['amount'])} шт. едут на Gate"
                          + (f"\ntx: <code>{html.escape(str(rec['txId']))}</code>" if rec.get("txId") else ""),
                          kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                              text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
@@ -8911,7 +9055,7 @@ async def sell_step(d, alarm):
                                      "gd": [round(datalog.depth_usd(bids, bids[0][0], p_, "bid"), 2)
                                             for p_ in datalog.DEPTH_LEVELS]})
             if o["filled"] > 0:
-                await notify(f"💰 <b>{coin}</b>: продано на Gate {fmt(o['filled'])} шт. на {fmt(o['quote'])}$ "
+                await deal_note(d, f"💰 <b>{coin}</b>: продано на Gate {fmt(o['filled'])} шт. на {fmt(o['quote'])}$ "
                              f"(≥ {fmt(price)}, цель +{cfg['pct']}%).")
 
     s = d["sell"]
@@ -10028,7 +10172,7 @@ async def _hist_cache_save():
 
 # ---------- загрузка истории ----------
 
-async def htx_trades(symbol, since, until):
+async def htx_trades(symbol, since, until, idle=False):
     """Все исполнения по паре на HTX за [since, until] (сек.). HTX отдаёт окнами по 48 ч."""
     out, seen = [], set()
     # Окна выравниваем по сетке 48 ч — тогда прошедшие окна одинаковые от запуска к запуску
@@ -10044,6 +10188,8 @@ async def htx_trades(symbol, since, until):
             cached = None  # сохранено старым способом, мог обрезаться на 500 — перекачиваем
         if cached is not None:
             rows_all = cached
+        elif idle and end > until:
+            rows_all = []  # по монете за последние 48 ч сделок не было — текущее окно пустое, запрос не нужен
         else:
             rows_all = await _htx_window(symbol, t, end)
             if end < time.time() - 600:  # окно закончилось — больше не изменится
@@ -10078,7 +10224,7 @@ _GATE_FIELDS = ("id", "create_time", "create_time_ms", "side", "amount", "price"
 _MEXC_FIELDS = ("id", "orderId", "time", "qty", "quoteQty", "commission", "commissionAsset", "isBuyer")
 
 
-async def _windowed(prefix, sym, since, until, fetch, fields, ts, uid):
+async def _windowed(prefix, sym, since, until, fetch, fields, ts, uid, live=None):
     """История по паре окнами по 7 дней на общей сетке: прошедшие окна одинаковые от запуска к запуску,
     поэтому закончившиеся запоминаем (как у HTX) и повторно не качаем. fetch(t, end) — одно окно;
     ts(r) — время строки в сек., uid(r) — ключ для отсева повторов."""
@@ -10089,6 +10235,8 @@ async def _windowed(prefix, sym, since, until, fetch, fields, ts, uid):
         key = f"{prefix}|{sym}|{int(t)}|{int(end)}"
         _hist_progress["done"] += 1
         rows = _hist_cache.get(key)
+        if rows is None and live is not None and end > until:
+            rows = live.get(sym, [])  # текущую неделю уже получили одним запросом по всем парам
         if rows is None:
             rows = await fetch(t, end)
             if end < time.time() - 600:  # окно закончилось — больше не изменится
@@ -10249,6 +10397,7 @@ async def htx_recent_assets():
     now = time.time()
     rows = await htx_req("GET", "/v1/order/history", {"start-time": int((now - 48 * 3600 + 60) * 1000),
                                                       "end-time": int(now * 1000), "size": 1000}) or []
+    _hist_progress["recent_cut"] = len(rows) >= 1000  # список неполный — по нему не судим, кто не торговался
     out = set()
     for r in rows:
         sym = str(r.get("symbol", "")).lower()
@@ -10548,13 +10697,105 @@ async def coins_capital(htx_bal, gate_bal, bx_bal=None):
     return sum(places.values(), D(0)), list(places.items()), sorted(items, key=lambda x: -x[2]), errs
 
 
+# ---------- полный отчёт: считается сам раз в час, показывается сразу ----------
+
+STATS_EVERY = 3600
+_stats = {"t": 0.0, "msgs": [], "loaded": False, "lock": None}
+
+
+async def _stats_load():
+    """Последний готовый отчёт (переживает перезапуск)."""
+    if _stats["loaded"] or not ctx.redis:
+        return
+    try:
+        raw = await ctx.redis("GET", "arb:stats")
+    except Exception:
+        return
+    _stats["loaded"] = True
+    if raw and not _stats["t"]:
+        try:
+            got = json.loads(raw)
+            _stats.update(t=float(got["t"]), msgs=list(got["msgs"]))
+        except Exception:
+            pass
+
+
+async def stats_refresh(say=None):
+    """Пересчитать отчёт. Уже считается — дождаться и взять тот же."""
+    asked = time.time()
+    _stats["lock"] = _stats["lock"] or asyncio.Lock()
+    async with _stats["lock"]:
+        if _stats["t"] < asked or not _stats["msgs"]:
+            msgs = await build_stats(say)
+            _stats.update(t=time.time(), msgs=msgs)
+            if ctx.redis:
+                try:
+                    await ctx.redis("SET", "arb:stats", json.dumps({"t": _stats["t"], "msgs": msgs}, ensure_ascii=False))
+                except Exception as e:
+                    print(f"[arb] отчёт не сохранился: {_err(e)[:100]}", flush=True)
+    return _stats["msgs"]
+
+
+async def stats_loop():
+    await asyncio.sleep(120)  # после запуска — сначала сделки
+    while True:
+        try:
+            await _stats_load()
+            busy = any(d.get("buying") for d in deals.values())  # лимит запросов у бирж общий с торговлей
+            age = time.time() - _stats["t"]
+            if store["loaded"] and age >= STATS_EVERY and (not busy or age >= STATS_EVERY * 1.5):
+                t = time.time()
+                await stats_refresh()
+                print(f"[arb] отчёт пересчитан за {time.time() - t:.0f} с", flush=True)
+        except Exception as e:
+            print(f"[arb] отчёт раз в час: {type(e).__name__} {_err(e)[:150]}", flush=True)
+            await asyncio.sleep(600)
+        await asyncio.sleep(60)
+
+
 @router.message(Command("arb_stats"))
 async def cmd_stats(message: types.Message):
-    """Сделки и прибыль за сутки / неделю / месяц по истории бирж — по всем монетам."""
+    """Полный отчёт: готовый — сразу; ещё не считался — посчитать сейчас."""
     if not await _guard(message):
         return
-    wait = await message.answer("⏳ Собираю историю сделок, депозитов и выводов HTX и Gate по всем монетам… "
-                                "Первый раз — несколько минут (биржи ограничивают частоту запросов), дальше быстрее.")
+    await _stats_load()
+    if _stats["msgs"]:
+        await _stats_show(message)
+    else:
+        await cmd_stats_now(message)
+
+
+async def _stats_show(message):
+    msk = datetime.datetime.fromtimestamp(_stats["t"], datetime.timezone(datetime.timedelta(hours=3)))
+    msgs = list(_stats["msgs"])
+    msgs[0] = f"🕐 Посчитан в {msk:%H:%M} ({_ago(_stats['t'])} назад), обновляется раз в час\n" + msgs[0]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Посчитать заново", callback_data="p:do:statsnow")],
+                                               [InlineKeyboardButton(text="📦 Данные и выгрузка", callback_data="p:stats"),
+                                                InlineKeyboardButton(text="🏠 Главная", callback_data="p:home")]])
+    for i, m in enumerate(msgs):
+        await message.answer(m, parse_mode="HTML", reply_markup=kb if i == len(msgs) - 1 else None)
+
+
+async def cmd_stats_now(message):
+    if not await _guard(message):
+        return
+    wait = await message.answer("⏳ Собираю историю по всем монетам… Обычно меньше минуты, первый раз — несколько минут.")
+
+    async def say(text):
+        try:
+            await wait.edit_text(text)
+        except Exception:
+            pass
+    await stats_refresh(say)
+    try:
+        await wait.delete()
+    except Exception:
+        pass
+    await _stats_show(message)
+
+
+async def build_stats(say=None):
+    """Сделки и прибыль за сутки / неделю / месяц по истории бирж — по всем монетам. Возвращает сообщения отчёта."""
     # Сначала — сверка идущих сделок с историей Gate: монеты, проданные вручную (или выведенные)
     # мимо бота, закрывают сделку, чтобы она не висела «в пути» и не держала монету.
     settled, settle_err = [], []
@@ -10656,6 +10897,11 @@ async def cmd_stats(message: types.Message):
         + (int((now - (since_all - since_all % WEEK)) // WEEK) + 1) * (2 if old_mexc else 1)
     _hist_progress.update(done=0, total=len(assets) * per)
 
+    gate_live = await gate_trades_live(now)
+    # Кто торговался на HTX за 48 ч (и у кого сейчас стоят ордера — их исполнения в истории ордеров видны не сразу).
+    quiet_htx = None if recent is None or _hist_progress.get("recent_cut") else \
+        {norm(c) for c in recent} | set(deals) | set(_amb_orders()) | set(_csell()) | set(arb.get("carry", {})) | {norm(r["coin"].upper()) for r in rescues}
+
     async def load(asset):
         hc = asset2htx.get(asset, asset)
         hsymb = (arb["coins"].get(asset) or {}).get("htx_symbol")
@@ -10667,11 +10913,12 @@ async def cmd_stats(message: types.Message):
                 return asset, None
         hrows, grows, mrows = [], [], []
         if hsymb:
-            hrows = await safe(f"{asset} HTX сделки", htx_trades(hsymb, since_all, now))
+            idle = quiet_htx is not None and asset not in quiet_htx
+            hrows = await safe(f"{asset} HTX сделки", htx_trades(hsymb, since_all, now, idle=idle))
             if hrows is None:
                 return asset, None
         try:
-            grows = await gate_trades(gsym(asset), since_all, now)
+            grows = await gate_trades(gsym(asset), since_all, now, live=gate_live)
         except ExchangeError as e:
             if not re.search(r"INVALID_CURRENCY|INVALID_PARAM", str(e)):  # пары нет на Gate — просто нет сделок
                 problems.append(f"{asset} Gate сделки: {str(e)[:100]}")
@@ -10706,10 +10953,8 @@ async def cmd_stats(message: types.Message):
                    + (f"\nBingX просит подождать ещё {int(_bx_hist['next'] - time.time())} сек." if _bx_hist["next"] - time.time() > 5 else ""))
             if txt != last:
                 last = txt
-                try:
-                    await wait.edit_text(txt)
-                except Exception:
-                    pass
+                if say:
+                    await say(txt)
 
     prog = asyncio.ensure_future(progress())
     try:
@@ -10822,18 +11067,13 @@ async def cmd_stats(message: types.Message):
     # Телеграм — до 4096 символов в сообщении: режем по блокам.
     msgs, cur = [], ""
     for b in blocks:
-        if len(cur) + len(b) + 1 > 3900:
+        if len(cur) + len(b) + 1 > 3850:
             msgs.append(cur)
             cur = ""
         cur += ("\n" if cur else "") + b
     if cur:
         msgs.append(cur)
-    try:
-        await wait.edit_text(msgs[0], parse_mode="HTML")
-    except Exception:
-        await message.answer(msgs[0], parse_mode="HTML")
-    for m in msgs[1:]:
-        await message.answer(m, parse_mode="HTML")
+    return msgs
 
 
 @router.message(Command("arb_list"))
@@ -13304,7 +13544,7 @@ async def start():
              asyncio.create_task(gate_sweep_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
              asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
-             asyncio.create_task(carry_sell_loop()),
+             asyncio.create_task(carry_sell_loop()), asyncio.create_task(card_loop()), asyncio.create_task(stats_loop()),
              asyncio.create_task(amb_guard_loop())]
     if loaded:
         tasks += await _resume()

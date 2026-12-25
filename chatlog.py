@@ -38,6 +38,11 @@ def _kb(markup):
 
 
 def add(rec):
+    if rec.get("do") == "заменил" and str(rec.get("text") or "").startswith(("🔄 ", "⏳")):
+        for old in list(log)[-40:]:  # карточка сделки и ход отчёта обновляются часто — держим одной записью
+            if old.get("id") == rec.get("id") and old["who"] == "bot":
+                old.update(text=rec.get("text"), kb=rec.get("kb"), t_last=rec["t"], n=old.get("n", 1) + 1)
+                return
     last = log[-1] if log else None
     if last and rec["who"] == "bot" and {k: last.get(k) for k in ("who", "do", "text")} == {k: rec.get(k) for k in ("who", "do", "text")}:
         last["n"], last["t_last"] = last.get("n", 1) + 1, rec["t"]  # спам одним и тем же — одной строкой

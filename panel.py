@@ -516,7 +516,7 @@ async def scr_stats(arg=""):
             by[h["coin"]] = by.get(h["coin"], D(0)) + D(h["proceeds"]) - D(h["cost"]) - D(h.get("gas") or 0)
     if by:
         lines.append("За неделю: " + ", ".join(f"{c} {float(p):+.1f}$" for c, p in sorted(by.items(), key=lambda i: -abs(i[1]))[:8]))
-    lines.append("\nПолный отчёт считает по истории бирж вместе с твоими ручными сделками — это несколько минут.")
+    lines.append("\nПолный отчёт — по истории бирж вместе с твоими ручными сделками. Обновляется сам раз в час.")
     return "\n".join(lines), _kb([_b("🧾 Полный отчёт", "p:do:fullstats")],
                                  [_b("📦 Данные за 7 дней", "p:do:data7"), _b("📦 За 20 дней", "p:do:data20")], [HOME])
 
@@ -939,8 +939,10 @@ async def cmd_coin(message: types.Message, command: CommandObject):
 
 @router.message(Command("money", "signals", "stats", "settings"))
 async def cmd_screen(message: types.Message, command: CommandObject):
-    if await A._guard(message):
-        await show(message, {"money": "money", "signals": "sig", "stats": "stats", "settings": "set"}[command.command])
+    if command.command == "stats":
+        await A.cmd_stats(message)  # готовый полный отчёт сразу, без лишнего нажатия
+    elif await A._guard(message):
+        await show(message, {"money": "money", "signals": "sig", "settings": "set"}[command.command])
 
 
 # ---------- кнопки ----------
@@ -1043,7 +1045,7 @@ async def do(callback, what, coin):
         return "sigmore", ""
     else:
         f, args = {"keys": (A.cmd_key, ""), "wallet": (A.cmd_wallet, None), "server": (A.cmd_server, ""), "ex": (S.ex_cmd, None),
-                   "debug": (S.debug_cmd, None), "status": (S.status_cmd, None), "fullstats": (A.cmd_stats, None),
+                   "debug": (S.debug_cmd, None), "status": (S.status_cmd, None), "fullstats": (A.cmd_stats, None), "statsnow": (A.cmd_stats_now, None),
                    "data7": (dataexport.cmd_data, "7"), "data20": (dataexport.cmd_data, "20")}[what]
         await _run(f, v, args)
         return None
