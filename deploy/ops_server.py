@@ -5,6 +5,7 @@
   GET /ops/status[?bot=<имя>]           версия кода, бот запущен ли, IP, память, диск (другой бот — /opt/<имя>)
   GET /ops/logs?lines=500&since=...     журнал (unit=htx-bot | htx-update | htx-ops | caddy | <имя>-bot | <имя>-update)
   GET /ops/chat[?old=1]                 последние сообщения чата с ботом и нажатия (без ключей, chatlog.py)
+  GET /ops/chat?days=1                  какие дни есть в архиве чата; ?day=2026-12-26 — сам день
   GET /ops/check                        доступ к API бирж и Telegram с этого сервера
 Заголовок: Authorization: Bearer <токен из /etc/htx-ops/token>.
 """
@@ -22,6 +23,7 @@ from urllib.parse import parse_qs
 APP = "/opt/htx-mexc"
 CHAT = "/var/lib/htx-bot/chat.jsonl"
 CHAT_OLD = "/var/lib/htx-bot/history.jsonl"
+CHAT_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TOKEN = open("/etc/htx-ops/token").read().strip()
 UNITS = {"htx-bot", "htx-update", "htx-ops", "caddy"}
 # Другие боты на этом сервере: службы <имя>-bot и <имя>-update (их ставят свои скрипты установки).
@@ -112,8 +114,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "bot"})
             return self._send(200, status(name))
         if path == "/ops/chat":
+            folder, src = os.path.dirname(CHAT), CHAT_OLD if q.get("old") else CHAT
+            if q.get("days"):
+                try:
+                    names = sorted(n for n in os.listdir(folder) if n.startswith("chat-") and n.endswith(".jsonl"))
+                    return self._send(200, {n[5:-6]: os.lstat(os.path.join(folder, n)).st_size for n in names})
+                except OSError as e:
+                    return self._send(404, {"error": type(e).__name__})
+            if q.get("day"):
+                if not CHAT_DAY.fullmatch(q["day"]):
+                    return self._send(400, {"error": "day"})
+                src = os.path.join(folder, f"chat-{q['day']}.jsonl")
             try:  # папку может менять пользователь bot: по ссылкам не ходим
-                with os.fdopen(os.open(CHAT_OLD if q.get("old") else CHAT, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+                with os.fdopen(os.open(src, os.O_RDONLY | os.O_NOFOLLOW)) as f:
                     return self._send(200, f.read(20_000_000), "text/plain")
             except OSError as e:
                 return self._send(404, {"error": type(e).__name__})

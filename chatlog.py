@@ -1,4 +1,4 @@
-"""Запись чата с ботом: последние KEEP сообщений, нажатий и ответов — чтобы разбирать, что неудобно и что пошло не так.
+"""Запись чата с ботом: последние KEEP сообщений, нажатий и ответов, более старые — в архив по дням (ARCHIVE_DAYS дней), — чтобы разбирать, что неудобно и что пошло не так.
 Лежит только на сервере бота (папка службы, доступ — владельцу), читается через /ops/chat с токеном. Ключи сюда не попадают."""
 
 import asyncio
@@ -9,6 +9,7 @@ import re
 import time
 
 KEEP = 300
+ARCHIVE_DAYS = 30
 DIR = os.environ.get("STATE_DIRECTORY")  # задаёт systemd (StateDirectory); нет — не пишем
 PATH = os.path.join(DIR.split(":")[0], "chat.jsonl") if DIR else None
 log = collections.deque(maxlen=KEEP)
@@ -47,12 +48,45 @@ def add(rec):
     if last and rec["who"] == "bot" and {k: last.get(k) for k in ("who", "do", "text")} == {k: rec.get(k) for k in ("who", "do", "text")}:
         last["n"], last["t_last"] = last.get("n", 1) + 1, rec["t"]  # спам одним и тем же — одной строкой
     else:
+        if len(log) >= KEEP:
+            _archive(log.popleft())
         log.append({k: v for k, v in rec.items() if v is not None})
     if PATH and _state["timer"] is None:
         try:
             _state["timer"] = asyncio.get_running_loop().call_later(3, flush)
         except RuntimeError:
             pass
+
+
+_DAY_FILE = re.compile(r"chat-(\d{4}-\d\d-\d\d)\.jsonl\Z")
+
+
+def _day(t):
+    return time.strftime("%Y-%m-%d", time.gmtime(t + 3 * 3600))  # по Москве
+
+
+def _archive(rec):
+    """Запись, вытесненную из последних KEEP, дописать в файл её дня."""
+    if not PATH:
+        return
+    try:
+        fd = os.open(os.path.join(os.path.dirname(PATH), f"chat-{_day(rec['t'])}.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if _state.get("pruned") != _day(time.time()):
+            _state["pruned"] = _day(time.time())
+            _prune()
+    except Exception as e:
+        print(f"[чат] архив не записал: {type(e).__name__} {e}", flush=True)
+
+
+def _prune():
+    """Удалить дни архива старше ARCHIVE_DAYS (только свои файлы chat-ГГГГ-ММ-ДД.jsonl)."""
+    folder, oldest = os.path.dirname(PATH), _day(time.time() - ARCHIVE_DAYS * 86400)
+    for name in os.listdir(folder):
+        m = _DAY_FILE.match(name)
+        if m and m.group(1) < oldest:
+            os.remove(os.path.join(folder, name))
 
 
 def flush():
