@@ -8013,28 +8013,69 @@ async def bxs_transfers(since, until):
     return out
 
 
+_BX_FIELDS = ("id", "time", "qty", "quoteQty", "commission", "commissionAsset", "isBuyer")
+BX_HIST_GAP = 1.0       # историю BingX спрашиваем не чаще раза в секунду: за перебор она закрывает её на 5 мин.
+_bx_hist = {"next": 0.0, "lock": asyncio.Lock()}
+
+
+async def _bx_hist_req(path, params):
+    """Запрос истории BingX через очередь. «Rate limit… retry after <мс>» — один раз дожидаемся названного времени."""
+    for attempt in range(2):
+        async with _bx_hist["lock"]:
+            wait = _bx_hist["next"] - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            _bx_hist["next"] = time.time() + BX_HIST_GAP
+            try:
+                return await bx_req(path, params)
+            except ExchangeError as e:
+                if not _is_rate_limit(e):
+                    raise
+                m = re.search(r"after (\d{13})", str(e))
+                until = int(m.group(1)) / 1000 + 2 if m else time.time() + 60
+                _bx_hist["next"] = max(_bx_hist["next"], min(until, time.time() + 330))
+                if attempt:
+                    raise
+                print(f"[arb] BingX просит подождать с историей ещё {int(_bx_hist['next'] - time.time())} с", flush=True)
+
+
 async def _bx_fills(coin, since, until, strict=True):
-    """Исполнения спота BingX по монете за [since, until], окнами по неделе от новых к старым. strict=False — старое окно
-    биржа не отдала (её предел глубины): возвращаем, что есть."""
-    out, seen, end = [], set(), until
-    while end > since:
-        start = begin = max(since, end - 6.9 * 86400)
-        try:
-            for _ in range(20):
-                r = await bx_req("/openApi/spot/v1/trade/myTrades", {"symbol": f"{coin.upper()}-USDT", "startTime": int(start * 1000),
-                                                                     "endTime": int(end * 1000), "limit": 1000}) or {}
-                rows = (r.get("fills") or []) if isinstance(r, dict) else r
-                fresh = [x for x in rows if x.get("id") not in seen]
-                seen |= {x.get("id") for x in fresh}
-                out += fresh
-                if len(rows) < 1000 or not fresh:
-                    break
-                start = max(float(x["time"]) for x in rows) / 1000
-        except ExchangeError as e:
-            if strict or end == until or _is_net_error(e):
-                raise
-            break
-        end = begin
+    """Исполнения спота BingX по монете за [since, until], окнами по неделе от новых к старым; прошедшие недели — из
+    памяти. strict=False — старое окно биржа не отдала (её предел глубины): возвращаем, что есть."""
+    async def fetch(t, end):
+        got, seen, start = [], set(), t
+        for _ in range(20):
+            r = await _bx_hist_req("/openApi/spot/v1/trade/myTrades", {"symbol": f"{coin.upper()}-USDT", "startTime": int(start * 1000),
+                                                                       "endTime": int(end * 1000), "limit": 1000}) or {}
+            rows = (r.get("fills") or []) if isinstance(r, dict) else r
+            fresh = [x for x in rows if x.get("id") not in seen]
+            seen |= {x.get("id") for x in fresh}
+            got += fresh
+            if len(rows) < 1000 or not fresh:
+                break
+            start = max(float(x["time"]) for x in rows) / 1000
+        return got
+    out, seen, now = [], set(), time.time()
+    t = until - until % WEEK
+    newest = True
+    while t + WEEK > since:
+        end = t + WEEK
+        key = f"bingx|{coin.upper()}|{int(t)}|{int(end)}"
+        rows = _hist_cache.get(key)
+        if rows is None:
+            try:
+                rows = await fetch(max(t, since) if strict else t, min(end - 0.001, max(until, now)))
+            except ExchangeError as e:
+                if strict or newest or _is_net_error(e) or _is_rate_limit(e):
+                    raise
+                break
+            if end < now - 600 and (not strict or t >= since):  # неделя закончилась — больше не изменится
+                _hist_cache[key] = [{k: x.get(k) for k in _BX_FIELDS if k in x} for x in rows]
+        for x in rows:
+            if x.get("id") not in seen and since <= float(x["time"]) / 1000 <= until:
+                seen.add(x.get("id"))
+                out.append(x)
+        t, newest = t - WEEK, False
     return out
 
 
@@ -10460,13 +10501,12 @@ async def cmd_stats(message: types.Message):
     assets |= {b["c"] for b in bx_buys}
     by_sells = [b for b in arb.get("by_sells") or [] if b["t"] >= since_all]
     assets |= {b["c"] for b in by_sells}
-    # Историю BingX спрашиваем только по монетам, которые там были: пришли, ушли, лежат или бот ими торговал.
-    on_bx = ({x["asset"] for x in bx_tr or []} | {str(c).split("-")[0] for c in bxb or {}} | {b["c"] for b in bx_buys}
+    # Историю BingX спрашиваем только по монетам, которые туда приходили, уходили оттуда или бот ими там торговал.
+    on_bx = ({x["asset"] for x in bx_tr or []} | {b["c"] for b in bx_buys}
              | {b["c"] for b in by_sells if b.get("ex") == "BingX"}) - set(STABLES) if with_bx else set()
     if with_bx and bx_tr is None:
         on_bx |= assets  # депозиты BingX не прочитались — спросим её историю по всем монетам
     assets |= {x["asset"] for x in bx_tr or [] if x["asset"] not in STABLES}
-    bx_lock = asyncio.Semaphore(3)
     assets = sorted(a for a in assets if a)
 
     step = 48 * 3600
@@ -10500,12 +10540,13 @@ async def cmd_stats(message: types.Message):
         ev += [(t, "Gate", side, q, usd, D(0)) for t, c, side, q, usd in flash or [] if c == asset]
         bev = []
         if asset in on_bx:
-            async with bx_lock:
-                try:
-                    bev = _bx_events(asset, await _bx_fills(asset, since_all, now, strict=False))
-                except Exception as e:
-                    if not re.search(r"symbol.{0,40}(not|invalid|exist)|invalid.{0,20}symbol|109425|109418|100421|100490", str(e), re.I):  # пары нет на BingX — сделок нет
-                        problems.append(f"{asset} BingX сделки: {_err(e)[:100]}")
+            try:
+                bev = _bx_events(asset, await _bx_fills(asset, since_all, now, strict=False))
+            except Exception as e:
+                if _is_rate_limit(e):
+                    problems.append(f"{asset}: BingX просит подождать с историей — нажми «Прибыль» ещё раз через 5 минут")
+                elif not re.search(r"symbol.{0,40}(not|invalid|exist)|invalid.{0,20}symbol|109425|109418|100421|100490", str(e), re.I):  # пары нет на BingX — сделок нет
+                    problems.append(f"{asset} BingX сделки: {_err(e)[:100]}")
         ev += bev
         # Свои записи бота о BingX нужны, только если биржа этих сделок уже не отдаёт (старше её истории).
         old = {side: min((x[0] for x in bev if x[2] == side), default=now) for side in ("buy", "sell")}
@@ -10519,7 +10560,8 @@ async def cmd_stats(message: types.Message):
         while True:
             await asyncio.sleep(10)
             txt = (f"⏳ Собираю историю… монет: {len(assets)}, загружено {_hist_progress['done']} из "
-                   f"~{_hist_progress['total']} кусков истории HTX и Gate. Прошлые дни запоминаются — повторно быстро.")
+                   f"~{_hist_progress['total']} кусков истории HTX и Gate. Прошлые дни запоминаются — повторно быстро."
+                   + (f"\nBingX просит подождать ещё {int(_bx_hist['next'] - time.time())} сек." if _bx_hist["next"] - time.time() > 5 else ""))
             if txt != last:
                 last = txt
                 try:
