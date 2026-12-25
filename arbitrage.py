@@ -3969,6 +3969,9 @@ def _px_snap(text):
             x["buy"] = _dd(d, "bought_cost") / _dd(d, "bought_qty")
         elif d and _dd(d, "unw_qty") > 0:
             x["buy"] = _dd(d, "unw_cost") / _dd(d, "unw_qty")
+        elif d and sum(D(b.get("bought") or b["qty"]) for b in d.get("batches") or []) > 0:
+            # Вывод накопленного: в этой сделке не покупали — закупка записана в отправленной партии.
+            x["buy"] = sum(D(b["cost"]) for b in d["batches"]) / sum(D(b.get("bought") or b["qty"]) for b in d["batches"])
         elif d and _dd(d, "qty") > 0:
             x["buy"] = _dd(d, "cost") / _dd(d, "qty")
         elif carry and D(carry["qty"]) > 0:
@@ -6151,8 +6154,9 @@ async def settle_from_history(d, force=False):
 
 def deal_stage(d):
     """Где сейчас сделка — коротко, для отчётов."""
+    there = "Bybit" if d.get("venue") == "bybit" else "Gate"
     if d.get("manual_sold"):
-        return "монеты ушли с Gate — закрываю"
+        return f"монеты ушли с {there} — закрываю"
     if d.get("buying") or d.get("order") or d.get("ioc"):
         return f"покупает на {buy_ex_title(d)}"
     if any(not b.get("ok") for b in d.get("batches") or []):
@@ -6162,8 +6166,8 @@ def deal_stage(d):
     if d.get("sell_manual"):
         return "продаёшь сам"
     if d.get("sell"):
-        return "продаёт на Gate"
-    return "ждёт зачисления на Gate"
+        return f"продаёт на {there}"
+    return f"ждёт зачисления на {there}"
 
 
 def deal_finished(d):

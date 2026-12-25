@@ -257,8 +257,7 @@ async def _held():
         q = A._dd(d, "unw_qty") + sum((D(b["amount"]) for b in d["batches"]), D(0)) - A._dd(d, "sold_qty")
         cost = A._dd(d, "unw_cost") + sum((D(b["cost"]) for b in d["batches"]), D(0))
         if q > 0 and cost >= 1:
-            stage = A.deal_stage(d)
-            rows.append((c, stage.replace("Gate", "Bybit") if d.get("venue") == "bybit" else stage, q, cost, A._dd(d, "proceeds"), cost / (q + A._dd(d, "sold_qty")), _deal_bid(d)))
+            rows.append((c, A.deal_stage(d), q, cost, A._dd(d, "proceeds"), cost / (q + A._dd(d, "sold_qty")), _deal_bid(d)))
     for c, v in A.arb.get("carry", {}).items():
         if D(v["cost"]) >= 1:
             rows.append((c, "копится на HTX" + (", продаю там" if c in A._csell() else ""), D(v["qty"]), D(v["cost"]), D(0), D(v["cost"]) / D(v["qty"]), A._venue_bid(c)))
