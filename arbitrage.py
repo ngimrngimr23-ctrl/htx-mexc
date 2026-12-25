@@ -8850,9 +8850,10 @@ def _keys_text():
         cosmos = f"<code>{cosmos_keys()[2]}</code>" if (COSMOS_PRIVATE_KEY or EVM_PRIVATE_KEY) else "не задан"
     except Exception as e:
         cosmos = f"ошибка ключа: {e}"
+    own = ["eth", "bsc", "monad", "base"] + [n for n in arb.get("networks", {}) if n in NET_TITLES and n not in EVM_NET_KEYS]
     return (f"{mark(HTX_API_KEY and HTX_API_SECRET)} ключ HTX · "
             f"{mark(GATE_API_KEY and GATE_API_SECRET)} ключ Gate\n"
-            f"👛 EVM (ETH/BNB/Monad): {evm}\n"
+            f"👛 {', '.join(html.escape(NET_TITLES[n]) for n in own)} — один адрес: {evm}\n"
             f"👛 Sui: {sui}\n"
             f"👛 Cosmos Hub: {cosmos}\n"
             f"👛 Solana: {_safe_addr('sol')}\n"
