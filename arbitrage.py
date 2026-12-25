@@ -7998,9 +7998,12 @@ def _bx_ts(v):
 async def bxs_transfers(since, until):
     def rows(r):
         return (r.get("data") or r.get("list") or []) if isinstance(r, dict) else r or []
+    if until - since > 29 * 86400:  # длинный период — частями
+        mid = until - 29 * 86400
+        return await bxs_transfers(since, mid) + await bxs_transfers(mid, until)
     p, out = {"startTime": int(since * 1000), "endTime": int(until * 1000), "limit": 1000}, []
     for r in rows(await bx_req("/openApi/api/v3/capital/deposit/hisrec", p)):
-        if str(r.get("status")) == "1":
+        if str(r.get("status")) in ("1", "6"):
             out.append({"ex": "BingX", "kind": "deposit", "asset": str(r.get("coin")).upper(), "t": _bx_ts(r.get("insertTime")),
                         "amount": D(str(r.get("amount") or 0))})
     for r in rows(await bx_req("/openApi/api/v3/capital/withdraw/history", p)):
@@ -8010,27 +8013,61 @@ async def bxs_transfers(since, until):
     return out
 
 
+async def _bx_fills(coin, since, until, strict=True):
+    """Исполнения спота BingX по монете за [since, until], окнами по неделе от новых к старым. strict=False — старое окно
+    биржа не отдала (её предел глубины): возвращаем, что есть."""
+    out, seen, end = [], set(), until
+    while end > since:
+        start = begin = max(since, end - 6.9 * 86400)
+        try:
+            for _ in range(20):
+                r = await bx_req("/openApi/spot/v1/trade/myTrades", {"symbol": f"{coin.upper()}-USDT", "startTime": int(start * 1000),
+                                                                     "endTime": int(end * 1000), "limit": 1000}) or {}
+                rows = (r.get("fills") or []) if isinstance(r, dict) else r
+                fresh = [x for x in rows if x.get("id") not in seen]
+                seen |= {x.get("id") for x in fresh}
+                out += fresh
+                if len(rows) < 1000 or not fresh:
+                    break
+                start = max(float(x["time"]) for x in rows) / 1000
+        except ExchangeError as e:
+            if strict or end == until or _is_net_error(e):
+                raise
+            break
+        end = begin
+    return out
+
+
+def _bx_events(coin, fills):
+    """Исполнения BingX в виде сделок учёта: (время, биржа, сторона, монет, $, комиссия монетами)."""
+    ev = []
+    for x in fills:
+        side = "buy" if str(x.get("isBuyer")).lower() == "true" else "sell"
+        q, usd, fee, coin_fee = D(str(x["qty"])), D(str(x["quoteQty"])), abs(D(str(x.get("commission") or 0))), D(0)
+        fc = str(x.get("commissionAsset") or "").upper()
+        if fc == "USDT":
+            usd += fee if side == "buy" else -fee
+        elif fc == coin.upper():
+            coin_fee = fee
+        ev.append((float(x["time"]) / 1000, "BingX", side, q, usd, coin_fee))
+    return ev
+
+
 async def bxs_sold_since(sym, since, until=None):
-    qty, quote, t, until, seen = D(0), D(0), since, until or time.time(), set()
-    while t < until:
-        end = min(t + 6.9 * 86400, until)
-        start = t
-        for _ in range(20):
-            r = await bx_req("/openApi/spot/v1/trade/myTrades", {"symbol": f"{_bxc(sym)}-USDT", "startTime": int(start * 1000),
-                                                                 "endTime": int(end * 1000), "limit": 1000}) or {}
-            rows = r.get("fills") or []
-            fresh = [x for x in rows if x.get("id") not in seen]
-            for x in fresh:
-                seen.add(x.get("id"))
-                if str(x.get("isBuyer")).lower() == "true":
-                    continue
-                qty += D(str(x["qty"]))
-                quote += D(str(x["quoteQty"])) - (abs(D(str(x.get("commission") or 0))) if str(x.get("commissionAsset")).upper() == "USDT" else 0)
-            if len(rows) < 1000 or not fresh:
-                break
-            start = max(float(x["time"]) for x in rows) / 1000
-        t = end
-    return qty, quote
+    ev = [x for x in _bx_events(_bxc(sym), await _bx_fills(_bxc(sym), since, until or time.time())) if x[2] == "sell"]
+    return sum((x[3] for x in ev), D(0)), sum((x[4] for x in ev), D(0))
+
+
+async def bx_all_balances():
+    """Все монеты на BingX: спот + счёт Fund."""
+    spot, fund = await asyncio.gather(bx_req("/openApi/spot/v1/account/balance"), bx_req("/openApi/fund/v1/account/balance"))
+    out = {}
+    for b in ((spot or {}).get("balances") or []) + ((fund or {}).get("assets") or [] if isinstance(fund, dict) else fund or []):
+        v = D(str(b.get("free") or 0)) + D(str(b.get("locked") or 0))
+        if v > 0:
+            c = str(b.get("asset", "")).upper()
+            out[c] = out.get(c, D(0)) + v
+    return out
 
 
 async def bxs_flash_none(coin, since, until=None):
@@ -10178,17 +10215,18 @@ def asset_period(trades, uses, since):
     return r
 
 
-def _left_note(left, where):
+def _left_note(left, where, with_bx=False):
     """Строка «не продано» в /arb_stats с тем, где эти монеты сейчас (HTX / Gate / в пути)."""
+    seen = "HTX/Gate/BingX" if with_bx else "HTX/Gate"
     have = sum(where.values(), D(0))
     places = ", ".join(f"{k} {_qty(v)}" for k, v in where.items() if v > 0)
     if have >= left * D("0.98"):
         return f"⏳ не продано {_qty(left)} шт. (сейчас: {places})"
     if have <= left * D("0.02"):
-        return (f"↗️ {_qty(left)} шт. ушли с HTX/Gate без продажи там (вывод на другую биржу?) — "
-                f"продажу вне HTX/Gate бот не видит")
+        return (f"↗️ {_qty(left)} шт. ушли с {seen} без продажи там (на кошелёк или другую биржу?) — "
+                f"продажу вне {seen} бот не видит")
     return (f"⏳ не продано {_qty(left)} шт.: на биржах и в пути сейчас {_qty(have)} ({places}), "
-            f"остальные {_qty(left - have)} шт. ушли с HTX/Gate без продажи там — её бот не видит")
+            f"остальные {_qty(left - have)} шт. ушли с {seen} без продажи там — её бот не видит")
 
 
 def _money(x):
@@ -10292,8 +10330,8 @@ async def deals_in_transit(gate_bal):
     return out
 
 
-async def coins_capital(htx_bal, gate_bal):
-    """Монеты (не USDT) на HTX, на Gate и в пути между ними — по текущей цене покупателя.
+async def coins_capital(htx_bal, gate_bal, bx_bal=None):
+    """Монеты (не USDT) на HTX, на Gate, на BingX и в пути между ними — по текущей цене покупателя.
     Возвращает (сумма $, [(где, $)], [(монета, кол-во, $, где)], [ошибки])."""
     hx, gt, errs = await bid_prices()
     items = []
@@ -10309,6 +10347,9 @@ async def coins_capital(htx_bal, gate_bal):
         c = str(c).upper()
         if c != "USDT":
             add(c, q, gt.get(c) or hx.get(c), "Gate")
+    for c, q in (bx_bal or {}).items():
+        if c != "USDT":
+            add(c, q, gt.get(c) or hx.get(c), "BingX")
     try:
         for c, q in (await deals_in_transit({str(k).upper(): v for k, v in (gate_bal or {}).items()})).items():
             add(c, q, gt.get(c) or hx.get(c), "в пути на Gate")
@@ -10378,12 +10419,15 @@ async def cmd_stats(message: types.Message):
         except Exception:
             return None
 
-    gate_tr, mexc_tr, hb, gb, recent, flash = await asyncio.gather(
+    with_bx = bool(exchanges.BINGX["key"])
+    gate_tr, mexc_tr, hb, gb, recent, flash, bx_tr, bxb = await asyncio.gather(
         safe("Gate депозиты/выводы", gate_transfers(since_all, now)),
         quiet(mexc_transfers(since_all, now)) if old_mexc else asyncio.sleep(0, None),
         safe("HTX балансы", htx_all_balances()), safe("Gate балансы", gate_all_balances()),
         safe("HTX сделки за 48 ч", htx_recent_assets()),
-        quiet(gate_flash_orders(since_all)))  # «Конвертация» Gate: нет прав у ключа — просто без неё
+        quiet(gate_flash_orders(since_all)),  # «Конвертация» Gate: нет прав у ключа — просто без неё
+        safe("BingX депозиты/выводы", bxs_transfers(since_all, now)) if with_bx else asyncio.sleep(0, None),
+        safe("BingX балансы", bx_all_balances()) if with_bx else asyncio.sleep(0, None))
     def norm(a):  # PROPY → PRO, MONAD → MON; MAGIC-ARB, ZIL-ZILEVM, USDT-BSC — та же монета в другой сети
         a = str(a).upper().split("-")[0]
         return htx2asset.get(a, a)
@@ -10408,7 +10452,7 @@ async def cmd_stats(message: types.Message):
     # Вывод с HTX без депозита на Gate (монету продали на HTX, вывели в другое место) — тоже движение.
     assets |= {norm(x["asset"]) for x in (htx_tr or []) if norm(x["asset"]) not in STABLES}
     transfers = []
-    for x in (htx_tr or []) + (gate_tr or []) + (mexc_tr or []):
+    for x in (htx_tr or []) + (gate_tr or []) + (mexc_tr or []) + (bx_tr or []):
         x["asset"] = norm(x["asset"]) if x["ex"] == "HTX" else str(x["asset"]).upper().split("-")[0]
         transfers.append(x)
     assets |= {x["asset"] for x in transfers if x["asset"] not in STABLES}
@@ -10416,6 +10460,13 @@ async def cmd_stats(message: types.Message):
     assets |= {b["c"] for b in bx_buys}
     by_sells = [b for b in arb.get("by_sells") or [] if b["t"] >= since_all]
     assets |= {b["c"] for b in by_sells}
+    # Историю BingX спрашиваем только по монетам, которые там были: пришли, ушли, лежат или бот ими торговал.
+    on_bx = ({x["asset"] for x in bx_tr or []} | {str(c).split("-")[0] for c in bxb or {}} | {b["c"] for b in bx_buys}
+             | {b["c"] for b in by_sells if b.get("ex") == "BingX"}) - set(STABLES) if with_bx else set()
+    if with_bx and bx_tr is None:
+        on_bx |= assets  # депозиты BingX не прочитались — спросим её историю по всем монетам
+    assets |= {x["asset"] for x in bx_tr or [] if x["asset"] not in STABLES}
+    bx_lock = asyncio.Semaphore(3)
     assets = sorted(a for a in assets if a)
 
     step = 48 * 3600
@@ -10447,8 +10498,20 @@ async def cmd_stats(message: types.Message):
             mrows = await quiet(mexc_trades(f"{asset}USDT", since_all, now)) or []
         ev = _trade_events(asset, hrows, hc, grows, mrows)
         ev += [(t, "Gate", side, q, usd, D(0)) for t, c, side, q, usd in flash or [] if c == asset]
-        ev += [(b["t"], "BingX", "buy", D(b["q"]), D(b["usd"]), D(0)) for b in bx_buys if b["c"] == asset]
-        ev += [(b["t"], b.get("ex", "Bybit"), "sell", D(b["q"]), D(b["usd"]), D(0)) for b in by_sells if b["c"] == asset]
+        bev = []
+        if asset in on_bx:
+            async with bx_lock:
+                try:
+                    bev = _bx_events(asset, await _bx_fills(asset, since_all, now, strict=False))
+                except Exception as e:
+                    if not re.search(r"symbol.{0,40}(not|invalid|exist)|invalid.{0,20}symbol|109425|109418|100421|100490", str(e), re.I):  # пары нет на BingX — сделок нет
+                        problems.append(f"{asset} BingX сделки: {_err(e)[:100]}")
+        ev += bev
+        # Свои записи бота о BingX нужны, только если биржа этих сделок уже не отдаёт (старше её истории).
+        old = {side: min((x[0] for x in bev if x[2] == side), default=now) for side in ("buy", "sell")}
+        ev += [(b["t"], "BingX", "buy", D(b["q"]), D(b["usd"]), D(0)) for b in bx_buys if b["c"] == asset and b["t"] < old["buy"] - 60]
+        ev += [(b["t"], b.get("ex", "Bybit"), "sell", D(b["q"]), D(b["usd"]), D(0)) for b in by_sells
+               if b["c"] == asset and (b.get("ex") != "BingX" or b["t"] < old["sell"])]
         return asset, ev
 
     async def progress():
@@ -10483,9 +10546,10 @@ async def cmd_stats(message: types.Message):
         uses, lots, opening = asset_ledger(trades, tops)
         books[asset] = (trades, tops, uses, lots, opening)
 
-    blocks = ["📊 <b>Итоги по всем сделкам HTX и Gate</b>" + (" (и старым на MEXC)" if mexc_tr is not None else "")]
+    where_all = "HTX, Gate и BingX" if with_bx else "HTX и Gate"
+    blocks = [f"📊 <b>Итоги по всем сделкам {where_all}</b>" + (" (и старым на MEXC)" if mexc_tr is not None else "")]
     (usdt, cap_parts, cap_err), (coins_usd, coin_places, coin_items, coin_err) = await asyncio.gather(
-        usdt_capital(), coins_capital(hb, gb))
+        usdt_capital(), coins_capital(hb, gb, bxb))
     capital = usdt + coins_usd
     shown = [x for x in coin_items if x[2] >= 1][:12]
     rest = coins_usd - sum((x[2] for x in shown), D(0))
@@ -10511,6 +10575,10 @@ async def cmd_stats(message: types.Message):
         c = str(c).upper().split("-")[0]
         held.setdefault(c, {}).setdefault("Gate", D(0))
         held[c]["Gate"] += q
+    for c, q in (bxb or {}).items():
+        c = str(c).split("-")[0]
+        held.setdefault(c, {}).setdefault("BingX", D(0))
+        held[c]["BingX"] += q
     for c, q, _, w in coin_items:
         if w == "в пути на Gate":
             held.setdefault(c, {})["в пути"] = q
@@ -10549,7 +10617,7 @@ async def cmd_stats(message: types.Message):
             if r["unm_q"] > r["sell_q"] * D("0.001"):
                 notes.append(f"⚠️ {_qty(r['unm_q'])} шт. продано без покупки за {STATS_DAYS} дн. (старые) — не в прибыли")
             if r["p_left"] > r["p_bought"] * D("0.002") and r["buy_q"]:
-                notes.append(_left_note(r["p_left"], held.get(asset) or {}))
+                notes.append(_left_note(r["p_left"], held.get(asset) or {}, with_bx))
             if notes:
                 line += "\n   " + " · ".join(notes)
             rows.append((abs(r["pnl"]), line))
