@@ -4091,7 +4091,7 @@ async def spam_loop():
             text = "🚨🚨🚨 <b>ТРЕБУЕТСЯ ВНИМАНИЕ</b>\n\n" + "\n\n".join(active) + \
                    "\n\n<i>Остановить: кнопка ниже или /stop</i>"
             try:
-                await ctx.bot.send_message(chat, text, parse_mode="HTML", reply_markup=STOP_KB)
+                await ctx.bot.send_message(chat, text, parse_mode="HTML", reply_markup=_alarm_kb())
             except TelegramRetryAfter as e:
                 _tg_flood["until"] = time.time() + e.retry_after
             except Exception as e:
@@ -8609,6 +8609,8 @@ async def run_rescue(r):
                           f"Продаю на HTX по цене Gate.", pause_coin=mcoin)
         while True:
             try:
+                if r.get("retry"):
+                    return  # «Исправил»: монеты забирает wd_fixed — снимет ордер и выведет
                 if alarms.get(aid, {}).get("acked"):
                     return  # спам остановлен — «забили» на монету, ордер оставляем как есть
                 if not r["order_id"] and r.get("cid"):  # ответ на постановку не дошёл — ищем ордер по нашему номеру
@@ -8638,6 +8640,7 @@ async def run_rescue(r):
                         if rest <= 0 or rest * D(str(o["cash"] / o["filled"] if o["filled"] else 0)) < info["min_value"]:
                             await notify(f"✅ <b>{mcoin}</b>: монеты, которые не удалось вывести, проданы на HTX: "
                                          f"{fmt(D(r['sold']))} шт. на {fmt(D(r['sold_cash']))}$.")
+                            r["done"] = True
                             return
                         continue
                     if o["state"] in ("canceled", "partial-canceled") and not r.get("self_cancel"):
@@ -8676,6 +8679,7 @@ async def run_rescue(r):
                     qty = round_down(free, info["step"])
                     if qty <= 0 or qty * price < info["min_value"]:
                         await notify(f"✅ <b>{mcoin}</b>: на HTX больше нечего продавать.")
+                        r["done"] = True
                         return
                     qty = clamp_qty(info, qty, price, side="sell")  # лимит HTX на ордер; остаток — следующим
                     r["cid"], r["cid_at"], r["price"] = "rsc" + uuid.uuid4().hex[:20], time.time(), str(price)
@@ -8719,7 +8723,124 @@ async def run_rescue(r):
         if not stopped:
             if r in rescues:
                 rescues.remove(r)
+            left = D(r.get("qty") or 0) - D(r.get("sold") or 0)
+            if left > 0 and not r.get("done"):  # бросили по /stop, «Исправил» или ошибка: помним, чтобы вывести по кнопке
+                arb.setdefault("wd_failed", {})[mcoin] = {"qty": str(left), "unit": str(r.get("breakeven") or 0),
+                                                          "order_id": r.get("order_id"), "t": time.time()}
+            else:
+                arb.get("wd_failed", {}).pop(mcoin, None)
             await save()
+
+
+BOT_SELL_IDS = ("rsc", "csl", "csn")  # так начинаются номера наших ордеров на продажу на HTX
+
+
+async def stray_coins(coin):
+    """Монеты на HTX, которые бот сейчас не ведёт (бросил после неудачного вывода): (шт., цена закупки или None). None — таких нет."""
+    cfg = arb["coins"].get(coin)
+    if not cfg or coin in deals or coin in arb.get("carry", {}) or coin in _csell() or _in_rescue(coin, cfg):
+        return None
+    free, frozen = await htx_balance(hcoin(coin, cfg))
+    unit = D((arb.get("wd_failed", {}).get(coin) or {}).get("unit") or 0) or None
+    return (free + frozen, unit) if free + frozen > 0 else None
+
+
+async def _last_buys_unit(sym, qty):
+    """Средняя цена последних покупок на HTX, которыми набраны эти монеты; не нашли — None."""
+    got, cost = D(0), D(0)
+    rows = [r for r in await htx_trades(sym, time.time() - 14 * 86400, time.time()) if str(r.get("type", "")).startswith("buy")]
+    for r in sorted(rows, key=lambda r: -r.get("created-at", 0)):
+        take = min(D(str(r["filled-amount"])), qty - got)
+        got, cost = got + take, cost + take * D(str(r["price"]))
+        if got >= qty * D("0.99"):
+            break
+    return cost / got if got > 0 else None
+
+
+_fix_busy = set()
+
+
+async def wd_fixed(coin):
+    """Кнопка «Исправил»: снять аварийную продажу, забрать остаток и вывести его снова. Возвращает, почему не вышло."""
+    cfg = arb["coins"].get(coin)
+    if not cfg:
+        return "монеты нет в списке автоарбитража, добавь её снова"
+    if coin in deals:
+        return "по монете уже идёт сделка"
+    if coin in _fix_busy:
+        return "уже вывожу"
+    _fix_busy.add(coin)
+    try:
+        hc, sym = hcoin(coin, cfg), hsym(coin, cfg)
+        r = next((x for x in rescues if (x.get("sell_coin") or x.get("coin")) == coin), None)
+        if r:
+            r["retry"] = True
+            for _ in range(40):
+                if r not in rescues:
+                    break
+                await asyncio.sleep(1)
+            else:
+                r.pop("retry", None)
+                return "аварийная продажа ещё ждёт ответа HTX, нажми через минуту"
+        rec = arb.get("wd_failed", {}).get(coin) or {}
+        # Свои ордера на продажу этой монеты снимаем; твои ручные не трогаем.
+        rows = await htx_req("GET", "/v1/order/openOrders", {"account-id": str(await htx_account_id()), "symbol": sym.lower(),
+                                                             "side": "sell", "size": 500}) or []
+        mine = {str(x["id"]) for x in rows if str(x.get("client-order-id") or "").startswith(BOT_SELL_IDS)
+                or str(x.get("id")) == str(rec.get("order_id"))}
+        for oid in mine:
+            await htx_cancel(oid)
+            if (await htx_wait_final(oid, timeout=8))["state"] not in HTX_FINAL:
+                return "HTX ещё не сняла ордер на продажу, нажми через минуту"
+        free = D(0)
+        for _ in range(6):  # монеты размораживаются не мгновенно
+            free, frozen = await htx_balance(hc)
+            if not mine or free >= frozen and free > 0:
+                break
+            await asyncio.sleep(1)
+        qty = min(free, D(rec["qty"])) if rec.get("qty") else free
+        unit = D(rec.get("unit") or 0) or (await _last_buys_unit(sym, qty) if qty > 0 else None) or await _venue_bid(coin)
+        if qty * unit < 1:
+            arb.get("wd_failed", {}).pop(coin, None)
+            await save()
+            return "на HTX этих монет уже нет (проданы или выведены)"
+        if coin in deals:
+            return "по монете уже идёт сделка"
+        for bad in arb.get("addr_bad", {}).values():
+            if hc.upper() in bad:
+                bad.remove(hc.upper())
+        arb.get("paused", {}).pop(coin, None)
+        arb.get("wd_failed", {}).pop(coin, None)
+        _carry_put(coin, {"qty": str(qty), "cost": str(qty * unit), "ratio": None, "pct": cfg.get("pct"), "t": time.time()})
+        await save()
+        return await flush_carry(coin, cfg, force=True)
+    except Exception as e:
+        return f"HTX не ответила, нажми ещё раз: {_err(e)[:120]}"
+    finally:
+        _fix_busy.discard(coin)
+
+
+def _fix_btn(coin):
+    return InlineKeyboardButton(text=f"✅ {coin}: исправил, вывести снова", callback_data=f"arbfix:{coin}")
+
+
+def _alarm_kb():
+    """Кнопки под тревогой: остановить спам и — если не прошёл вывод — «Исправил»."""
+    coins = [a["pause_coin"] for a in alarms.values() if not a["acked"] and a.get("pause_coin")]
+    return InlineKeyboardMarkup(inline_keyboard=[[_fix_btn(c)] for c in dict.fromkeys(coins)] + STOP_KB.inline_keyboard)
+
+
+@router.callback_query(F.data.startswith("arbfix:"))
+async def cb_wd_fixed(callback: types.CallbackQuery):
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("Нет доступа")
+        return
+    coin = callback.data.split(":", 1)[1]
+    await callback.answer(f"✅ {coin}: снимаю продажу и вывожу снова")
+    why = await wd_fixed(coin)
+    if why:
+        await notify(f"⚠️ <b>{coin}</b>: не вывел — {html.escape(why)}.",
+                     kb=None if "уже" in why else InlineKeyboardMarkup(inline_keyboard=[[_fix_btn(coin)]]))
 
 
 # ================= ПОИСК НОД (RPC) =================
@@ -11660,7 +11781,7 @@ async def cmd_stop(message: types.Message):
     if paused:
         text += (f"\n⏸ Автоарбитраж по {', '.join(paused)} отключён на {PAUSE_SEC // 60} мин.: ордера не трогаю, "
                  f"сделку бросил — дальше вручную. Вернуть раньше: /arb_resume {paused[0]}")
-    await message.answer(text)
+    await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[_fix_btn(c)] for c in paused]) if paused else None)
 
 
 @router.callback_query(F.data == "arb_stop_spam")
@@ -11672,7 +11793,8 @@ async def cb_stop(callback: types.CallbackQuery):
     await callback.answer(f"Спам остановлен ({n})")
     if paused:
         await notify(f"⏸ Автоарбитраж по {', '.join(paused)} отключён на {PAUSE_SEC // 60} мин.: ордера не трогаю, "
-                     f"сделку бросил — дальше вручную. Вернуть раньше: /arb_resume {paused[0]}")
+                     f"сделку бросил — дальше вручную. Вернуть раньше: /arb_resume {paused[0]}",
+                     kb=InlineKeyboardMarkup(inline_keyboard=[[_fix_btn(c)] for c in paused]))
 
 
 # ================= ЗАПУСК =================

@@ -306,6 +306,17 @@ async def scr_coin(arg=""):
     if c and D(c["cost"]) >= 1:
         lines.append(f"📦 Копится на HTX: {fmt(D(c['qty']))} шт., куплено на {float(D(c['cost'])):.2f}$"
                      + (f"; продаю там {'в ноль ' if A._csell_zero(coin) else ''}по {fmt(D(A._csell()[coin]['price']))}" if coin in A._csell() else ""))
+    stray = None
+    if cfg and not d and not c:
+        try:
+            stray = await asyncio.wait_for(A.stray_coins(coin), 5)
+            price = stray and (stray[1] or (A._books.get(coin) or {}).get("gbids", [[0]])[0][0] or D(0))
+            if not stray or stray[0] * price < 1:
+                stray = None
+        except Exception:
+            stray = None
+    if stray:
+        lines.append(f"⚠️ На HTX лежит {fmt(stray[0])} шт. (~{float(stray[0] * price):.2f}$), бот их сейчас не ведёт")
     o = A._amb_orders().get(coin)
     if o:
         lines.append(f"🎣 Заявка на HTX: {fmt(D(o['qty']))} шт. по {fmt(D(o['price']))}")
@@ -328,6 +339,8 @@ async def scr_coin(arg=""):
     if cfg or d or c or stopped:
         rows += [[_b("▶️ Снова покупать", f"p:do:resume:{coin}") if stopped else _b("🛑 Не покупать", f"p:do:stop:{coin}")]
                  + ([_b(f"🏦 Продажа: {venue}", f"p:do:venue:{coin}")] if cfg else [])]
+    if stray:
+        rows += [[_b("🚚 Вывести их с HTX и продать", f"arbfix:{coin}")]]
     if c and not d and cfg:
         rows += [[_b("🚚 Вывести накопленное и продать", f"p:sure:carry:{coin}")]]
         if D(c["cost"]) >= 1:
