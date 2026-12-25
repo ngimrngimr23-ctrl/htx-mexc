@@ -150,6 +150,21 @@ THETA_RPC = os.environ.get("THETA_RPC", "https://theta-bridge-rpc.thetatoken.org
 THETA_FEE_WEI = 3 * 10 ** 17  # 0.3 TFUEL — комиссия перевода в сети Theta
 
 
+# Сети, которые бот знает с самого начала (как добавленные через /arb_net add): ноды проверены по chain id.
+PRESET_NETS = {
+    "manta": {"rpc": "https://pacific-rpc.manta.network/http",
+              "rpcs": ["https://pacific-rpc.manta.network/http", "https://manta-pacific.drpc.org", "https://1rpc.io/manta"],
+              "native": "ETH", "aliases": ["MANTA", "MANTAETH", "MANTAPACIFIC"], "chain_id": 169, "title": "Manta Pacific"},
+}
+
+
+def add_presets():
+    for name, n in PRESET_NETS.items():
+        n = arb.setdefault("networks", {}).setdefault(name, dict(n))
+        register_net(name, n["rpc"], n["native"], n.get("aliases", []))
+        NET_TITLES[name] = PRESET_NETS[name]["title"]
+
+
 def register_net(name, rpc_url, native, aliases):
     """Добавляет пользовательскую EVM-сеть (/arb_net add) в общие справочники —
     дальше она работает во всех этапах сделки так же, как встроенные."""
@@ -773,8 +788,11 @@ async def htx_v1_row(coin, chain):
 async def htx_contract(coin, chain):
     """Адрес контракта монеты в сети на HTX или None, если HTX его не отдал."""
     row = await htx_v1_row(coin, chain)
-    ca = row.get("ca") or row.get("contractAddress") or chain.get("contractAddress") or chain.get("ca")
-    return str(ca).strip() if ca else None
+    ca = str(row.get("ca") or row.get("contractAddress") or chain.get("contractAddress") or chain.get("ca") or "").strip()
+    # Вместо контракта HTX иногда пишет имя сети («MANTA», «theta1», «TelosZero») — это «не отдала», а не другой контракт.
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,14}", ca) and not ca.startswith("0x"):
+        return None
+    return ca or None
 
 
 def v1_closed(v):
@@ -3325,6 +3343,25 @@ EVM_TOKEN_GAS = 65000
 _gas_est = {}
 
 
+_gas_ok = {}  # сеть → (когда проверили, хватает ли газа на пересылку токена)
+
+
+async def gas_short(net, token):
+    """На кошельке бота в EVM-сети нечем заплатить за пересылку токена: купленное застряло бы на кошельке. Не узнали — False."""
+    if not token or token == THETA_TOKEN or not (net in ("eth", "bsc", "monad", "base") or net in arb.get("networks", {})):
+        return False
+    hit = _gas_ok.get(net)
+    if hit and time.time() - hit[0] < (300 if hit[1] else 60):
+        return not hit[1]
+    try:
+        have, price = await asyncio.wait_for(asyncio.gather(evm_balance(net, None), rpc(net, "eth_gasPrice", [])), 8)
+    except Exception:
+        return False
+    ok = have >= int(price, 16) * EVM_TOKEN_GAS
+    _gas_ok[net] = (time.time(), ok)
+    return not ok
+
+
 @only_gate
 async def est_gas_usd(net, token):
     """Сколько $ возьмёт сеть за пересылку токена с кошелька бота на Gate (кэш 5 мин.). Родная монета — 0:
@@ -4163,6 +4200,7 @@ async def load():
                 cfg.setdefault("gate_net", None)
             for name, n in arb.get("networks", {}).items():
                 register_net(name, n["rpc"], n["native"], n.get("aliases", []))
+            add_presets()
             for name, url in arb.get("rpc_override", {}).items():
                 if name in RPC_URLS:
                     RPC_URLS[name] = url
@@ -5756,6 +5794,11 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                                 f"<code>{wallet_address(cfg['net'])}</code> в сети Theta меньше 0.6 TFUEL — "
                                                 f"нечем заплатить за пересылку на Gate. Пополни TFUEL.", every=DAILY)
             return False
+    if not arb["dry_run"] and await gas_short(cfg["net"], res.get("token")):
+        await note_once(f"evmgas:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но на кошельке бота "
+                                          f"<code>{wallet_address(cfg['net'])}</code> в сети {NET_TITLES[cfg['net']]} нет "
+                                          f"{NATIVE_COIN[cfg['net']]} на газ — монеты застряли бы на нём. Пополни на 1–2$.", every=DAILY)
+        return False
     if not arb["dry_run"] and not contract_confirmed(cfg, res):
         await note_once(f"unconf:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но контракт не сверен.\n"
                                           f"{contract_line(coin, cfg, res)}", every=DAILY)
