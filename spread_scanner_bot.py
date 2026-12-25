@@ -1762,6 +1762,210 @@ def _net_names(nets):
     return ", ".join(out[:5]) or "нет данных"
 
 
+def _main_route_lines(c, gate_contracts):
+    """Сигнал HTX ↔ Gate: (строки о сети и комиссии вывода, строка о контракте)."""
+    buy_ex, sell_ex, base_coin, route = c["buy_ex"], c["sell_ex"], c["base_coin"], c["route"]
+    withdraw_fee_usd = c["withdraw_fee_usd"]
+    from_ex, to_ex = buy_ex, sell_ex
+    transfer_lines = []
+    best = route.get("best")
+    if route["state"] == "open" and best:
+        net_name = best["htx"]["names"][0] or best["htx"]["chain"]
+        transfer_lines.append(
+            f"🚚 Общая сеть: <b>{net_name}</b> — вывод {from_ex} ✅ · депозит {to_ex} ✅")
+        if best["htx"].get("wdesc") and buy_ex == "HTX":
+            transfer_lines.append(f"ℹ️ HTX о выводе: {best['htx']['wdesc'][:200].replace('<', '')}")
+        if best["fee"] is not None:
+            transfer_lines.append(
+                f"💸 Комиссия вывода с {from_ex}: {best['fee']:g} {base_coin} (~{fmt_money(withdraw_fee_usd)}$)")
+        else:
+            transfer_lines.append(f"💸 Комиссию вывода {from_ex} не отдал")
+    elif route["state"] == "closed":
+        transfer_lines.append(f"🚚 ❌ Нет общей сети, где открыт вывод {from_ex} и депозит {to_ex}")
+    elif route["state"] == "nomatch":
+        transfer_lines.append(
+            "🚚 ⚠️ Сети называются по-разному, не знаю, одна ли это сеть: HTX — "
+            f"{_net_names((c['htx_coin_status'] or {}).get('chains'))}; Gate — {_net_names(gate_contracts.get(base_coin))}. "
+            "Проверь вручную")
+    else:
+        hs = c["htx_coin_status"]
+        leg = "вывод" if buy_ex == "HTX" else "ввод"
+        if hs is None:
+            transfer_lines.append(f"🚚 HTX ({leg}): ❔ статус неизвестен · Gate: нет данных")
+        else:
+            ok = hs.get("withdraw" if buy_ex == "HTX" else "deposit")
+            transfer_lines.append(f"🚚 HTX ({leg}): {'✅ открыт' if ok else '❌ закрыт'} в какой-то сети · Gate: нет данных")
+        if buy_ex == "HTX" and hs and hs.get("fee") is not None:
+            transfer_lines.append(f"💸 Комиссия вывода с HTX ({hs.get('fee_chain') or '?'}): {hs['fee']:g} {base_coin} (~{fmt_money(withdraw_fee_usd)}$)")
+
+    if route["contract"] == "ok":
+        contract_line = "🔗 Контракт: ✅ совпадает на обеих биржах"
+    elif route["contract"] == "mismatch":
+        contract_line = "🔗 Контракт: ⛔ РАЗНЫЙ на биржах — скорее всего разные монеты (/ca выключает проверку)"
+    else:
+        gate_cas = [n["contract"] for n in gate_contracts.get(base_coin, []) if n.get("contract")]
+        contract_line = ("🔗 Контракт: ⚠️ не сверен (HTX не отдал) — Gate: "
+                         + (", ".join(gate_cas[:2]) if gate_cas else "нет данных"))
+    return transfer_lines, contract_line
+
+
+def _multi_route_lines(coin, b, sl, route, nets, price):
+    """Сигнал с доп. биржей: строки о сети, комиссии вывода и контракте."""
+    B, S = EX_ALL[b], EX_ALL[sl]
+    fee = (route.get("best") or {}).get("fee")
+    fee_usd = fee * price if fee is not None else None
+    best = route.get("best")
+    if route["state"] == "open" and best:
+        net_name = (best["buy"].get("names") or ["?"])[0] or "?"
+        tline = f"🚚 Общая сеть: <b>{html.escape(net_name)}</b> — вывод {B} ✅ · депозит {S} ✅"
+        fline = (f"💸 Комиссия вывода с {B}: {fee:g} {coin} (~{fmt_money(fee_usd)}$)" if fee is not None
+                 else f"💸 Комиссию вывода {B} не отдал")
+    elif route["state"] == "closed":
+        tline, fline = f"🚚 ❌ Нет общей сети, где открыт вывод {B} и депозит {S}", ""
+    elif route["state"] == "nomatch":
+        tline, fline = (f"🚚 ⚠️ Сети называются по-разному, не знаю, одна ли это сеть: {B} — {_net_names(nets(b, coin))}; "
+                        f"{S} — {_net_names(nets(sl, coin))}. Проверь вручную"), ""
+    else:
+        unknown = [x for x, n in ((B, nets(b, coin)), (S, nets(sl, coin))) if not n]
+        bx_err = exchanges._nets_cache["bingx"].get("err")
+        bx_why = ""
+        if "BingX" in unknown:
+            bx_why = (" (BingX — задай ключ на чтение: /arb_key bingx)" if not exchanges.BINGX["key"]
+                      else f" (ключ BingX есть, но BingX отказал: {html.escape(bx_err[:100])} — /ex)" if bx_err
+                      else f" (BingX не отдал сети по {coin})")
+        tline = (f"🚚 ❔ {', '.join(unknown)}: сети неизвестны" + bx_why
+                 + f"; на {B if B not in unknown else S} перевод открыт — остальное проверь вручную")
+        fline = ""
+    cline = {"ok": "🔗 Контракт: ✅ совпадает",
+             "mismatch": "🔗 Контракт: ⛔ РАЗНЫЙ — скорее всего разные монеты"}.get(
+        route["contract"], "🔗 Контракт: ⚠️ не сверен (биржа его не отдаёт)")
+    return [tline, *([fline] if fline else []), cline]
+
+
+# ---------- кнопка «🔄 Обновить» под сигналом ----------
+
+_last_data = {}      # биржа → {пара: котировка} последнего прохода (для объёма за 24 ч и пересчёта комиссий)
+_upd_busy = set()
+
+
+def _upd_btn(b, sl, pair, hpair=None):
+    data = f"upd:{b}:{sl}:{pair}" + (f":{hpair}" if hpair and hpair != pair else "")
+    return [InlineKeyboardButton(text="🔄 Обновить", callback_data=data)] if len(data.encode()) <= 64 else []
+
+
+async def _get_book(ex, pair):
+    if ex == "htx":
+        return await get_htx_book(pair.lower())
+    if ex == "gate":
+        return await get_gate_book(pair)
+    return await exchanges.book(http_session, ex, pair)
+
+
+async def refresh_signal(text, b, sl, pair, hpair):
+    """Сигнал по свежим стаканам и статусам сетей: (новый текст, спред, чистый спред или None).
+    Меняем строки от «💹» до «🔗»; шапку и всё, что ниже (автоарбитраж, рынок, халяль), оставляем."""
+    coin, B, S = pair[:-4], EX_ALL[b], EX_ALL[sl]
+    at = lambda ex: hpair if ex == "htx" else pair
+    bbook, sbook, htx_transfer, gate_contracts = await asyncio.gather(
+        _get_book(b, at(b)), _get_book(sl, at(sl)), get_htx_transfer_status(), get_gate_contracts())
+    for ex, bk in ((B, bbook), (S, sbook)):
+        if not bk or not bk[0] or not bk[1]:
+            raise RuntimeError(f"{ex} не отдала стакан")
+    ask, bid = bbook[1][0][0], sbook[0][0][0]
+    sp = (bid - ask) / ask * 100
+    old = text.split("\n")
+    start = next(i for i, x in enumerate(old) if x.startswith("💹"))
+    end = next(i for i, x in enumerate(old) if i > start and x.startswith("🔗"))
+    head, tail = old[:start], old[end + 1:]
+    thr = settings["spread_percent"]
+    main = {b, sl} == {"htx", "gate"}
+    if main:
+        if b == "gate":
+            thr = settings["spread_percent_gate_to_htx"] if settings["spread_percent_gate_to_htx"] > 0 else thr
+        hs = htx_transfer.get(hpair[:-4])
+        route = sq.find_route(B, (hs or {}).get("chains", []), gate_contracts.get(coin, []))
+        c = {"buy_ex": B, "sell_ex": S, "base_coin": coin, "route": route, "htx_coin_status": hs, "buy_price": ask}
+        fee_usd = c["withdraw_fee_usd"] = _withdraw_fee_usd(c)
+        trade_fees = settings["fee_htx_pct"] + settings["fee_gate_pct"]
+        transfer, contract = _main_route_lines(c, gate_contracts)
+        route_lines = [*transfer, contract]
+        head = [x for x in head if not x.startswith("🔴")]
+        if b == "htx" and (hs is None or route["state"] == "nomatch"):
+            head.insert(1, "🔴🔴🔴 <b>НЕ УДАЛОСЬ ПРОВЕРИТЬ, ОТКРЫТ ЛИ ВЫВОД НА HTX</b> 🔴🔴🔴")
+        books = [f"{'📥' if n == 'Gate' else '📤'} {n}: bid {fmt_price(k[0][0][0])} / ask {fmt_price(k[1][0][0])}"
+                 for n, k in sorted(((B, bbook), (S, sbook)), key=lambda x: x[0])]
+        books += [x for x in old[start:end] if x.startswith("💰 Объём")]
+    else:
+        nets = await _multi_nets({**_last_data, b: _last_data.get(b, {}), sl: _last_data.get(sl, {})}, htx_transfer, gate_contracts)
+        route = sq.find_route_any(nets(b, coin), nets(sl, coin))
+        fee = (route.get("best") or {}).get("fee")
+        fee_usd = fee * ask if fee is not None else None
+        fees = {"htx": settings["fee_htx_pct"], "gate": settings["fee_gate_pct"], **exchanges.TAKER_FEE}
+        trade_fees = fees[b] + fees[sl]
+        route_lines = _multi_route_lines(coin, b, sl, route, nets, ask)
+
+        def vol(ex, icon):
+            q = (_last_data.get(ex) or {}).get(pair)
+            if q:
+                return f" · объём 24ч {fmt_money(q['vol'])}$"
+            was = next((x for x in old[start:end] if x.startswith(icon)), "")
+            return was[was.index(" · объём"):] if " · объём" in was else ""
+        books = [f"📤 {B}: bid {fmt_price(bbook[0][0][0])} / ask {fmt_price(ask)}{vol(b, '📤')}",
+                 f"📥 {S}: bid {fmt_price(bid)} / ask {fmt_price(sbook[1][0][0])}{vol(sl, '📥')}"]
+    r = sq.arb_volume_net(bbook[1], sbook[0], trade_fees, fee_usd or 0.0, thr)
+    if r["cost"] is None:
+        net = None
+        best = r.get("best_net")
+        calc = [f"📦 <b>Спреда уже нет</b>: чистыми ≥ {thr:g}% сейчас не выходит ни на каком объёме",
+                f"🧮 Самое большее сейчас: <b>{best:+.2f}%</b> чистыми" if best is not None else
+                f"🧮 По лучшей цене за вычетом торговых {trade_fees:g}%: <b>{sp - trade_fees:+.2f}%</b>"]
+    else:
+        cost, net = r["cost"], r["net"]
+        note = (f"торговые {trade_fees:g}% и вывод ~{fmt_money(fee_usd)}$ на {fmt_money(cost)}$" if fee_usd is not None
+                else f"торговые {trade_fees:g}%; комиссия вывода неизвестна — не учтена")
+        deep = "+ (стакан глубже загруженного)" if main and r["capped"] and max(len(bbook[1]), len(sbook[0])) >= 100 else ""
+        calc = [f"📦 Прокрутить с чистым спредом ≥ {thr:g}%: <b>~{fmt_money(cost)}$</b>{deep}, грязный спред на этот объём {r['gross']:+.2f}%",
+                f"🧮 Чистый спред ≈ <b>{net:+.2f}%</b> = <b>{cost * net / 100:+,.2f}$</b> с {fmt_money(cost)}$ (минус {note})"]
+    tail = [x for x in tail if not x.startswith("🔄 ")]
+    while tail and not tail[-1]:
+        tail.pop()
+    msk = time.strftime("%H:%M:%S", time.gmtime(time.time() + 3 * 3600))
+    new = [*head, f"💹 <b>{sp:+.2f}%</b> по лучшей цене · Купить на <b>{B}</b> ({fmt_price(ask)}) → Продать на <b>{S}</b> ({fmt_price(bid)})",
+           *calc, "", *books, "", *route_lines, *tail,
+           "", f"🔄 Обновлено в {msk} МСК. Сети — по последней проверке (до 30 минут назад), автоарбитраж, рынок и халяль — на момент сигнала"]
+    return "\n".join(new), sp, net
+
+
+@dp.callback_query(lambda c: (c.data or "").startswith("upd:"))
+async def refresh_button(callback: types.CallbackQuery):
+    """Кнопка «🔄 Обновить» под сигналом: пересчитать его прямо в том же сообщении."""
+    _, b, sl, pair, *rest = callback.data.split(":")
+    msg = callback.message
+    key = (msg.chat.id, msg.message_id) if msg else None
+    if not key or key in _upd_busy:
+        await callback.answer("Уже обновляю…")
+        return
+    _upd_busy.add(key)
+    try:
+        text, sp, net = await asyncio.wait_for(refresh_signal(msg.html_text, b, sl, pair, rest[0] if rest else pair), 12)
+        await msg.edit_text(text, parse_mode="HTML", reply_markup=msg.reply_markup, disable_web_page_preview=True)
+        say = f"🔄 {pair[:-4]}: {sp:+.2f}%, чистыми {net:+.2f}%" if net is not None else f"🔄 {pair[:-4]}: {sp:+.2f}%, выгоды уже нет"
+    except TelegramRetryAfter as e:
+        say = f"Telegram просит подождать {e.retry_after} с"
+    except Exception as e:
+        if "not modified" in str(e).lower():
+            say = "Ничего не изменилось"
+        else:
+            print(f"[обновить] {pair} {b}>{sl}: {type(e).__name__} {e}", flush=True)
+            say = f"Не обновил: {e if isinstance(e, RuntimeError) else 'биржа долго не отвечает' if isinstance(e, asyncio.TimeoutError) else 'сбой, нажми ещё раз'}"
+    finally:
+        _upd_busy.discard(key)
+    try:
+        await callback.answer(say[:190])
+    except Exception:
+        pass
+
+
 REPEAT_GROW = 0.5         # сигнал по той же связке повторяем, если спред вырос хотя бы на столько…
 REPEAT_GONE_SEC = 1800    # …или пропадал на полчаса и появился снова…
 REPEAT_MAX_SEC = 3 * 3600  # …или прошло три часа
@@ -1806,6 +2010,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
     names = {"htx": "HTX", "gate": "Gate", **exchanges.TITLES}
     data = {"htx": huobi_data or {}, "gate": gate_data or {}, **{k: v for k, v in extra_data.items() if v}}
     fees = {"htx": settings["fee_htx_pct"], "gate": settings["fee_gate_pct"], **exchanges.TAKER_FEE}
+    _last_data.update(data)
     new = set(extra_data)
     thr, vmin, smax = settings["spread_percent"], settings["min_volume"], settings["max_spread_percent"]
     gap = float(settings.get("max_book_gap_pct", 15) or 0)
@@ -1972,14 +2177,7 @@ async def _multi_nets(data, htx_transfer, gate_contracts):
 async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, quiet=()):
     """Стаканы, чистый спред, халяль, медиана и текст сигнала по связкам с доп. биржами."""
 
-    async def get_book(ex, pair):
-        if ex == "htx":
-            return await get_htx_book(pair.lower())
-        if ex == "gate":
-            return await get_gate_book(pair)
-        return await exchanges.book(http_session, ex, pair)
-
-    books = await asyncio.gather(*[asyncio.gather(get_book(b, pair), get_book(sl, pair)) for _, pair, b, sl, _ in cands],
+    books = await asyncio.gather(*[asyncio.gather(_get_book(b, pair), _get_book(sl, pair)) for _, pair, b, sl, _ in cands],
                                  return_exceptions=True)
     out = []
     for (sp, pair, b, sl, prev), res in zip(cands, books):
@@ -2082,31 +2280,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         debug_stats["multi_alerts"] += 1
         row["out"] = "sent"
         B, S = names[b], names[sl]
-        best = route.get("best")
-        if route["state"] == "open" and best:
-            net_name = (best["buy"].get("names") or ["?"])[0] or "?"
-            tline = f"🚚 Общая сеть: <b>{html.escape(net_name)}</b> — вывод {B} ✅ · депозит {S} ✅"
-            fline = (f"💸 Комиссия вывода с {B}: {fee:g} {coin} (~{fmt_money(fee_usd)}$)" if fee is not None
-                     else f"💸 Комиссию вывода {B} не отдал")
-        elif route["state"] == "closed":
-            tline, fline = f"🚚 ❌ Нет общей сети, где открыт вывод {B} и депозит {S}", ""
-        elif route["state"] == "nomatch":
-            tline, fline = (f"🚚 ⚠️ Сети называются по-разному, не знаю, одна ли это сеть: {B} — {_net_names(nets(b, coin))}; "
-                            f"{S} — {_net_names(nets(sl, coin))}. Проверь вручную"), ""
-        else:
-            unknown = [x for x, n in ((B, nets(b, coin)), (S, nets(sl, coin))) if not n]
-            bx_err = exchanges._nets_cache["bingx"].get("err")
-            bx_why = ""
-            if "BingX" in unknown:
-                bx_why = (" (BingX — задай ключ на чтение: /arb_key bingx)" if not exchanges.BINGX["key"]
-                          else f" (ключ BingX есть, но BingX отказал: {html.escape(bx_err[:100])} — /ex)" if bx_err
-                          else f" (BingX не отдал сети по {coin})")
-            tline = (f"🚚 ❔ {', '.join(unknown)}: сети неизвестны" + bx_why
-                     + f"; на {B if B not in unknown else S} перевод открыт — остальное проверь вручную")
-            fline = ""
-        cline = {"ok": "🔗 Контракт: ✅ совпадает",
-                 "mismatch": "🔗 Контракт: ⛔ РАЗНЫЙ — скорее всего разные монеты"}.get(
-            route["contract"], "🔗 Контракт: ⚠️ не сверен (биржа его не отдаёт)")
+        route_lines = _multi_route_lines(coin, b, sl, route, nets, qb["ask"])
         fee_note = (f"торговые {trade_fees:g}% и вывод ~{fmt_money(fee_usd)}$ на {fmt_money(tradable)}$"
                     if fee_usd is not None else f"торговые {trade_fees:g}%; комиссия вывода неизвестна — не учтена")
         lines = [
@@ -2120,7 +2294,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             f"📤 {B}: bid {fmt_price(qb['bid'])} / ask {fmt_price(qb['ask'])} · объём 24ч {fmt_money(qb['vol'])}$",
             f"📥 {S}: bid {fmt_price(qs['bid'])} / ask {fmt_price(qs['ask'])} · объём 24ч {fmt_money(qs['vol'])}$",
             "",
-            tline, *([fline] if fline else []), cline,
+            *route_lines,
         ]
         own = _bot_route(b, sl)  # эти связки бот отрабатывает сам
         if not own:
@@ -2158,7 +2332,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
                                                  callback_data=f"bxgo:{coin}:{go_pct:g}{by}"),
                             InlineKeyboardButton(text="⚡ Свой % (20 мин)",
                                                  callback_data=f"bxgox:{coin}:{round(trade_fees, 4):g}{by}")])
-        rows_kb.append([InlineKeyboardButton(text=f"🚫 {coin} в ЧС", callback_data=f"bl:{pair}")])
+        rows_kb.append([*_upd_btn(b, sl, pair), InlineKeyboardButton(text=f"🚫 {coin} в ЧС", callback_data=f"bl:{pair}")])
         markup = InlineKeyboardMarkup(inline_keyboard=rows_kb)
         if settings["chat_id"]:
             out.append((settings["chat_id"], text, markup))
@@ -2631,46 +2805,7 @@ async def scanner_task():
 
                 # ----- Перевод: какая сеть и что с ней -----
                 withdraw_fee_usd = c["withdraw_fee_usd"]
-                from_ex, to_ex = buy_ex, sell_ex
-                transfer_lines = []
-                best = route.get("best")
-                if route["state"] == "open" and best:
-                    net_name = best["htx"]["names"][0] or best["htx"]["chain"]
-                    transfer_lines.append(
-                        f"🚚 Общая сеть: <b>{net_name}</b> — вывод {from_ex} ✅ · депозит {to_ex} ✅")
-                    if best["htx"].get("wdesc") and buy_ex == "HTX":
-                        transfer_lines.append(f"ℹ️ HTX о выводе: {best['htx']['wdesc'][:200].replace('<', '')}")
-                    if best["fee"] is not None:
-                        transfer_lines.append(
-                            f"💸 Комиссия вывода с {from_ex}: {best['fee']:g} {base_coin} (~{fmt_money(withdraw_fee_usd)}$)")
-                    else:
-                        transfer_lines.append(f"💸 Комиссию вывода {from_ex} не отдал")
-                elif route["state"] == "closed":
-                    transfer_lines.append(f"🚚 ❌ Нет общей сети, где открыт вывод {from_ex} и депозит {to_ex}")
-                elif route["state"] == "nomatch":
-                    transfer_lines.append(
-                        "🚚 ⚠️ Сети называются по-разному, не знаю, одна ли это сеть: HTX — "
-                        f"{_net_names((c['htx_coin_status'] or {}).get('chains'))}; Gate — {_net_names(gate_contracts.get(base_coin))}. "
-                        "Проверь вручную")
-                else:
-                    hs = c["htx_coin_status"]
-                    leg = "вывод" if buy_ex == "HTX" else "ввод"
-                    if hs is None:
-                        transfer_lines.append(f"🚚 HTX ({leg}): ❔ статус неизвестен · Gate: нет данных")
-                    else:
-                        ok = hs.get("withdraw" if buy_ex == "HTX" else "deposit")
-                        transfer_lines.append(f"🚚 HTX ({leg}): {'✅ открыт' if ok else '❌ закрыт'} в какой-то сети · Gate: нет данных")
-                    if buy_ex == "HTX" and hs and hs.get("fee") is not None:
-                        transfer_lines.append(f"💸 Комиссия вывода с HTX ({hs.get('fee_chain') or '?'}): {hs['fee']:g} {base_coin} (~{fmt_money(withdraw_fee_usd)}$)")
-
-                if route["contract"] == "ok":
-                    contract_line = "🔗 Контракт: ✅ совпадает на обеих биржах"
-                elif route["contract"] == "mismatch":
-                    contract_line = "🔗 Контракт: ⛔ РАЗНЫЙ на биржах — скорее всего разные монеты (/ca выключает проверку)"
-                else:
-                    gate_cas = [n["contract"] for n in gate_contracts.get(base_coin, []) if n.get("contract")]
-                    contract_line = ("🔗 Контракт: ⚠️ не сверен (HTX не отдал) — Gate: "
-                                     + (", ".join(gate_cas[:2]) if gate_cas else "нет данных"))
+                transfer_lines, contract_line = _main_route_lines(c, gate_contracts)
 
                 # ----- Чистый спред (уже посчитан в фазе 2 по стакану) -----
                 net = c["net"]
@@ -2737,7 +2872,8 @@ async def scanner_task():
                         rows.append([InlineKeyboardButton(
                             text=f"➕ {base_coin} в автоарбитраж ({arbitrage.NET_TITLES[net]})",
                             callback_data=f"arbadd:{base_coin}:{net}")])
-                rows.append([InlineKeyboardButton(text=f"🚫 {base_coin} в ЧС", callback_data=f"bl:{pair}")])
+                rows.append([*_upd_btn(buy_ex.lower(), sell_ex.lower(), pair, c["hpair"]),
+                             InlineKeyboardButton(text=f"🚫 {base_coin} в ЧС", callback_data=f"bl:{pair}")])
                 markup = InlineKeyboardMarkup(inline_keyboard=rows)
                 if settings["chat_id"]:
                     messages.append((settings["chat_id"], alert_text, markup))
