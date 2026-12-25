@@ -629,8 +629,8 @@ def ex_menu_text():
     lines.append("Сети BingX: " + ("✅ по ключу" if exchanges.BINGX["key"] and not bx.get("err") else
                                    f"⚠️ {html.escape(str(bx.get('err')))}" if exchanges.BINGX["key"] else
                                    "❔ нужен ключ только на чтение — /arb_key bingx КЛЮЧ СЕКРЕТ"))
-    lines += ["", "HTX → Gate — основная связка (и автоарбитраж). Связки с BingX, DigiFinex, Bybit, Bitunix — только сигналы "
-              "для ручной сделки. Сигнал не придёт, если на одной из бирж перевод закрыт (/tr)."]
+    lines += ["", "Бот покупает сам на HTX и BingX, продаёт на Gate и Bybit. Остальные связки — только сигналы для ручной сделки. "
+              "Сигнал не придёт, если на одной из бирж перевод закрыт."]
     return "\n".join(lines)
 
 
@@ -2018,12 +2018,12 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
             "",
             tline, *([fline] if fline else []), cline,
         ]
-        bx_gate = b == "bingx" and sl == "gate"
+        bx_gate = b == "bingx" and sl in ("gate", "bybit")  # эти связки бот отрабатывает сам
         if not bx_gate:
-            lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Бот умеет HTX → Gate / Bybit и BingX → Gate.</i>")
+            lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Бот покупает на HTX и BingX, продаёт на Gate и Bybit.</i>")
         elif route["state"] == "open":
             try:
-                auto_line = (await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable)
+                auto_line = (await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl)
                              if arbitrage.arb.get("auto_on") else
                              "🤖 Сам не беру — «🌍 Весь рынок» выключен (/coin). Купить можно кнопкой ⚡ ниже")
             except Exception as e:  # сбой автоарбитража не должен терять сигналы прохода
@@ -2042,11 +2042,11 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now):
         rows_kb = []
         if bx_gate and route["state"] == "open":
             # Сделка ботом: покупка на BingX, вывод сразу на Gate, продажа на Gate (как «⚡» у HTX→Gate).
-            go_pct = round(thr + trade_fees, 2)
+            go_pct, by = round(thr + trade_fees, 2), ":by" if sl == "bybit" else ""
             rows_kb.append([InlineKeyboardButton(text=f"⚡ Отработать через BingX (от {thr:g}% чистыми)",
-                                                 callback_data=f"bxgo:{coin}:{go_pct:g}"[:64]),
+                                                 callback_data=f"bxgo:{coin}:{go_pct:g}{by}"),
                             InlineKeyboardButton(text="⚡ Свой % (20 мин)",
-                                                 callback_data=f"bxgox:{coin}:{round(trade_fees, 4):g}"[:64])])
+                                                 callback_data=f"bxgox:{coin}:{round(trade_fees, 4):g}{by}")])
         rows_kb.append([InlineKeyboardButton(text=f"🚫 {coin} в ЧС", callback_data=f"bl:{pair}")])
         markup = InlineKeyboardMarkup(inline_keyboard=rows_kb)
         if settings["chat_id"]:

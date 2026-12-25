@@ -8131,7 +8131,17 @@ async def bx_check_batches(d):
             await notify(f"⏳ <b>{coin}</b>: вывод с BingX висит 30 мин. (статус {st}) — продолжаю ждать.")
 
 
-async def bx_start(coin, pct, secs=0, auto=False):
+async def bx_start(coin, pct, secs=0, auto=False, venue="gate"):
+    """Сделка BingX → Gate или BingX → Bybit (venue). Вся она — от сетей и адреса депозита до продажи — на этой бирже."""
+    token = VENUE.set(venue)
+    try:
+        ok, text = await _bx_start(coin, pct, secs, auto, venue)
+        return ok, venue_text(text)
+    finally:
+        VENUE.reset(token)
+
+
+async def _bx_start(coin, pct, secs, auto, venue):
     """Сделка BingX → Gate по монете: (начата ли, текст ответа). secs — сколько докупать от pct («⚡»),
     0 — как у автоарбитража: покупка, пока есть продавцы, минуту без них — конец покупки."""
     coin = coin.upper()
@@ -8150,6 +8160,8 @@ async def bx_start(coin, pct, secs=0, auto=False):
         d = deals[coin]
         if not is_bx(d):
             return False, f"⚡ <b>{coin}</b>: по монете идёт сделка HTX → Gate — сделку BingX не начинаю."
+        if (d.get("venue") or "gate") != venue:
+            return False, f"⚡ <b>{coin}</b>: по монете уже идёт сделка BingX с продажей на другой бирже."
         if not secs:
             return False, f"⚡ <b>{coin}</b>: сделка BingX по ней уже идёт."
         text = _reopen_text(coin, d, pct, secs).replace("докупаю в неё", "докупаю на BingX в неё")
@@ -8158,6 +8170,8 @@ async def bx_start(coin, pct, secs=0, auto=False):
     if not exchanges.BINGX["key"]:
         return False, (f"⚡ <b>{coin}</b>: ключ BingX не задан — /arb_key bingx КЛЮЧ СЕКРЕТ "
                        f"(права «Спот: торговля» и «Вывод», IP сервера в белом списке ключа).")
+    if venue == "bybit" and not exchanges.BYBIT["key"]:
+        return False, f"⚡ <b>{coin}</b>: ключ Bybit не задан — /arb_key bybit КЛЮЧ СЕКРЕТ"
     try:
         route = await bx_route(coin)
         if auto and route["contract"] != "ok":
@@ -8185,7 +8199,7 @@ async def bx_start(coin, pct, secs=0, auto=False):
         return False, f"⚡ <b>{coin}</b>: сделка по ней уже началась, пока я проверял сети."
     cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto), "spike_ok": not auto}
     d = new_deal(coin, cfg, {"token": None})
-    d.update(venue="gate", buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
+    d.update(venue=venue, buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
     if secs:
         d["buy_pct"], d["buy_until"] = float(pct), time.time() + secs
     deals[coin] = d
@@ -8238,19 +8252,21 @@ async def bx_money(want=None):
     return f"💰 На BingX свободно {float(have):.2f} USDT"
 
 
-async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok, want=None):
-    """Сигнал BingX → Gate → автоарбитраж всего рынка (те же условия, что у HTX → Gate). Строка для сигнала."""
+async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok, want=None, venue="gate"):
+    """Сигнал BingX → Gate / Bybit → автоарбитраж всего рынка (те же условия, что у HTX → Gate). Строка для сигнала."""
     head = "🤖 Автоарбитраж BingX: "
     if not arb.get("bx_on", True):
         return head + "выключен (/arb_set bingx on)"
     if not exchanges.BINGX["key"]:
         return head + "не беру — ключ BingX не задан (/arb_key bingx)"
+    if venue == "bybit" and not exchanges.BYBIT["key"]:
+        return head + "не беру — ключ Bybit не задан (/arb_key bybit)"
     if coin.upper() in deals:
         return head + "по монете уже идёт сделка"
     if any(is_bx(x) and x.get("buying") for x in deals.values()):
         return head + "не беру — идёт покупка в другой сделке BingX"
     if contract != "ok":
-        return head + "не беру — контракт на BingX и Gate не сверен"
+        return head + f"не беру — контракт на BingX и {'Bybit' if venue == 'bybit' else 'Gate'} не сверен"
     if not halal_v or halal_v.get("status") != "halal":
         return head + "не беру — не подтверждено халяль"
     need = D(str(arb.get("auto_net_pct", 3)))
@@ -8269,7 +8285,7 @@ async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok, wa
     money = await bx_money(want)
     if "нет денег" in money:
         return head + "<b>хотел купить, но не на что</b>"  # сколько свободно — отдельной строкой рядом
-    ok, text = await bx_start(coin, float(need) + float(trade_fees), 0, auto=True)
+    ok, text = await bx_start(coin, float(need) + float(trade_fees), 0, auto=True, venue=venue)
     return head + (("<b>взял в работу</b>, покупаю при чистом спреде ≥ %s%%" % fmt(need)) if ok
                    else "не беру — " + re.sub(r"<[^>]+>", "", text)[:200])
 
@@ -8394,7 +8410,7 @@ async def sell_step(d, alarm):
     if enough(new, breakeven) and not d.get("credit_at"):
         d["credit_at"] = time.time()
         dep_learn(d)
-        if d.get("venue") == "bybit" and not by_ready(coin):
+        if d.get("venue") == "bybit" and not by_ready(coin) and not is_bx(d):  # с BingX — не с кошелька бота, это другая проверка
             arb.setdefault("by_ok", {})[coin.upper()] = time.time()
             await notify(f"✅ <b>{coin}</b>: Bybit зачислил депозит с кошелька бота за "
                          f"{(time.time() - max(b.get('fwd_at') or d['started'] for b in d['batches'])) / 60:.0f} мин. — следующие сделки на весь баланс.")
@@ -9298,7 +9314,7 @@ async def cmd_arb(message: types.Message):
     if not deals:
         lines.append("нет — ждёт спред" if arb["enabled"] else "нет")
     for d in list(deals.values()):
-        lines.append(f"\n<b>{d['coin']}</b> · идёт {_ago(d.get('started'))}" + (" · BingX → Gate" if is_bx(d) else ""))
+        lines.append(f"\n<b>{d['coin']}</b> · идёт {_ago(d.get('started'))}" + (f" · BingX → {'Bybit' if d.get('venue') == 'bybit' else 'Gate'}" if is_bx(d) else ""))
         o = d.get("order")
         if o:
             lines.append(f"📌 ордер на покупку HTX: {fmt(o['amount'])} шт. по {fmt(o['price'])}, "
@@ -10830,6 +10846,11 @@ async def go_custom(chat_id, coin, net, pct):
     return text
 
 
+def _bx_btn_venue(data):
+    """Кнопки ⚡ BingX: «bxgo:МОНЕТА:ПРОЦЕНТ» — продажа на Gate, с «:by» в конце — на Bybit."""
+    return "bybit" if data.endswith(":by") else "gate"
+
+
 @router.callback_query(F.data.startswith("bxgo:"))
 async def cb_bx_go(callback: types.CallbackQuery):
     """«⚡ Отработать через BingX» под сигналом BingX → Gate: покупка на BingX FORCE_SEC с процентом кнопки,
@@ -10847,7 +10868,7 @@ async def cb_bx_go(callback: types.CallbackQuery):
         return
     ctx.chat_set(callback.message.chat.id)
     await callback.answer("⚡ Проверяю BingX")
-    ok, text = await bx_start(coin, pct, FORCE_SEC)
+    ok, text = await bx_start(coin, pct, FORCE_SEC, venue=_bx_btn_venue(callback.data))
     await ctx.bot.send_message(callback.message.chat.id, text + (await spike_warn(coin) if ok else ""), parse_mode="HTML")
 
 
@@ -10866,10 +10887,11 @@ async def cb_bx_go_custom(callback: types.CallbackQuery):
         await callback.answer("Не разобрал кнопку")
         return
     ctx.clear_ask(callback.message.chat.id)
-    pending_go[callback.message.chat.id] = {"coin": coin, "net": None, "fees": fees, "ts": time.time(), "ex": "bingx"}
+    pending_go[callback.message.chat.id] = {"coin": coin, "net": None, "fees": fees, "ts": time.time(), "ex": "bingx",
+                                              "venue": _bx_btn_venue(callback.data)}
     await callback.answer()
     await callback.message.answer(
-        f"⚡ <b>{coin}</b> (BingX → Gate): от скольки % <b>чистыми</b> отрабатывать? Напиши число, например "
+        f"⚡ <b>{coin}</b> (BingX → {'Bybit' if _bx_btn_venue(callback.data) == 'bybit' else 'Gate'}): от скольки % <b>чистыми</b> отрабатывать? Напиши число, например "
         f"<code>0.8</code> — действует {CUSTOM_GO_SEC // 60} мин. (торговые комиссии {fees:g}% бот добавит сам).",
         parse_mode="HTML", reply_markup=types.ForceReply(input_field_placeholder=f"{coin}: % чистыми, например 0.8"))
 
@@ -10887,7 +10909,7 @@ async def pending_add_reply(message: types.Message):
         ctx.chat_set(message.chat.id)
         pct = round(net_pct + g["fees"], 4)
         if g.get("ex") == "bingx":
-            ok, text = await bx_start(g["coin"], pct, CUSTOM_GO_SEC)
+            ok, text = await bx_start(g["coin"], pct, CUSTOM_GO_SEC, venue=g.get("venue") or "gate")
             await message.answer(text + (await spike_warn(g["coin"]) if ok else ""), parse_mode="HTML")
             return
         await message.answer(await go_custom(message.chat.id, g["coin"], g["net"], pct), parse_mode="HTML")
@@ -11460,7 +11482,7 @@ async def cmd_set(message: types.Message, command: CommandObject):
     if len(args) == 2 and args[0].lower() == "bingx" and args[1].lower() in ("on", "off"):
         arb["bx_on"] = args[1].lower() == "on"
         await save()
-        await message.answer("✅ Автоарбитраж BingX → Gate по сигналам: " + (
+        await message.answer("✅ Автоарбитраж BingX → Gate / Bybit по сигналам: " + (
             "включён (работает вместе с /arb_auto: те же условия и порог)" if arb["bx_on"]
             else "выключен (кнопки ⚡ под сигналами работают)"))
         return
