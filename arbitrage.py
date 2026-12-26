@@ -1696,6 +1696,7 @@ def evm_account(net=None):
 
 
 # Промежуточный кошелёк для USDT с Gate (/arb_key relay КЛЮЧ): Gate → он → кошелёк бота → HTX.
+# И обратно, монеты сделок: HTX → кошелёк бота → он → биржа продажи (relay_for, relay_start, relay_step).
 RELAY = {"key": None, "acct": None}
 
 
@@ -1705,6 +1706,15 @@ def set_relay_key(key):
         RELAY.update(key=key.strip(), acct=Account.from_key(key.strip()))
     else:
         RELAY.update(key=None, acct=None)
+
+
+def relay_for(net):
+    """Через какой кошелёк идут монеты с HTX после кошелька бота: HTX → кошелёк бота → он → биржа. Только сети, где
+    адрес 0x… один и тот же (EVM и Theta); в остальных и без ключа /arb_key relay — None: с кошелька бота сразу на биржу."""
+    acct = RELAY["acct"]
+    if not acct or not (net in ("eth", "bsc", "monad", "base") or net in arb.get("networks", {})):
+        return None
+    return acct if acct.address != evm_account(net).address else None
 
 
 def set_evm_net_key(net, key):
@@ -1763,6 +1773,8 @@ async def _evm_send(net, token, to, want=None, acct=None):
     else:
         gas = 21000
         amount = balance - gas * gas_price * 2  # запас на скачок цены газа
+        if want is not None:
+            amount = min(int(want), amount)
         if amount <= 0:
             raise ExchangeError(f"{NET_TITLES[net]}: на кошельке не хватает даже на газ")
         tx = {"to": to, "value": amount, "data": b"", "gas": gas}
@@ -2879,15 +2891,17 @@ def theta_sign_send(acct, to, theta_wei, sequence, chain="mainnet"):
 _theta_lock = asyncio.Lock()
 
 
-async def theta_send_all(net, to):
-    """Пересылает всю THETA с кошелька бота на to. Комиссия — 0.3 TFUEL с того же кошелька.
+async def theta_send_all(net, to, amount=None, acct=None):
+    """Пересылает THETA с кошелька бота (или acct) на to: всю или не больше amount (wei). Комиссия — 0.3 TFUEL с того же кошелька.
     Возвращает (tx_hash, отправлено THETA wei)."""
     from eth_utils import is_address
     if not is_address(to):
         raise ExchangeError(f"Theta: адрес получателя не похож на адрес Theta: {to}")
-    acct = evm_account(net)
+    acct = acct or evm_account(net)
     async with _theta_lock:
         theta_wei, tfuel_wei, seq = await theta_account(acct.address)
+        if amount is not None:
+            theta_wei = min(theta_wei, int(amount))
         if theta_wei <= 0:
             raise ExchangeError("Theta: на кошельке нет THETA для пересылки")
         if tfuel_wei < THETA_FEE_WEI:
@@ -3442,22 +3456,36 @@ EVM_TOKEN_GAS = 65000
 _gas_est = {}
 
 
-_gas_ok = {}  # сеть → (когда проверили, хватает ли газа на пересылку токена)
+_gas_ok = {}  # (сеть, THETA ли, адрес) → (когда проверили, хватает ли газа на пересылку токена)
 
 
 async def gas_short(net, token):
-    """На кошельке бота в EVM-сети нечем заплатить за пересылку токена: купленное застряло бы на кошельке. Не узнали — False."""
-    if not token or token == THETA_TOKEN or not (net in ("eth", "bsc", "monad", "base") or net in arb.get("networks", {})):
-        return False
-    hit = _gas_ok.get(net)
+    """Адрес кошелька (бота или промежуточного), где в EVM-сети нечем заплатить за пересылку токена: купленное застряло бы
+    на нём. Хватает или не узнали — ''."""
+    if not token or not (net in ("eth", "bsc", "monad", "base") or net in arb.get("networks", {})):
+        return ""
+    accts = [evm_account(net)] if token != THETA_TOKEN else []  # TFUEL на кошельке бота проверяет try_open
+    relay = relay_for(net)
+    for acct in accts + ([relay] if relay else []):
+        if await _acct_gas_short(net, token, acct):
+            return acct.address
+    return ""
+
+
+async def _acct_gas_short(net, token, acct):
+    key = (net, token == THETA_TOKEN, acct.address)
+    hit = _gas_ok.get(key)
     if hit and time.time() - hit[0] < (300 if hit[1] else 60):
         return not hit[1]
     try:
-        have, price = await asyncio.wait_for(asyncio.gather(evm_balance(net, None), rpc(net, "eth_gasPrice", [])), 8)
+        if token == THETA_TOKEN:
+            ok = (await asyncio.wait_for(theta_account(acct.address), 8))[1] >= THETA_FEE_WEI
+        else:
+            have, price = await asyncio.wait_for(asyncio.gather(evm_balance(net, None, acct), rpc(net, "eth_gasPrice", [])), 8)
+            ok = have >= int(price, 16) * EVM_TOKEN_GAS
     except Exception:
         return False
-    ok = have >= int(price, 16) * EVM_TOKEN_GAS
-    _gas_ok[net] = (time.time(), ok)
+    _gas_ok[key] = (time.time(), ok)
     return not ok
 
 
@@ -3468,9 +3496,10 @@ async def est_gas_usd(net, token):
     if not token or not net:
         return D(0)
     key = f"{net}:{token}"
+    hops = 2 if relay_for(net) else 1  # через промежуточный кошелёк — два перевода
     hit = _gas_est.get(key)
     if hit and time.time() - hit[0] < 300:
-        return hit[1]
+        return hit[1] * hops
     usd = hit[1] if hit else D(0)
     try:
         if token == THETA_TOKEN:
@@ -3485,7 +3514,7 @@ async def est_gas_usd(net, token):
     except Exception as e:
         print(f"[arb] оценка комиссии сети {key}: {_err(e)[:120]}", flush=True)
     _gas_est[key] = (time.time(), usd)
-    return usd
+    return usd * hops
 
 
 @only_gate
@@ -4189,7 +4218,9 @@ def deal_card(d):
     if going:
         lines.append(f"📤 Вывожу с {src}: {total(going)} шт. — заявка принята, жду на кошельке бота" if not is_bx(d)
                      else f"📤 Вывожу с {src}: {total(going)} шт. — заявка принята")
-    if wallet:
+    if d.get("hop"):
+        lines.append(f"🔁 Ушло с {src}, пересылаю через промежуточный кошелёк …{d['hop']['addr'][-4:]}: {total(wallet)} шт.")
+    elif wallet:
         lines.append(f"✅ Ушло с {src}, жду на кошельке: {total(wallet)} шт.")
     if _dd(d, "forwarded") > 0:
         lines.append(f"🚚 Отправил на {dst}: {fmt(_dd(d, 'forwarded'))} шт."
@@ -6111,10 +6142,13 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
                                                 f"<code>{wallet_address(cfg['net'])}</code> в сети Theta меньше 0.6 TFUEL — "
                                                 f"нечем заплатить за пересылку на Gate. Пополни TFUEL.", every=DAILY)
             return False
-    if not arb["dry_run"] and await gas_short(cfg["net"], res.get("token")):
-        await note_once(f"evmgas:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но на кошельке бота "
-                                          f"<code>{wallet_address(cfg['net'])}</code> в сети {NET_TITLES[cfg['net']]} нет "
-                                          f"{NATIVE_COIN[cfg['net']]} на газ — монеты застряли бы на нём. Пополни на 1–2$.", every=DAILY)
+    no_gas = "" if arb["dry_run"] else await gas_short(cfg["net"], res.get("token"))
+    if no_gas:
+        whose = "кошельке бота" if no_gas == wallet_address(cfg["net"]) else "промежуточном кошельке"
+        gas_coin = "TFUEL" if res.get("token") == THETA_TOKEN else NATIVE_COIN[cfg["net"]]
+        await note_once(f"evmgas:{coin}", f"⛔ <b>{coin}</b>: спред {opp['spread']:.2f}%, но на {whose} "
+                                          f"<code>{no_gas}</code> в сети {NET_TITLES[cfg['net']]} нет "
+                                          f"{gas_coin} на газ — монеты застряли бы на нём. Пополни на 1–2$.", every=DAILY)
         return False
     if not arb["dry_run"] and not contract_confirmed(cfg, res):
         await note_once(f"unconf:{coin}", f"⚠️ <b>{coin}</b>: спред {opp['spread']:.2f}%, но контракт не сверен.\n"
@@ -6477,7 +6511,7 @@ def deal_stage(d):
     if any(not b.get("ok") for b in d.get("batches") or []):
         return f"проверяет вывод с {buy_ex_title(d)}"
     if d.get("forwarding") or any(not b.get("fwd") for b in d.get("batches") or []):
-        return "ждёт монеты на кошельке бота"
+        return "пересылает через промежуточный кошелёк" if d.get("hop") else "ждёт монеты на кошельке бота"
     if d.get("sell_manual"):
         return "продаёшь сам"
     if d.get("sell"):
@@ -7941,6 +7975,8 @@ async def transport_step(d):
         return
     d["last_wallet_check"] = time.time()
     waiting = [b for b in d["batches"] if b["ok"] and not b["fwd"]]
+    if d.get("hop"):
+        return await relay_step(d)
     if not waiting and not d["forwarding"]:
         return
     coin, net = d["coin"], d["cfg"]["net"]
@@ -7994,6 +8030,8 @@ async def transport_step(d):
     if _stopping["on"]:
         return
     _not_halted()
+    if relay_for(net):
+        return await relay_start(d, relay_for(net))
     with sending(f"пересылку {coin}"):
         d["forwarding"], d["forwarding_q"] = True, str(bal)
         await save()
@@ -8009,6 +8047,13 @@ async def transport_step(d):
     sent = D(sent_raw) / scale
     d["forwarding"] = False
     d.pop("forwarding_q", None)
+    await _mark_forwarded(d, sent, tx)
+
+
+async def _mark_forwarded(d, sent, tx):
+    """Монеты ушли на биржу продажи: отмечаем партии, газ, карточку."""
+    coin, net = d["coin"], d["cfg"]["net"]
+    waiting = [b for b in d["batches"] if b["ok"] and not b["fwd"]]
     # Помечаем партии, которые покрывает эта отправка (могли прийти сразу несколько).
     covered = D(0)
     for b in waiting:
@@ -8017,15 +8062,113 @@ async def transport_step(d):
             b["fwd"] = True
             b["fwd_at"] = time.time()
     _add(d, "forwarded", sent)
-    if d["token"]:
-        d.setdefault("gas_tx", []).append({"net": net, "token": d["token"], "tx": tx})  # газ посчитаем в итоге
+    _gas_tx(d, tx)
     _dl_add("fill", lambda: {"c": coin, "ev": "fwd", "id": d["id"], "q": float(sent), "net": net,
-                             "after": round(time.time() - waiting[0]["at"], 1)})
+                             "after": round(time.time() - waiting[0]["at"], 1) if waiting else None})
     why = d.pop("venue_why", "")
-    d["card_tx"], d["card_why"] = str(tx), why
+    d["card_tx"], d["card_why"] = str(tx or ""), why
     await deal_note(d, f"🚚 <b>{coin}</b>: отправил {fmt(sent)} шт. на Gate\ntx: <code>{tx}</code>" + (f"\n🏦 Почему {venue_title(d['venue'])}: {why}" if why else ""),
                  kb=None if d["sell_manual"] else InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                      text=venue_text("✋ Не продавать на Gate — продам сам"), callback_data=f"arbmanual:{d['id']}")]]))
+
+
+def _gas_tx(d, tx):
+    if d["token"] and tx:
+        d.setdefault("gas_tx", []).append({"net": d["cfg"]["net"], "token": d["token"], "tx": tx})  # газ посчитаем в итоге
+
+
+# ---------- кошелёк бота → промежуточный кошелёк → биржа ----------
+#
+# d["hop"] — монеты сделки между двумя переводами; сохраняется до отправки, чтобы перезапуск ничего не потерял:
+#   st 1 — перевод на промежуточный кошелёк: q — сколько отправлено, base — сколько этих монет там было до него;
+#   st 2 — монеты там: q — сколько отправить на биржу, bal — сколько там было перед отправкой (есть — уже отправляли).
+# С промежуточного уходит только пришедшее со сделкой: свои монеты и газ на нём не трогаем.
+
+_NOT_SENT = re.compile(r"на кошельке.* (нет|не хватает|меньше) ")
+
+
+async def _acct_balance(net, token, acct):
+    if token == THETA_TOKEN:
+        return (await theta_account(acct.address))[0]
+    return await evm_balance(net, token, acct)
+
+
+async def _acct_send(net, token, to, amount=None, acct=None):
+    if token == THETA_TOKEN:
+        return await theta_send_all(net, to, amount, acct)
+    return await evm_send_all(net, token, to, amount, acct)
+
+
+async def relay_start(d, relay):
+    """Первый перевод: всё с кошелька бота → промежуточный кошелёк."""
+    coin, net, token = d["coin"], d["cfg"]["net"], d["token"]
+    if token and await _acct_gas_short(net, token, relay):
+        await note_once(f"hopgas:{net}:{coin}", f"⚠️ <b>{coin}</b>: монеты на кошельке бота, но на промежуточном <code>{relay.address}</code> в сети "
+                                                f"{NET_TITLES[net]} нет {'TFUEL' if token == THETA_TOKEN else NATIVE_COIN[net]} на газ. "
+                                                f"Пополни на 1–2$ — перешлю сам.", every=3600)
+        return
+    base = await _acct_balance(net, token, relay)
+    q = await _acct_balance(net, token, evm_account(net))
+    with sending(f"пересылку {coin}"):
+        d["hop"] = {"st": 1, "addr": relay.address, "q": str(q), "base": str(base), "at": time.time()}
+        await save()
+        try:
+            tx, sent = await _acct_send(net, token, relay.address)
+        except ExchangeError as e:
+            if _NOT_SENT.search(str(e)):  # до отправки не дошло
+                d.pop("hop")
+                await save()
+            raise
+        d["hop"].update(q=str(sent), tx=str(tx))
+        _gas_tx(d, tx)
+        await save()
+    print(f"[arb] {coin}: отправил на промежуточный кошелёк, tx {tx}", flush=True)
+    d["last_wallet_check"] = time.time() - 7  # второй перевод — через пару секунд
+
+
+async def relay_step(d):
+    """Второй перевод: пришедшее на промежуточный кошелёк → депозит биржи. И разбор, если первый прервался."""
+    coin, net, token, hop = d["coin"], d["cfg"]["net"], d["token"], d["hop"]
+    relay = RELAY["acct"]
+    if not relay or relay.address != hop["addr"]:
+        raise ExchangeError(f"монеты на промежуточном кошельке {hop['addr']}, а его ключа нет — верни его: /arb_key relay")
+    q, have = int(hop["q"]), await _acct_balance(net, token, relay)
+    if hop["st"] == 1:
+        got = have - int(hop["base"])
+        if got < q * 0.5:
+            wait = time.time() - hop["at"]
+            if not hop.get("tx") and wait > 30 and await _acct_balance(net, token, evm_account(net)) >= q * 0.9:
+                d.pop("hop")  # первый перевод так и не ушёл — начинаем заново
+                await save()
+            elif wait > 1800:
+                await note_once(f"hopwait:{d['id']}", f"⏳ <b>{coin}</b>: монеты ушли с кошелька бота, но на промежуточном <code>{hop['addr']}</code> "
+                                                      f"({NET_TITLES[net]}) их не видно уже 30 минут. Продолжаю ждать.", every=DAILY)
+            return
+        q = min(got, q)
+        hop.update(st=2, q=str(q))
+        await save()
+    scale = D(10) ** d["decimals"]
+    if hop.get("bal") and have <= int(hop["bal"]) - q * 0.5:
+        # Второй перевод ушёл, а бот перезапустился или не дождался подтверждения.
+        d.pop("hop")
+        return await _mark_forwarded(d, D(q) / scale, None)
+    if _stopping["on"]:
+        return
+    VENUE.set(d.get("venue") or "gate")
+    res = await resolve_coin(coin, d["cfg"])
+    address, memo = await gate_deposit_address(coin, res["gate_net"])
+    if memo:
+        raise ExchangeError(f"Gate требует memo для {coin} в сети {NET_TITLES[net]} — эта сеть memo не поддерживает")
+    if _stopping["on"]:
+        return
+    _not_halted()
+    with sending(f"пересылку {coin}"):
+        hop.setdefault("bal", str(have))
+        await save()
+        tx, sent = await _acct_send(net, token, address, q, relay)
+        d.pop("hop")
+        await _mark_forwarded(d, D(sent) / scale, tx)
+        await save()
 
 
 # ---------- BingX: покупка и вывод напрямую на Gate ----------
