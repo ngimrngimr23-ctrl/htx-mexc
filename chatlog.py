@@ -43,6 +43,7 @@ def add(rec):
         for old in list(log)[-40:]:  # карточка сделки и ход отчёта обновляются часто — держим одной записью
             if old.get("id") == rec.get("id") and old["who"] == "bot":
                 old.update(text=rec.get("text"), kb=rec.get("kb"), t_last=rec["t"], n=old.get("n", 1) + 1)
+                _flush_soon()
                 return
     last = log[-1] if log else None
     if last and rec["who"] == "bot" and {k: last.get(k) for k in ("who", "do", "text")} == {k: rec.get(k) for k in ("who", "do", "text")}:
@@ -51,6 +52,10 @@ def add(rec):
         if len(log) >= KEEP:
             _archive(log.popleft())
         log.append({k: v for k, v in rec.items() if v is not None})
+    _flush_soon()
+
+
+def _flush_soon():
     if PATH and _state["timer"] is None:
         try:
             _state["timer"] = asyncio.get_running_loop().call_later(3, flush)

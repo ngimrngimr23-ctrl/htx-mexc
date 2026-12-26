@@ -4174,16 +4174,21 @@ def deal_card(d):
     src, dst = buy_ex_title(d), "\u2060" + venue_title(d.get("venue"))
     lines = [f"🔄 <b>{d['coin']}</b> · {src} → {dst}"]
     if q > 0:
-        lines.append(f"🟢 Купил {fmt(q)} шт. на {fmt(c.quantize(D('0.01')))}$" + (", ещё покупаю" if d.get("buying") else ""))
+        lines.append(f"🟢 Купил {fmt(q)} шт. на {fmt(c.quantize(D('0.01')))}$" + ("" if not d.get("buying") else f". Жду ещё продавцов до {IDLE_SEC} сек., потом выведу"
+                                                                                     if d.get("idle_since") and d.get("buy_until", 0) < time.time() else ", ещё покупаю"))
     else:
         cost = _dd(d, "unw_cost") + sum((D(b["cost"]) for b in out), D(0))
         lines.append(f"📦 Накопленное на {fmt(cost.quantize(D('0.01')))}$")
     total = lambda rows: fmt(sum((D(b["amount"]) for b in rows), D(0)))
     if _dd(d, "unw_qty") > 0 and not d.get("buying"):
-        lines.append(f"⏳ Ждёт вывода с {src}: {fmt(_dd(d, 'unw_qty'))} шт.")
+        n = fmt(_dd(d, "unw_qty"))
+        lines.append(f"⏳ {src} пока не даёт вывести {n} шт.: на счёт пришёл депозит и ещё не подтверждён. Пробую снова сам" if d.get("wd_wait_since")
+                     else f"⏳ {src} не ответил на вывод {n} шт. — проверяю, ушёл ли он" if d.get("wd_try") and d.get("wd_retry_at")
+                     else f"📤 Покупка закончена, отправляю заявку на вывод с {src}: {n} шт.")
     going, wallet = [b for b in out if not b.get("ok")], [b for b in out if b.get("ok") and not b.get("fwd")]
     if going:
-        lines.append(f"📤 Вывожу с {src}: {total(going)} шт.")
+        lines.append(f"📤 Вывожу с {src}: {total(going)} шт. — заявка принята, жду на кошельке бота" if not is_bx(d)
+                     else f"📤 Вывожу с {src}: {total(going)} шт. — заявка принята")
     if wallet:
         lines.append(f"✅ Ушло с {src}, жду на кошельке: {total(wallet)} шт.")
     if _dd(d, "forwarded") > 0:
@@ -5842,7 +5847,7 @@ _zero_buy = {}       # монета → когда ордер «купить с�
 
 def should_preempt(buyer, opp, bank=D(10) ** 9, coin=None):
     """Отдать деньги другой монете: у неё есть продавцы по нужной цене и заработать на ней сейчас можно больше,
-    чем покупатель заработал своей последней покупкой за минуту (дольше минуты без продавцов он и так кончает).
+    чем покупатель заработал своей последней покупкой за минуту (дольше IDLE_SEC без продавцов он и так кончает).
     Монета, чей ордер недавно исполнился на 0, никого не перебивает."""
     if buyer.get("ioc") or opp["mode"] != "taker" or time.time() - _zero_buy.get(coin, 0) < ZERO_BUY_SEC:
         return False
@@ -6745,14 +6750,17 @@ async def buy_step(d):
     await _idle(d, "продавцов по нужной цене нет")
 
 
+IDLE_SEC = 20  # столько ждём новых продавцов по нужной цене; не появились — покупка закончена, выводим
+
+
 async def _idle(d, why):
-    """Нет возможности купить: даём минуту подождать, потом заканчиваем покупку. Докупка по «⚡»
+    """Нет возможности купить: ждём IDLE_SEC, потом заканчиваем покупку. Докупка по «⚡»
     (buy_until) ждёт продавцов до конца своего окна."""
     if d.get("buy_until", 0) > time.time():
         return
     if d["idle_since"] is None:
         d["idle_since"] = time.time()
-    elif time.time() - d["idle_since"] > 60:
+    elif time.time() - d["idle_since"] > IDLE_SEC:
         await _stop_buying(d, why)
 
 
@@ -8777,7 +8785,7 @@ async def bx_start(coin, pct, secs=0, auto=False, venue="gate"):
 
 async def _bx_start(coin, pct, secs, auto, venue):
     """Сделка BingX → Gate по монете: (начата ли, текст ответа). secs — сколько докупать от pct («⚡»),
-    0 — как у автоарбитража: покупка, пока есть продавцы, минуту без них — конец покупки."""
+    0 — как у автоарбитража: покупка, пока есть продавцы; IDLE_SEC без них — конец покупки."""
     coin = coin.upper()
     if not auto:
         _unstop(coin)
