@@ -10778,18 +10778,15 @@ def asset_period(trades, uses, since):
     return r
 
 
-def _left_note(left, where, with_bx=False):
-    """Строка «не продано» в /arb_stats с тем, где эти монеты сейчас (HTX / Gate / в пути)."""
-    seen = "HTX/Gate/BingX" if with_bx else "HTX/Gate"
-    have = sum(where.values(), D(0))
-    places = ", ".join(f"{k} {_qty(v)}" for k, v in where.items() if v > 0)
-    if have >= left * D("0.98"):
-        return f"⏳ не продано {_qty(left)} шт. (сейчас: {places})"
-    if have <= left * D("0.02"):
-        return (f"↗️ {_qty(left)} шт. ушли с {seen} без продажи там (на кошелёк или другую биржу?) — "
-                f"продажу вне {seen} бот не видит")
-    return (f"⏳ не продано {_qty(left)} шт.: на биржах и в пути сейчас {_qty(have)} ({places}), "
-            f"остальные {_qty(left - have)} шт. ушли с {seen} без продажи там — её бот не видит")
+def _left_short(left, places):
+    """Непроданное из купленного за период: сколько лежит (HTX / Gate / BingX / в пути), сколько ушло мимо продажи."""
+    have = min(left, sum(places.values(), D(0)))
+    out = []
+    if have > left * D("0.01"):
+        out.append(f"⏳ {_qty(have)} шт.")
+    if left - have > left * D("0.01"):
+        out.append(f"↗️ {_qty(left - have)} шт.")
+    return " ".join(out)
 
 
 def _money(x):
@@ -10950,7 +10947,8 @@ async def _stats_load():
     if raw and not _stats["t"]:
         try:
             got = json.loads(raw)
-            _stats.update(t=float(got["t"]), msgs=list(got["msgs"]))
+            if got.get("v") == STATS_V:
+                _stats.update(t=float(got["t"]), msgs=list(got["msgs"]))
         except Exception:
             pass
 
@@ -10965,7 +10963,7 @@ async def stats_refresh(say=None):
             _stats.update(t=time.time(), msgs=msgs)
             if ctx.redis:
                 try:
-                    await ctx.redis("SET", "arb:stats", json.dumps({"t": _stats["t"], "msgs": msgs}, ensure_ascii=False))
+                    await ctx.redis("SET", "arb:stats", json.dumps({"t": _stats["t"], "msgs": msgs, "v": STATS_V}, ensure_ascii=False))
                 except Exception as e:
                     print(f"[arb] отчёт не сохранился: {_err(e)[:100]}", flush=True)
     return _stats["msgs"]
@@ -11003,7 +11001,7 @@ async def cmd_stats(message: types.Message):
 async def _stats_show(message):
     msk = datetime.datetime.fromtimestamp(_stats["t"], datetime.timezone(datetime.timedelta(hours=3)))
     msgs = list(_stats["msgs"])
-    msgs[0] = f"🕐 Посчитан в {msk:%H:%M} ({_ago(_stats['t'])} назад), обновляется раз в час\n" + msgs[0]
+    msgs[-1] += f"\n🕐 Посчитан в {msk:%H:%M} ({_ago(_stats['t'])} назад), обновляется раз в час"
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Посчитать заново", callback_data="p:do:statsnow")],
                                                [InlineKeyboardButton(text="📦 Данные и выгрузка", callback_data="p:stats"),
                                                 InlineKeyboardButton(text="🏠 Главная", callback_data="p:home")]])
@@ -11027,6 +11025,38 @@ async def cmd_stats_now(message):
     except Exception:
         pass
     await _stats_show(message)
+
+
+STATS_V = 2         # вид отчёта: сохранённый в прежнем виде не показываем, считаем заново
+STATS_MAX = 3950    # знаков в отчёте без разметки (у Телеграма предел 4096; запас — на строку «Посчитан в»)
+
+
+def _tg_len(text):
+    """Длина сообщения, как её считает Телеграм: без тегов, эмодзи — за два знака."""
+    return len(html.unescape(re.sub(r"<[^>]+>", "", text)).encode("utf-16-le")) // 2
+
+
+def stats_text(head, periods, tail):
+    """Отчёт одним сообщением: head, сделки по периодам, tail. periods — [(название, [(прибыль, строка)])], строки по
+    убыванию важности. Не помещается — убираем самые мелкие монеты, начиная с самого длинного списка."""
+    keep = [len(rows) for _, rows in periods]
+
+    def render():
+        out = [head]
+        for i, (title, rows) in enumerate(periods):
+            lines = [line for _, line in rows[:keep[i]]]
+            if keep[i] < len(rows):
+                cut = rows[keep[i]:]
+                lines.append(f"… ещё монет: {len(cut)}, вместе {sum((x[0] for x in cut), D(0)):+.2f}$")
+            body = "\n".join(lines) or "сделок не было"
+            # Сутки видны сразу, неделя и месяц свёрнуты — раскрываются нажатием.
+            out.append(f"\n📅 <b>{title}</b>\n" + (body if i == 0 or len(lines) < 5 else f"<blockquote expandable>{body}</blockquote>"))
+        return "\n".join(out + [tail])
+    text = render()
+    while _tg_len(text) > STATS_MAX and max(keep, default=0) > 3:
+        keep[max(range(len(keep)), key=lambda i: (keep[i], i))] -= 1
+        text = render()
+    return text
 
 
 async def build_stats(say=None):
@@ -11211,24 +11241,17 @@ async def build_stats(say=None):
         books[asset] = (trades, tops, uses, lots, opening)
 
     where_all = "HTX, Gate и BingX" if with_bx else "HTX и Gate"
-    blocks = [f"📊 <b>Итоги по всем сделкам {where_all}</b>" + (" (и старым на MEXC)" if mexc_tr is not None else "")]
+    blocks = []
     (usdt, cap_parts, cap_err), (coins_usd, coin_places, coin_items, coin_err) = await asyncio.gather(
         usdt_capital(), coins_capital(hb, gb, bxb))
     capital = usdt + coins_usd
     shown = [x for x in coin_items if x[2] >= 1][:12]
     rest = coins_usd - sum((x[2] for x in shown), D(0))
-    coin_lines = "".join(f"\n   · {c} {_qty(q)} шт. ≈ {_money(v)}$ ({w})" for c, q, v, w in shown)
-    if rest >= D("0.01"):
-        coin_lines += f"\n   · мелкие остатки ≈ {_money(rest)}$"
-    blocks.append(f"💼 Капитал сейчас: <b>{_money(capital)}$</b>"
-                  f"\n• USDT {_money(usdt)}$ ("
-                  + ", ".join(f"{k} {_money(v)}" for k, v in cap_parts if v > 0) + ")"
-                  + f"\n• монеты {_money(coins_usd)}$"
-                  + (" (" + ", ".join(f"{k} {_money(v)}" for k, v in coin_places) + ")" if coin_places else "")
-                  + coin_lines
-                  + (f"\n⚠️ Не посчитал: {html.escape(', '.join(cap_err + coin_err))}" if cap_err or coin_err else "")
-                  + "\n<i>Монеты — по текущей цене покупателя (за сколько продались бы сейчас). "
-                    "% прибыли за период — от всего капитала.</i>")
+    coins_txt = [f"{c} {_money(v)}$ ({w})" for c, q, v, w in shown] + ([f"мелочь {_money(rest)}$"] if rest >= D("0.01") else [])
+    blocks.append(f"\n💼 Капитал сейчас: <b>{_money(capital)}$</b>"
+                  f"\n• USDT {_money(usdt)}$: " + ", ".join(f"{k} {_money(v)}" for k, v in cap_parts if v >= D("0.01"))
+                  + f"\n• монеты {_money(coins_usd)}$" + (": " + ", ".join(coins_txt) if coins_txt else "")
+                  + (f"\n⚠️ Не посчитал: {html.escape(', '.join(cap_err + coin_err)[:300])}" if cap_err or coin_err else ""))
     # Где непроданные монеты сейчас на самом деле: HTX, Gate, в пути. Чего там нет — ушло с бирж мимо
     # продажи на HTX/Gate (вывели на другую биржу, продали там) — так и пишем, а не «не продано».
     held = {}
@@ -11259,9 +11282,10 @@ async def build_stats(say=None):
     if active:
         blocks.append("⏳ Идут сделки: " + "; ".join(f"<b>{c}</b> — {st}" for c, st in sorted(active)))
     if settle_err:
-        blocks.append("⚠️ Не смог сверить с историей Gate: " + html.escape("; ".join(settle_err)))
+        blocks.append("⚠️ Не смог сверить с историей Gate: " + html.escape("; ".join(settle_err)[:300]))
     if problems:
-        blocks.append("⚠️ <b>Не удалось получить</b> (итог может быть неполным): " + "; ".join(problems))
+        blocks.append("⚠️ <b>Не удалось получить</b> (итог может быть неполным): " + html.escape("; ".join(problems)[:500]))
+    totals, lists = [], []
     for title, since in periods:
         rows, tot = [], {"pnl": D(0), "cost": D(0), "buy_usd": D(0), "sell_usd": D(0)}
         for asset, (trades, tops, uses, lots, opening) in books.items():
@@ -11273,42 +11297,19 @@ async def build_stats(say=None):
             for k in ("pnl", "cost", "buy_usd", "sell_usd"):
                 tot[k] += r[k]
             pct = f" ({r['pnl'] / r['cost'] * 100:+.2f}%)" if r["cost"] else ""
-            line = (f"• <b>{asset}</b> <b>{r['pnl']:+.2f}$</b>{pct}: куплено {_qty(r['buy_q'])} шт. за "
-                    f"{_money(r['buy_usd'])}$, продано {_qty(r['sell_q'])} шт. за {_money(r['sell_usd'])}$")
-            notes = []
-            if gas >= D("0.01"):
-                notes.append(f"комиссия сети за пересылку −{_money(gas)}$ (уже в прибыли)")
+            line = f"• {asset} {r['pnl']:+.2f}${pct} · {_money(r['buy_usd'])} → {_money(r['sell_usd'])}$"
             if r["unm_q"] > r["sell_q"] * D("0.001"):
-                notes.append(f"⚠️ {_qty(r['unm_q'])} шт. продано без покупки за {STATS_DAYS} дн. (старые) — не в прибыли")
+                line += f" ⚠️ {_qty(r['unm_q'])} шт. старые, не в прибыли"
             if r["p_left"] > r["p_bought"] * D("0.002") and r["buy_q"]:
-                notes.append(_left_note(r["p_left"], held.get(asset) or {}, with_bx))
-            if notes:
-                line += "\n   " + " · ".join(notes)
-            rows.append((abs(r["pnl"]), line))
-        # Те же границы, по которым считается период: с since до момента запроса (now), время МСК.
-        msk = lambda ts: datetime.datetime.fromtimestamp(ts, datetime.timezone(datetime.timedelta(hours=3)))
-        block = f"\n📅 <b>{title}</b> ({msk(since):%d.%m %H:%M} – {msk(now):%d.%m %H:%M} МСК)"
-        if not rows:
-            blocks.append(block + ": сделок не было")
-            continue
-        pct = f" ({tot['pnl'] / capital * 100:+.2f}% от капитала)" if capital > 0 else ""
-        block += (f": прибыль <b>{tot['pnl']:+.2f}$</b>{pct} · куплено на {_money(tot['buy_usd'])}$ · "
-                  f"продано на {_money(tot['sell_usd'])}$")
-        blocks.append(block)
-        blocks += [line for _, line in sorted(rows, key=lambda x: -x[0])]
-    blocks.append("\n<i>Продажа (на любой бирже) списывает купленные до неё монеты по их цене, комиссия "
-                  "вывода и сети (пересылка на Gate) — расход. Пары к USDT.</i>")
-
-    # Телеграм — до 4096 символов в сообщении: режем по блокам.
-    msgs, cur = [], ""
-    for b in blocks:
-        if len(cur) + len(b) + 1 > 3850:
-            msgs.append(cur)
-            cur = ""
-        cur += ("\n" if cur else "") + b
-    if cur:
-        msgs.append(cur)
-    return msgs
+                line += " " + _left_short(r["p_left"], held.get(asset) or {})
+            rows.append((r["pnl"], line))
+        pct = f" ({tot['pnl'] / capital * 100:+.2f}%)" if capital > 0 else ""
+        totals.append(f"{title}: <b>{tot['pnl']:+.2f}$</b>{pct} · оборот {_money(tot['buy_usd'])} → {_money(tot['sell_usd'])}$")
+        lists.append((title, sorted(rows, key=lambda x: -abs(x[0]))))
+    head = "\n".join([f"📊 <b>Прибыль</b> ({where_all}{', старая MEXC' if mexc_tr is not None else ''})"] + totals + blocks)
+    tail = ("\n<i>Монета, прибыль, куплено → продано в $. Все комиссии уже вычтены, % в итогах — от капитала. "
+            "⏳ не продано, ↗️ ушло с бирж без продажи там.</i>")
+    return [stats_text(head, lists, tail)]
 
 
 @router.message(Command("arb_list"))
