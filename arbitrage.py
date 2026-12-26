@@ -13245,6 +13245,7 @@ async def gate_sweep_step():
                  f"(id {html.escape(str((res or {}).get('id') or '?'))}). Дальше — на кошелёк бота и на HTX.")
 
 
+BY_BOOK_ERR = "адресная книга Bybit: "
 BY_FAILED = {"CancelByUser": "отменён", "Reject": "отклонён Bybit", "Fail": "не прошёл"}
 by_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
 
@@ -13301,6 +13302,35 @@ async def by_arb_way():
     return ch, address
 
 
+async def by_book_find(address, chain, title):
+    """Адрес в адресной книге вывода Bybit: (запись для этой сети или None, что не так — простыми словами).
+    Bybit сверяет адрес с книгой буква в букву вместе с сетью и меткой. Книга не прочиталась — (None, "")."""
+    rows, cursor = [], ""
+    try:
+        for _ in range(10):
+            r = await by_req("/v5/asset/withdraw/query-address", {"limit": 50, **({"cursor": cursor} if cursor else {})})
+            rows += r.get("rows") or []
+            cursor = r.get("nextPageCursor") or ""
+            if not cursor or not r.get("rows"):
+                break
+    except Exception as e:
+        print(f"[arb] адресная книга Bybit не прочиталась: {_err(e)[:150]}", flush=True)
+        return None, ""
+    same = [x for x in rows if str(x.get("address") or "").lower() == address.lower()]
+    print(f"[arb] адресная книга Bybit: записей {len(rows)}, с адресом …{address[-4:]}: "
+          + (", ".join(f"{x.get('coin')}/{x.get('chain')}/метка {'есть' if x.get('tag') else 'нет'}/статус {x.get('status')}" for x in same) or "нет"), flush=True)
+    here = [x for x in same if str(x.get("chain") or "").upper() == chain.upper() and str(x.get("coin") or "").upper() in ("USDT", "BASECOIN")]
+    here.sort(key=lambda x: (str(x.get("status")) == "1", str(x.get("coin")).upper() != "USDT"))
+    if here and str(here[0].get("status")) == "1":
+        return here[0], f"адрес {address} добавлен недавно: Bybit первые 24 часа на новый адрес не выводит. Потом выведу сам"
+    if here:
+        return here[0], ""
+    if same:
+        nets = ", ".join(sorted({f"{'все монеты' if str(x.get('coin')).upper() == 'BASECOIN' else x.get('coin')} — {x.get('chain')}" for x in same}))
+        return None, f"адрес {address} в адресной книге Bybit есть, но не для USDT в сети {title}. Сейчас он сохранён так: {nets}"
+    return None, f"адреса {address} нет в адресной книге вывода Bybit"
+
+
 async def by_sweep_step():
     """USDT с Bybit → кошелёк бота: весь остаток, когда накопилось от порога. Сеть — Aptos, а пока она закрыта — Arbitrum
     (от by_arb_min). Дальше — пополнение HTX."""
@@ -13351,6 +13381,7 @@ async def by_sweep_step():
     if amount < ch["min"] or fee > amount * D("0.02"):
         _by_say(f"{fmt(amount)} USDT: минимум Bybit {fmt(ch['min'])}, комиссия {fmt(fee)} — коплю")
         return
+    saved, wrong = await by_book_find(address, ch["chain"], title)
     with sending("вывод USDT с Bybit"):
         if uta > 0:  # вывод — со счёта Funding: только с него видно, что уходит ровно эта сумма
             await by_req("/v5/asset/transfer/inter-transfer", body={
@@ -13361,12 +13392,15 @@ async def by_sweep_step():
         await save()
         try:
             r = await by_req("/v5/asset/withdraw/create", body={
-                "coin": "USDT", "chain": ch["chain"], "address": address, "amount": dstr(amount), "forceChain": 1,
+                "coin": "USDT", "chain": ch["chain"], "address": saved["address"] if saved else address, "amount": dstr(amount),
+                "forceChain": 1, **({"tag": saved["tag"]} if saved and saved.get("tag") else {}),
                 "accountType": "FUND", "feeType": 1, "timestamp": int(time.time() * 1000), "requestId": uuid.uuid4().hex})
         except ExchangeError as e:
             if not _is_net_error(e):
                 arb["by_sweep_hold"] = time.time() + SWEEP_RETRY
                 await save()
+                if wrong:
+                    raise ExchangeError(f"{BY_BOOK_ERR}{wrong}") from e
             raise
         arb["by_sweep_wd"] = {"id": str(r["id"]), "amount": str(amount), "t": time.time()}
         await save()
@@ -13385,7 +13419,10 @@ async def by_sweep_loop():
             if not _is_net_error(e):
                 print(f"[arb] вывод с Bybit: {t[:200]}", flush=True)
                 hint = ""
-                if "/withdraw" in t or "ключ" in t:
+                if t.startswith(BY_BOOK_ERR):
+                    hint = ("" if "24 часа" in t else "\nДобавь на Bybit в адресную книгу вывода: монета USDT, эта же сеть, этот же адрес, без memo. "
+                            "Дальше выведу сам.")
+                elif "/withdraw" in t or "ключ" in t:
                     hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а в адресную "
                             f"книгу вывода добавлены адреса: {_aptos_addr_text()} (сеть Aptos) и {_relay_addr_text()} (сеть Arbitrum One).")
                 await note_once("by_sweep_err" + re.sub(r"\d{6,}|:", "#", t)[:80], f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
