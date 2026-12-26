@@ -3468,6 +3468,12 @@ async def gas_short(net, token):
     relay = relay_for(net)
     for acct in accts + ([relay] if relay else []):
         if await _acct_gas_short(net, token, acct):
+            if acct is relay:
+                try:
+                    if await asyncio.wait_for(relay_gas_plan(net, token, relay), 8) > 0:
+                        continue  # хватит газа кошелька бота: поделится, когда монеты придут
+                except Exception:
+                    continue  # не узнали
             return acct.address
     return ""
 
@@ -3479,14 +3485,58 @@ async def _acct_gas_short(net, token, acct):
         return not hit[1]
     try:
         if token == THETA_TOKEN:
-            ok = (await asyncio.wait_for(theta_account(acct.address), 8))[1] >= THETA_FEE_WEI
+            ok = (await asyncio.wait_for(theta_account(acct.address), 8))[1] >= relay_gas_need(net, token, 0)
         else:
             have, price = await asyncio.wait_for(asyncio.gather(evm_balance(net, None, acct), rpc(net, "eth_gasPrice", [])), 8)
-            ok = have >= int(price, 16) * EVM_TOKEN_GAS
+            ok = have >= (relay_gas_need(net, token, int(price, 16)) if acct is RELAY["acct"] else int(price, 16) * EVM_TOKEN_GAS)
     except Exception:
         return False
     _gas_ok[key] = (time.time(), ok)
     return not ok
+
+
+L2_GAS_MIN = 2 * 10 ** 13  # wei: в сетях поверх Ethereum к газу добавляется плата за запись в Ethereum, в цене газа её не видно
+RELAY_GAS_TIMES = 5        # газа промежуточному кошельку даём сразу на столько пересылок
+_relay_gas_locks = {}
+
+
+def relay_gas_need(net, token, price):
+    """Сколько газа (wei) нужно промежуточному кошельку на одну пересылку токена, с запасом на скачок цены."""
+    if token == THETA_TOKEN:
+        return THETA_FEE_WEI
+    need = price * EVM_TOKEN_GAS * 2
+    return max(need, L2_GAS_MIN) if NATIVE_COIN[net] == "ETH" and net != "eth" else need
+
+
+async def relay_gas_plan(net, token, relay):
+    """Сколько газа (wei) перевести с кошелька бота на промежуточный: 0 — там хватает, -1 — у бота самого мало
+    (ему остаётся на свою пересылку и на этот перевод)."""
+    bot = evm_account(net)
+    price, have, mine = await asyncio.gather(rpc(net, "eth_gasPrice", []), evm_balance(net, None, relay), evm_balance(net, None, bot))
+    price = int(price, 16)
+    need = relay_gas_need(net, token, price)
+    if have >= need:
+        return 0
+    amount = min(need * RELAY_GAS_TIMES - have, mine - need - 21000 * price * 3)
+    return amount if amount > 0 and have + amount >= need else -1
+
+
+async def relay_gas_fill(net, token, relay):
+    """На промежуточном кошельке мало газа — переводит его с кошелька бота. True — газ там есть."""
+    async with _relay_gas_locks.setdefault(net, asyncio.Lock()):  # две сделки в одной сети не переводят дважды
+        amount = await relay_gas_plan(net, token, relay)
+        if amount < 0:
+            return False
+        if amount:
+            if _stopping["on"]:
+                return False
+            _not_halted()
+            with sending("перевод газа"):
+                tx, sent = await evm_send_all(net, None, relay.address, amount)
+            await notify(f"⛽ Перевёл {fmt((D(sent) / D(10) ** 18).quantize(D('0.00000001')))} {NATIVE_COIN[net]} ({NET_TITLES[net]}) на газ с кошелька бота на "
+                         f"промежуточный <code>{relay.address}</code>.\ntx: <code>{tx}</code>")
+        _gas_ok.pop((net, token == THETA_TOKEN, relay.address), None)
+        return True
 
 
 @only_gate
@@ -8102,10 +8152,10 @@ async def _acct_send(net, token, to, amount=None, acct=None):
 async def relay_start(d, relay):
     """Первый перевод: всё с кошелька бота → промежуточный кошелёк."""
     coin, net, token = d["coin"], d["cfg"]["net"], d["token"]
-    if token and await _acct_gas_short(net, token, relay):
+    if token and not await relay_gas_fill(net, token, relay):
         await note_once(f"hopgas:{net}:{coin}", f"⚠️ <b>{coin}</b>: монеты на кошельке бота, но на промежуточном <code>{relay.address}</code> в сети "
-                                                f"{NET_TITLES[net]} нет {'TFUEL' if token == THETA_TOKEN else NATIVE_COIN[net]} на газ. "
-                                                f"Пополни на 1–2$ — перешлю сам.", every=3600)
+                                                f"{NET_TITLES[net]} нет {'TFUEL' if token == THETA_TOKEN else NATIVE_COIN[net]} на газ, и на кошельке бота его мало, чтобы поделиться. "
+                                                f"Пополни любой из них на 1–2$ — перешлю сам.", every=3600)
         return
     base = await _acct_balance(net, token, relay)
     q = await _acct_balance(net, token, evm_account(net))
@@ -13415,7 +13465,7 @@ async def gate_sweep_step():
     # 1) Промежуточный кошелёк → кошелёк бота: всё, что пришло с Gate и Bybit.
     bal = D(await evm_balance(net, ARB_USDT, relay)) / D(10) ** 6
     if bal >= RELAY_MIN:
-        if await evm_balance(net, None, relay) <= 0:
+        if not await relay_gas_fill(net, ARB_USDT, relay):
             await note_once("relay_gas", f"⚠️ На промежуточном кошельке <code>{relay.address}</code> {fmt(bal)} USDT, "
                                          f"но нет ETH в Arbitrum на газ — пополни на 1–2$.", every=6 * 3600)
         else:
@@ -13504,7 +13554,7 @@ async def by_arb_way():
     address = RELAY["acct"].address
     if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
         raise ExchangeError("адрес промежуточного кошелька неправильный — не вывожу")
-    if await evm_balance(net, None, RELAY["acct"]) <= 0:
+    if not await relay_gas_fill(net, ARB_USDT, RELAY["acct"]):
         raise ExchangeError("на промежуточном кошельке в Arbitrum нет ETH на газ — USDT застряли бы там")
     if await evm_balance(net, None) <= 0:
         raise ExchangeError("на кошельке бота в Arbitrum нет ETH на газ — USDT застряли бы там")
