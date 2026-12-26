@@ -2694,8 +2694,6 @@ def aptos_keys():
     """(приватный ключ ed25519, pubkey 32 байта, адрес 0x…)."""
     global _aptos_keys
     if _aptos_keys is None:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives import serialization
         raw = (APTOS_PRIVATE_KEY or "").strip()
         if raw.lower().startswith("ed25519-priv-"):  # формат AIP-80
             raw = raw[len("ed25519-priv-"):]
@@ -2703,14 +2701,30 @@ def aptos_keys():
             raw = (EVM_PRIVATE_KEY or "").strip()
             if not raw:
                 raise ExchangeError("не задан APTOS_PRIVATE_KEY (или EVM_PRIVATE_KEY) для Aptos")
-        hx = raw[2:] if raw.lower().startswith("0x") else raw
-        if not re.fullmatch(r"[0-9a-fA-F]{64}", hx):
-            raise ExchangeError("APTOS_PRIVATE_KEY: нужен ключ ed25519 — 64 hex-символа")
-        priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(hx))
-        pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-        addr = "0x" + hashlib.sha3_256(pub + b"\x00").hexdigest()  # схема ed25519 = 0x00
-        _aptos_keys = (priv, pub, addr)
+        _aptos_keys = _aptos_derive(raw)
     return _aptos_keys
+
+
+def _aptos_derive(raw):
+    """Ключ (64 hex) → (приватный ed25519, pubkey, адрес Aptos)."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    hx = raw[2:] if raw.lower().startswith("0x") else raw
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", hx):
+        raise ExchangeError("APTOS_PRIVATE_KEY: нужен ключ ed25519 — 64 hex-символа")
+    priv = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(hx))
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return priv, pub, "0x" + hashlib.sha3_256(pub + b"\x00").hexdigest()  # схема ed25519 = 0x00
+
+
+def relay_aptos_keys():
+    """Кошелёк Aptos промежуточного кошелька — из того же ключа /arb_key relay (как у бота из EVM-ключа). None — ключа нет."""
+    if not RELAY["key"]:
+        return None
+    if RELAY.get("apt_for") != RELAY["key"]:
+        RELAY.update(apt=_aptos_derive(RELAY["key"]), apt_for=RELAY["key"])
+        print(f"[arb] промежуточный кошелёк в Aptos: {RELAY['apt'][2]}", flush=True)
+    return RELAY["apt"]
 
 
 async def aptos_req(method, path, body=None, raw=None):
@@ -2737,17 +2751,17 @@ async def aptos_view(function, type_args, args):
     return await aptos_req("POST", "/view", {"function": function, "type_arguments": type_args, "arguments": args})
 
 
-async def aptos_usdt_balance():
-    """USDt на кошельке бота в Aptos, в минимальных единицах (6 знаков)."""
+async def aptos_usdt_balance(keys=None):
+    """USDt на кошельке бота (или keys) в Aptos, в минимальных единицах (6 знаков)."""
     res = await aptos_view("0x1::primary_fungible_store::balance", ["0x1::fungible_asset::Metadata"],
-                           [aptos_keys()[2], APTOS_USDT])
+                           [(keys or aptos_keys())[2], APTOS_USDT])
     return int(res[0])
 
 
-async def aptos_apt_balance():
+async def aptos_apt_balance(keys=None):
     """APT на газ, в октах (8 знаков). Аккаунта ещё нет — 0."""
     try:
-        res = await aptos_view("0x1::coin::balance", ["0x1::aptos_coin::AptosCoin"], [aptos_keys()[2]])
+        res = await aptos_view("0x1::coin::balance", ["0x1::aptos_coin::AptosCoin"], [(keys or aptos_keys())[2]])
         return int(res[0])
     except ExchangeError:
         return 0
@@ -2770,8 +2784,8 @@ def _aptos_transfer_payload(to, amount):
             + _uleb(1) + type_tag + _uleb(len(args)) + b"".join(_uleb(len(a)) + a for a in args))
 
 
-def _aptos_signed_tx(seq, payload, gas_price, expires, chain_id):
-    priv, pub, addr = aptos_keys()
+def _aptos_signed_tx(seq, payload, gas_price, expires, chain_id, keys=None):
+    priv, pub, addr = keys or aptos_keys()
     raw = (_apt_addr(addr) + int(seq).to_bytes(8, "little") + payload
            + APTOS_MAX_GAS.to_bytes(8, "little") + int(gas_price).to_bytes(8, "little")
            + int(expires).to_bytes(8, "little") + bytes([chain_id]))
@@ -2779,9 +2793,9 @@ def _aptos_signed_tx(seq, payload, gas_price, expires, chain_id):
     return raw + b"\x00" + _uleb(32) + pub + _uleb(64) + sig  # аутентификатор Ed25519
 
 
-async def aptos_send_usdt(to, amount):
-    """Переводит amount (единицы USDt) на адрес to. Возвращает хэш, когда транзакция прошла."""
-    _, _, addr = aptos_keys()
+async def aptos_send_usdt(to, amount, keys=None):
+    """Переводит amount (единицы USDt) на адрес to с кошелька бота (или keys). Возвращает хэш, когда транзакция прошла."""
+    _, _, addr = keys or aptos_keys()
     info, gas = await asyncio.gather(aptos_req("GET", ""), aptos_req("GET", "/estimate_gas_price"))
     try:
         seq = int((await aptos_req("GET", f"/accounts/{addr}"))["sequence_number"])
@@ -2791,7 +2805,7 @@ async def aptos_send_usdt(to, amount):
         seq = 0
     price = int(gas.get("gas_estimate") or 100)
     tx = _aptos_signed_tx(seq, _aptos_transfer_payload(to, amount), price, int(time.time()) + 120,
-                          int(info["chain_id"]))
+                          int(info["chain_id"]), keys)
     txh = (await aptos_req("POST", "/transactions", raw=tx))["hash"]
     for _ in range(40):
         await asyncio.sleep(3)
@@ -10616,6 +10630,10 @@ async def usdt_capital():
         jobs.append(one("кошелёк Aptos", apt_usdt()))
     if RELAY["acct"]:
         jobs.append(one("промежуточный", evm_usdt(42161, "Arbitrum One", ARB_USDT, RELAY["acct"])))
+
+        async def relay_apt():
+            return D(await aptos_usdt_balance(relay_aptos_keys())) / D(10) ** 6
+        jobs.append(one("промежуточный Aptos", relay_apt()))
     if exchanges.BINGX["key"]:
         async def bx_usdt():
             (free, locked), fund = await asyncio.gather(bx_balance("USDT"), bxs_fund("USDT"))
@@ -13203,6 +13221,39 @@ RELAY_MIN = D(10)           # с промежуточного кошелька �
 gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
 
 
+async def relay_aptos_step():
+    """Aptos: промежуточный кошелёк → кошелёк бота, всё, что пришло с Bybit (дальше — пополнение HTX)."""
+    if not RELAY["key"] or not arb.get("by_sweep", True) or not exchanges.BYBIT["key"] or not arb["enabled"] or arb["dry_run"] \
+            or not store["loaded"]:
+        return
+    keys, to = relay_aptos_keys(), aptos_keys()[2]
+    if keys[2] == to:
+        return
+    raw = await aptos_usdt_balance(keys)
+    if D(raw) / D(10) ** 6 < RELAY_MIN:
+        return
+    if await aptos_apt_balance(keys) < APTOS_MAX_GAS * 150:
+        await note_once("relay_apt_gas", f"⚠️ На промежуточном кошельке Aptos <code>{keys[2]}</code> лежит {fmt(D(raw) / D(10) ** 6)} USDT, "
+                                         f"но мало APT на газ — пополни на 0.1 APT, и перешлю сам.", every=6 * 3600)
+        return
+    with sending("пересылка USDT в Aptos"):
+        tx = await aptos_send_usdt(to, raw, keys)
+    await notify(f"🔁 Переслал {fmt(D(raw) / D(10) ** 6)} USDT (Aptos) с <code>{keys[2]}</code> на кошелёк бота <code>{to}</code>.\n"
+                 f"tx: <code>{tx}</code>")
+
+
+async def relay_aptos_loop():
+    while True:
+        try:
+            await relay_aptos_step()
+        except Exception as e:
+            print(f"[arb] пересылка Aptos: {_err(e)[:200]}", flush=True)
+            if not _is_net_error(e):
+                await note_once("relay_apt_err", f"⚠️ USDT в Aptos не переслал с промежуточного кошелька: <code>{html.escape(_err(e)[:200])}</code>\n"
+                                                 f"Пробую дальше сам.", every=6 * 3600)
+        await asyncio.sleep(60)
+
+
 async def gate_sweep_step():
     """Цепочка USDT в Arbitrum: Gate / Bybit → промежуточный кошелёк → кошелёк бота (дальше — пополнение HTX)."""
     if not RELAY["acct"] or not (arb.get("gate_sweep") or arb.get("by_sweep", True)) or not arb["enabled"] or arb["dry_run"] \
@@ -13272,15 +13323,23 @@ async def by_usdt_chain(title):
 
 
 async def by_aptos_way():
-    """Aptos: сеть Bybit и адрес бота. Деньги не должны застрять на кошельке: нужен APT на газ и открытый депозит HTX."""
+    """Aptos: сеть Bybit и адрес промежуточного кошелька. Деньги не должны застрять: нужен APT на газ на обоих кошельках и
+    открытый депозит HTX."""
     ch = await by_usdt_chain("Aptos")
+    keys = relay_aptos_keys()
+    if not keys:
+        raise ExchangeError("не задан ключ промежуточного кошелька (/arb_key relay) — в Aptos не вывожу")
+    if await aptos_apt_balance(keys) < APTOS_MAX_GAS * 150:
+        await note_once("relay_apt_gas0", f"ℹ️ Bybit открыл вывод USDT в Aptos. Чтобы выводить там, пришли 0.1 APT на газ на промежуточный "
+                                          f"кошелёк (сеть Aptos):\n<code>{keys[2]}</code>\nПока вывожу через Arbitrum.", every=DAILY)
+        raise ExchangeError("на промежуточном кошельке в Aptos мало APT на газ — USDT застряли бы там")
     if await aptos_apt_balance() < APTOS_MAX_GAS * 150:
         raise ExchangeError(f"на кошельке бота в Aptos мало APT на газ (нужно от {fmt(D(APTOS_MAX_GAS * 150) / D(10) ** 8)}) — "
                             f"USDT застряли бы там")
     await htx_usdt_deposit_address("apt", APTOS_USDT)
-    address = aptos_keys()[2]
+    address = keys[2]
     if not re.fullmatch(r"0x[0-9a-f]{64}", address):
-        raise ExchangeError("адрес кошелька бота в Aptos неправильный — не вывожу")
+        raise ExchangeError("адрес промежуточного кошелька в Aptos неправильный — не вывожу")
     return ch, address
 
 
@@ -13405,8 +13464,8 @@ async def by_sweep_step():
         arb["by_sweep_wd"] = {"id": str(r["id"]), "amount": str(amount), "t": time.time()}
         await save()
     _by_say(f"вывел {fmt(amount)} USDT")
-    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети {title} на {'промежуточный кошелёк' if title == 'Arbitrum' else 'кошелёк бота'} "
-                 f"<code>{address}</code> (комиссия {fmt(fee)} USDT). Дальше — {'на кошелёк бота и ' if title == 'Arbitrum' else ''}на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
+    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети {title} на промежуточный кошелёк "
+                 f"<code>{address}</code> (комиссия {fmt(fee)} USDT). Дальше — на кошелёк бота и на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
 
 
 async def by_sweep_loop():
@@ -13424,10 +13483,18 @@ async def by_sweep_loop():
                             "Дальше выведу сам.")
                 elif "/withdraw" in t or "ключ" in t:
                     hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а в адресную "
-                            f"книгу вывода добавлены адреса: {_aptos_addr_text()} (сеть Aptos) и {_relay_addr_text()} (сеть Arbitrum One).")
+                            f"книгу вывода добавлены адреса: {_relay_apt_text()} (сеть Aptos) и {_relay_addr_text()} (сеть Arbitrum One).")
                 await note_once("by_sweep_err" + re.sub(r"\d{6,}|:", "#", t)[:80], f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
                                                 f"Выключить: /arb_money bybit off", every=6 * 3600)
         await asyncio.sleep(60)
+
+
+def _relay_apt_text():
+    """Адрес промежуточного кошелька в Aptos: на него USDT идут с Bybit."""
+    try:
+        return f"<code>{relay_aptos_keys()[2]}</code>"
+    except Exception:
+        return "промежуточный кошелёк не задан (/arb_key relay)"
 
 
 def _relay_addr_text():
@@ -13440,10 +13507,6 @@ def _money_text():
     by_on = arb.get("by_sweep", True) and exchanges.BYBIT["key"]
     level = D(str(arb.get("topup_usd") or 0))
     st = lambda s: f"\n   <i>{html.escape(s['text'])}</i>" if s["t"] else ""
-    try:
-        apt = aptos_keys()[2]
-    except Exception:
-        apt = "?"
     return ("💸 <b>Движение USDT</b>\n"
             + (f"• <b>Gate</b>: вывожу, когда накопилось от <b>{arb.get('gate_sweep_min', 700):g}$</b> (Arbitrum)" if gate_on else
                "• <b>Gate</b>: вывод выключен" + ("" if RELAY["acct"] else " — нет ключа промежуточного кошелька (/arb_key relay)"))
@@ -13456,7 +13519,7 @@ def _money_text():
                if level > 0 else "\n• <b>HTX</b>: пополнение выключено") + (st(topup_status) if level > 0 else "")
             + "\n\nИзменить:\n<code>/arb_money gate 700</code> · <code>/arb_money bybit 50</code> · <code>/arb_money htx 1000</code>\n"
               "Выключить: <code>/arb_money bybit off</code> (так же gate, htx)"
-            + f"\n\nBybit → Aptos: в адресную книгу вывода Bybit добавь адрес бота (сеть Aptos)\n<code>{apt}</code>"
+            + f"\n\nBybit → Aptos: в адресную книгу вывода Bybit добавь адрес промежуточного кошелька (сеть Aptos), на нём нужно 0.1 APT на газ\n{_relay_apt_text()}"
             + f"\nBybit → Arbitrum: туда же адрес промежуточного кошелька (сеть Arbitrum One)\n{_relay_addr_text()}")
 
 
@@ -13598,7 +13661,7 @@ async def start():
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
-             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
+             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
              asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
              asyncio.create_task(carry_sell_loop()), asyncio.create_task(card_loop()), asyncio.create_task(stats_loop()),
