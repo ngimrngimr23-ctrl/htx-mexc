@@ -442,7 +442,7 @@ async def scr_auto(arg=""):
 async def scr_money(arg=""):
     text = A._money_text().split("\n\nИзменить:")[0]
     if A.exchanges.BYBIT["key"]:
-        text += f"\n\nВ адресной книге Bybit должен быть адрес бота для Arbitrum One:\n{A._evm_addr_text()}"
+        text += f"\n\nВ адресной книге Bybit должен быть адрес промежуточного кошелька для Arbitrum One:\n{A._relay_addr_text()}"
     gate, by = bool(A.arb.get("gate_sweep")), bool(A.arb.get("by_sweep", True))
     return text, _kb(
         [_b(f"Gate: от {A.arb.get('gate_sweep_min', 700):g}$", "p:ask:m_gate"), _b("Gate: " + ("✅" if gate else "⏸"), "p:do:mgate")],

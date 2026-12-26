@@ -12739,7 +12739,7 @@ async def cmd_key(message: types.Message, command: CommandObject):
                            if exchanges.BINGX["key"] else "не задан") +
             "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code>. Для сигналов хватит чтения; для сделок BingX → Gate "
             "нужны права «Спот: торговля» и «Вывод» и IP сервера в белом списке ключа.\n\n"
-            "🔑 Промежуточный кошелёк для USDT с Gate: " + (f"<code>{RELAY['acct'].address}</code>" if RELAY["acct"] else "не задан") +
+            "🔑 Промежуточный кошелёк для USDT с Gate и Bybit: " + (f"<code>{RELAY['acct'].address}</code>" if RELAY["acct"] else "не задан") +
             "\nЗадать: <code>/arb_key relay ПРИВАТНЫЙ_КЛЮЧ</code> (цепочка Gate → он → кошелёк бота → HTX, /arb_set sweep)")
     try:
         await wait.edit_text(text, parse_mode="HTML")
@@ -13204,12 +13204,13 @@ gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
 
 
 async def gate_sweep_step():
-    """Цепочка USDT в Arbitrum: Gate → промежуточный кошелёк → кошелёк бота (дальше — пополнение HTX)."""
-    if not RELAY["acct"] or not arb.get("gate_sweep") or not arb["enabled"] or arb["dry_run"] or not store["loaded"]:
+    """Цепочка USDT в Arbitrum: Gate / Bybit → промежуточный кошелёк → кошелёк бота (дальше — пополнение HTX)."""
+    if not RELAY["acct"] or not (arb.get("gate_sweep") or arb.get("by_sweep", True)) or not arb["enabled"] or arb["dry_run"] \
+            or not store["loaded"]:
         return
     net = await _evm_net_by_chain_id(42161, "Arbitrum One")
     relay, bot_addr = RELAY["acct"], evm_account(net).address
-    # 1) Промежуточный кошелёк → кошелёк бота: всё, что пришло с Gate.
+    # 1) Промежуточный кошелёк → кошелёк бота: всё, что пришло с Gate и Bybit.
     bal = D(await evm_balance(net, ARB_USDT, relay)) / D(10) ** 6
     if bal >= RELAY_MIN:
         if await evm_balance(net, None, relay) <= 0:
@@ -13220,6 +13221,8 @@ async def gate_sweep_step():
             await notify(f"🔁 Переслал {fmt(D(sent) / D(10) ** 6)} USDT (Arbitrum) с <code>{relay.address}</code> на "
                          f"кошелёк бота <code>{bot_addr}</code>.\ntx: <code>{tx}</code>")
     # 2) Gate → промежуточный кошелёк, когда накопилось от порога.
+    if not arb.get("gate_sweep"):
+        return
     if time.time() - (arb.get("gate_sweep_last") or 0) < GATE_SWEEP_PAUSE:
         return
     free = await gate_free("USDT")
@@ -13281,12 +13284,17 @@ async def by_aptos_way():
 
 
 async def by_arb_way():
-    """Arbitrum: сеть Bybit и адрес бота — с теми же проверками (ETH на газ, депозит HTX открыт)."""
+    """Arbitrum: сеть Bybit и адрес промежуточного кошелька (как у Gate: с него бот сам пересылает на свой кошелёк) —
+    с теми же проверками (ETH на газ на обоих кошельках, депозит HTX открыт)."""
+    if not RELAY["acct"]:
+        raise ExchangeError("не задан ключ промежуточного кошелька (/arb_key relay) — в Arbitrum не вывожу")
     ch = await by_usdt_chain("Arbitrum")
     net = await _evm_net_by_chain_id(42161, "Arbitrum One")
-    address = evm_account(net).address
+    address = RELAY["acct"].address
     if not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
-        raise ExchangeError("адрес кошелька бота в Arbitrum неправильный — не вывожу")
+        raise ExchangeError("адрес промежуточного кошелька неправильный — не вывожу")
+    if await evm_balance(net, None, RELAY["acct"]) <= 0:
+        raise ExchangeError("на промежуточном кошельке в Arbitrum нет ETH на газ — USDT застряли бы там")
     if await evm_balance(net, None) <= 0:
         raise ExchangeError("на кошельке бота в Arbitrum нет ETH на газ — USDT застряли бы там")
     await htx_usdt_deposit_address(net, ARB_USDT)
@@ -13363,8 +13371,8 @@ async def by_sweep_step():
         arb["by_sweep_wd"] = {"id": str(r["id"]), "amount": str(amount), "t": time.time()}
         await save()
     _by_say(f"вывел {fmt(amount)} USDT")
-    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети {title} на кошелёк бота <code>{address}</code> "
-                 f"(комиссия {fmt(fee)} USDT). Дальше — на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
+    await notify(f"💸 Вывел с Bybit {fmt(amount)} USDT в сети {title} на {'промежуточный кошелёк' if title == 'Arbitrum' else 'кошелёк бота'} "
+                 f"<code>{address}</code> (комиссия {fmt(fee)} USDT). Дальше — {'на кошелёк бота и ' if title == 'Arbitrum' else ''}на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
 
 
 async def by_sweep_loop():
@@ -13379,19 +13387,15 @@ async def by_sweep_loop():
                 hint = ""
                 if "/withdraw" in t or "ключ" in t:
                     hint = (f"\nПроверь на Bybit: у ключа есть право «Вывод» (Wallet → Withdraw), IP сервера в белом списке, а в адресную "
-                            f"книгу вывода добавлены адреса бота: {_aptos_addr_text()} (сеть Aptos) и {_evm_addr_text()} (сеть Arbitrum One).")
+                            f"книгу вывода добавлены адреса: {_aptos_addr_text()} (сеть Aptos) и {_relay_addr_text()} (сеть Arbitrum One).")
                 await note_once("by_sweep_err" + re.sub(r"\d{6,}|:", "#", t)[:80], f"⚠️ USDT с Bybit не вывел: <code>{html.escape(t[:220])}</code>{hint}\n"
                                                 f"Выключить: /arb_money bybit off", every=6 * 3600)
         await asyncio.sleep(60)
 
 
-def _evm_addr_text():
-    """Адрес бота в Arbitrum (у сети может быть свой ключ)."""
-    try:
-        net = next((n for n, x in arb.get("networks", {}).items() if x.get("chain_id") == 42161), "eth")
-        return f"<code>{evm_account(net).address}</code>"
-    except Exception:
-        return "?"
+def _relay_addr_text():
+    """Адрес промежуточного кошелька: на него USDT идут в Arbitrum с Gate и Bybit."""
+    return f"<code>{RELAY['acct'].address}</code>" if RELAY["acct"] else "промежуточный кошелёк не задан (/arb_key relay)"
 
 
 def _money_text():
@@ -13416,7 +13420,7 @@ def _money_text():
             + "\n\nИзменить:\n<code>/arb_money gate 700</code> · <code>/arb_money bybit 50</code> · <code>/arb_money htx 1000</code>\n"
               "Выключить: <code>/arb_money bybit off</code> (так же gate, htx)"
             + f"\n\nBybit → Aptos: в адресную книгу вывода Bybit добавь адрес бота (сеть Aptos)\n<code>{apt}</code>"
-            + f"\nBybit → Arbitrum: туда же адрес (сеть Arbitrum One)\n{_evm_addr_text()}")
+            + f"\nBybit → Arbitrum: туда же адрес промежуточного кошелька (сеть Arbitrum One)\n{_relay_addr_text()}")
 
 
 @router.message(Command("arb_money"))
