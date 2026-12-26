@@ -13468,7 +13468,25 @@ async def by_sweep_step():
                  f"<code>{address}</code> (комиссия {fmt(fee)} USDT). Дальше — на кошелёк бота и на HTX, когда там меньше {fmt(D(str(arb.get('topup_usd') or 0)))} USDT.")
 
 
+async def by_ways_check():
+    """После запуска: открыт ли вывод USDT на Bybit и сохранены ли там адреса промежуточного кошелька — в журнал. Ничего не выводит."""
+    if not exchanges.BYBIT["key"] or not RELAY["key"]:
+        return
+    for title, code, address in (("Aptos", "APTOS", relay_aptos_keys()[2]), ("Arbitrum", "ARBI", RELAY["acct"].address)):
+        try:
+            code, state = (await by_usdt_chain(title))["chain"], "вывод открыт"
+        except ExchangeError as e:
+            state = _err(e)[:120]
+        saved, wrong = await by_book_find(address, code, title)
+        print(f"[arb] Bybit → {title}: {state}; {wrong or ('адрес сохранён' if saved else 'книга не прочиталась')}", flush=True)
+
+
 async def by_sweep_loop():
+    await asyncio.sleep(20)
+    try:
+        await by_ways_check()
+    except Exception as e:
+        print(f"[arb] проверка вывода Bybit: {_err(e)[:150]}", flush=True)
     while True:
         try:
             await by_sweep_step()
