@@ -88,6 +88,7 @@ RPC_URLS = {
     "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
     "egld": os.environ.get("EGLD_GATEWAY_URL") or "https://gateway.multiversx.com",
     "xec": os.environ.get("XEC_CHRONIK_URL") or "https://chronik.e.cash",
+    "iost": (os.environ.get("IOST_NODE_URL") or "https://api.iost.io").rstrip("/"),
     "ultima": (os.environ.get("ULTIMA_NODE_URL") or "https://public.ultimachain.network").rstrip("/"),
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
     "atom": (os.environ.get("COSMOS_REST_URL") or "https://cosmos-rest.publicnode.com").rstrip("/"),
@@ -120,10 +121,10 @@ _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal 
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "base": "Base", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
-              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)"}
+              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)", "iost": "IOST"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "base": "ETH", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA", "iost": "IOST"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona", "iost")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -141,6 +142,7 @@ NET_ALIASES = {
     "ultima": {"ULTIMA"},
     "band": {"BAND", "BAND2", "BANDCHAIN"},
     "verona": {"VERONA", "XION"},
+    "iost": {"IOST", "IOST2"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -2042,7 +2044,7 @@ COSMOS_CHAINS = {
 COSMOS_SPARES = {"band": ["https://band-api.polkachu.com"], "verona": ["https://verona-api.polkachu.com"]}
 COSMOS_DENOM = "uatom"
 COSMOS_GAS_LIMIT = 150000
-MEMO_NETS = {"atom", "band", "verona"}  # сети, где бот умеет передать memo для депозита Gate
+MEMO_NETS = {"atom", "band", "verona", "iost"}  # сети, где бот умеет передать memo для депозита Gate
 
 
 def _bech32_encode(hrp, data8):
@@ -2833,6 +2835,156 @@ async def aptos_send_usdt(to, amount, keys=None):
     raise ExchangeError(f"Aptos: транзакция {txh} не подтвердилась за 2 минуты")
 
 
+# ---------- IOST ----------
+# Адрес в IOST — имя аккаунта (5–11 символов), а не строка из ключа: аккаунт заводят в кошельке (TokenPocket и т.п.), боту дают
+# имя и приватный ключ: /arb_key iost ИМЯ КЛЮЧ. Комиссию (газ) даёт залог IOST на аккаунте и он сам восстанавливается —
+# монеты за перевод не списываются, поэтому пересылаем весь баланс.
+# Байты для подписи — как в официальном iost.js (0.1.22): числа big-endian, строки с длиной впереди, sha3-256, подпись
+# издателя ed25519; газ × 100. Настоящий вывод HTX (27.12) израсходовал 9 140 газа.
+IOST_GAS_LIMIT = 100000
+IOST_GAS_MIN = 30000        # меньше на аккаунте — перевод может не пройти
+IOST_NAME = re.compile(r"[a-z0-9_]{5,11}\Z")
+IOST = {"name": None, "priv": None, "pub": None}
+
+
+def set_iost_key(name, key):
+    """Имя аккаунта и приватный ключ (base58, ed25519: 64 или 32 байта). None — убрать."""
+    if not name:
+        IOST.update(name=None, priv=None, pub=None)
+        return
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+    if not IOST_NAME.fullmatch(name):
+        raise ExchangeError("имя аккаунта IOST — 5–11 символов: маленькие латинские буквы, цифры и _")
+    try:
+        raw = _b58d(key)
+    except ValueError:
+        raw = b""
+    if len(raw) not in (32, 64):
+        raise ExchangeError("это не приватный ключ IOST (нужен ключ ed25519 в base58, обычно 87–88 символов)")
+    priv = Ed25519PrivateKey.from_private_bytes(raw[:32])
+    pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    if len(raw) == 64 and raw[32:] != pub:
+        raise ExchangeError("ключ IOST повреждён: его части не сходятся — скопируй ещё раз целиком")
+    IOST.update(name=name, priv=priv, pub=pub)
+
+
+def iost_account_name():
+    if not IOST["name"]:
+        raise ExchangeError("нужен аккаунт IOST: заведи его в кошельке и задай боту — /arb_key iost ИМЯ КЛЮЧ")
+    return IOST["name"]
+
+
+async def iost_req(path, body=None):
+    url = RPC_URLS["iost"] + path
+    async with (http().post(url, json=body, timeout=TIMEOUT) if body is not None else http().get(url, timeout=TIMEOUT)) as r:
+        text, status = await r.text(), r.status
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise aiohttp.ClientError(f"IOST {path.split('/')[1]}: HTTP {status}")  # не ответ сети, а сбой — не «отказ»
+    if not isinstance(data, dict) or data.get("code") or status >= 400:
+        raise ExchangeError(f"IOST {path.split('/')[1]}: {str((data or {}).get('message') if isinstance(data, dict) else data)[:200]}")
+    return data
+
+
+async def iost_account(name):
+    return await iost_req(f"/getAccount/{name}/true")
+
+
+def iost_raw(acc):
+    """Баланс аккаунта в 10^-8 IOST."""
+    return int(D(str(acc.get("balance_string") or acc.get("balance") or 0)) * D(10) ** 8)
+
+
+def iost_key_ok(acc):
+    """Может ли ключ бота один подписывать переводы этого аккаунта."""
+    p = ((acc.get("permissions") or {}).get("active") or {})
+    mine = _b58e(IOST["pub"])
+    return any(i.get("id") == mine and i.get("is_key_pair") and int(i.get("weight") or 0) >= int(p.get("threshold") or 1)
+               for i in p.get("items") or [])
+
+
+_iost_ok = {"t": 0.0}
+
+
+async def iost_ready():
+    """Перед покупкой: аккаунт задан, ключ от него, газа хватает — иначе купленное застряло бы. Хорошая проверка — кэш 5 мин."""
+    name = iost_account_name()
+    if time.time() - _iost_ok["t"] < 300:
+        return
+    acc = await iost_account(name)
+    if not iost_key_ok(acc):
+        raise ExchangeError(f"ключ не подходит к аккаунту IOST {name} — задай заново: /arb_key iost ИМЯ КЛЮЧ")
+    gas = float((acc.get("gas_info") or {}).get("current_total") or 0)
+    if gas < IOST_GAS_MIN:
+        raise ExchangeError(f"на аккаунте IOST {name} мало газа ({gas:.0f}, нужно от {IOST_GAS_MIN}) — внеси в залог на газ ещё 10 IOST")
+    _iost_ok["t"] = time.time()
+
+
+def _iost_bytes(tx, sigs=None):
+    """Байты транзакции для подписи издателя (sigs — подписи других подписантов, у нас их нет)."""
+    i4, i8 = (lambda n: int(n).to_bytes(4, "big", signed=True)), (lambda n: int(n).to_bytes(8, "big", signed=True))
+    st = lambda x: i4(len(x)) + x
+    out = (i8(tx["time"]) + i8(tx["expiration"]) + i8(tx["gas_ratio"] * 100) + i8(tx["gas_limit"] * 100) + i8(tx["delay"])
+           + i4(tx["chain_id"]) + i4(0) + i4(len(tx["signers"])))
+    out += b"".join(st(x.encode()) for x in tx["signers"]) + i4(len(tx["actions"]))
+    for a in tx["actions"]:
+        out += st(st(a["contract"].encode()) + st(a["action_name"].encode()) + st(a["data"].encode()))
+    out += i4(len(tx["amount_limit"]))
+    for a in tx["amount_limit"]:
+        out += st(st(a["token"].encode()) + st(a["value"].encode()))
+    return out + i4(len(sigs or [])) + b"".join(st(x) for x in sigs or [])
+
+
+def iost_transfer_tx(to, amount, memo="", now_ns=None):
+    """Подписанный перевод IOST: тело для /sendTx."""
+    now, me = now_ns or time.time_ns(), IOST["name"]
+    data = json.dumps(["iost", me, to, amount, memo or ""], separators=(",", ":"), ensure_ascii=False)
+    tx = {"time": now, "expiration": now + 90 * 10 ** 9, "gas_ratio": 1, "gas_limit": IOST_GAS_LIMIT, "delay": 0, "chain_id": 1024,
+          "signers": [], "actions": [{"contract": "token.iost", "action_name": "transfer", "data": data}],
+          "amount_limit": [{"token": "iost", "value": amount}], "signatures": []}
+    sig = IOST["priv"].sign(hashlib.sha3_256(_iost_bytes(tx)).digest())
+    b64 = lambda b: base64.b64encode(b).decode()
+    return dict(tx, publisher=me, publisher_sigs=[{"algorithm": "ED25519", "public_key": b64(IOST["pub"]), "signature": b64(sig)}])
+
+
+_iost_lock = asyncio.Lock()
+
+
+async def iost_send_all(to, memo=None):
+    """Пересылает все IOST аккаунта бота на to с memo. (хэш, отправлено в 10^-8)."""
+    to, name = str(to).strip(), iost_account_name()
+    if not IOST_NAME.fullmatch(to):
+        raise ExchangeError(f"IOST: это не имя аккаунта: {to}")
+    if to == name:
+        raise ExchangeError("IOST: адрес биржи совпал с кошельком бота — не отправляю")
+    async with _iost_lock:
+        await iost_account(to)  # нет такого аккаунта — ошибка до отправки
+        acc = await iost_account(name)
+        raw = iost_raw(acc)
+        if raw <= 0:
+            raise ExchangeError(f"IOST: на кошельке {name} нет IOST для пересылки")
+        if float((acc.get("gas_info") or {}).get("current_total") or 0) < IOST_GAS_MIN:
+            raise ExchangeError(f"IOST: на кошельке {name} не хватает газа — внеси в залог на газ ещё 10 IOST")
+        amount = format((D(raw) / D(10) ** 8).quantize(D("0.00000001")), "f").rstrip("0").rstrip(".")
+        tx_hash = (await iost_req("/sendTx", iost_transfer_tx(to, amount, memo))).get("hash")
+        if not tx_hash:
+            raise ExchangeError("IOST: нода не вернула хэш перевода")
+        deadline = time.time() + 150  # перевод действует 90 сек.: позже он уже не пройдёт
+        while time.time() < deadline:
+            await asyncio.sleep(3)
+            try:
+                r = await iost_req(f"/getTxReceiptByTxHash/{tx_hash}")
+            except (ExchangeError, aiohttp.ClientError, asyncio.TimeoutError):
+                continue  # ещё не в блоке
+            if r.get("status_code") == "SUCCESS":
+                return tx_hash, raw
+            if r.get("status_code"):
+                raise ExchangeError(f"IOST: перевод {tx_hash} не прошёл: {r['status_code']} {str(r.get('message') or '')[:120]}")
+        raise ExchangeError(f"IOST: перевод {tx_hash} не подтвердился за 2,5 мин — проверь в iostscan.com")
+
+
 def is_theta_net(net):
     return (arb.get("networks", {}).get(net) or {}).get("chain_id") == THETA_CHAIN_ID
 
@@ -3323,6 +3475,8 @@ async def xec_send_all(to):
 
 
 def wallet_address(net):
+    if net == "iost":
+        return iost_account_name()
     if net == "ultima":
         return ultima_address()
     if net == "xec":
@@ -3345,6 +3499,8 @@ def wallet_address(net):
 async def wallet_balance(net, token):
     if token == THETA_TOKEN:
         return (await theta_account(evm_account(net).address))[0]
+    if net == "iost":
+        return iost_raw(await iost_account(iost_account_name()))
     if net == "waves":
         return await waves_balance(wallet_address("waves"))
     if net == "egld":
@@ -3367,7 +3523,7 @@ async def wallet_balance(net, token):
 async def wallet_decimals(net, token):
     if token == THETA_TOKEN:
         return 18
-    if net == "waves":
+    if net in ("waves", "iost"):
         return 8
     if net == "egld":
         return 18
@@ -3389,6 +3545,8 @@ async def wallet_decimals(net, token):
 async def wallet_send_all(net, token, to, memo=None):
     if token == THETA_TOKEN:
         return await theta_send_all(net, to)
+    if net == "iost":
+        return await iost_send_all(to, memo)
     if net == "waves":
         if memo:
             raise ExchangeError("Waves: Gate требует memo — эта сеть в боте memo не передаёт")
@@ -3440,7 +3598,7 @@ async def tx_gas(net, token, tx):
                            f"{{ computationCost storageCost storageRebate }} }} }} }} }}")
         g = r["transaction"]["effects"]["gasEffects"]["gasSummary"]
         return "SUI", D(int(g["computationCost"]) + int(g["storageCost"]) - int(g["storageRebate"])) / D(10) ** 9
-    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima"):
+    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima", "iost"):
         return None  # здесь бот пересылает только родную монету
     r = await rpc(net, "eth_getTransactionReceipt", [tx])
     if not r:
@@ -3918,6 +4076,8 @@ async def explorer_check(net, *sources):
 @by_coin
 async def resolve_coin(coin, cfg):
     """Сети, комиссии и контракт монеты + оценка комиссии сети за пересылку на Gate (gas_usd)."""
+    if cfg.get("net") == "iost":
+        await iost_ready()
     res = await _resolve_coin(coin, cfg)
     dep_min = D((res.get("gate_net") or {}).get("dep_min") or 0)
     if dep_min > 0:  # меньше минимума депозита Bybit не зачислит — считаем его минимумом вывода с HTX
@@ -4464,14 +4624,19 @@ async def load():
         ctx.redis("GET", "arb:config"), ctx.redis("GET", "arb:deals"),
         ctx.redis("GET", "arb:rescues"), ctx.redis("GET", "arb:gate_key"), ctx.redis("GET", "arb:aptos_key"),
         ctx.redis("GET", "arb:evm_keys"), ctx.redis("GET", "arb:bingx_key"), ctx.redis("GET", "arb:relay_key"),
-        ctx.redis("GET", "arb:bybit_key"),
+        ctx.redis("GET", "arb:bybit_key"), ctx.redis("GET", "arb:iost_key"),
         return_exceptions=True)
     err = next((r for r in raw if isinstance(r, Exception)), None)
     if err is not None:
         store["err"] = str(err)[:200] or type(err).__name__
         print(f"[arb] Upstash не ответил, состояние не прочитано: {store['err']}", flush=True)
         return False
-    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx, raw_relay, raw_by = raw
+    raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx, raw_relay, raw_by, raw_iost = raw
+    try:
+        if isinstance(raw_iost, str) and len(raw_iost.split()) == 2:
+            set_iost_key(*raw_iost.split())
+    except Exception as e:
+        print(f"[arb] ключ IOST из Upstash не разобран: {type(e).__name__}", flush=True)
     try:
         k = json.loads(raw_by) if isinstance(raw_by, str) else None
         if k and k.get("key") and k.get("secret"):
@@ -7858,7 +8023,7 @@ DEP_PRICE = D("1.003")       # без разницы во времени мен�
 # Сколько на деле шли депозиты с кошелька бота (сек., по сделкам 14–25.12), пока не накопится своя история.
 DEP_SEED = {"gate:manta": 7800, "gate:waves": 6000, "gate:xec": 1260, "gate:theta": 1020, "gate:scroll": 290, "gate:monad": 230,
             "gate:arbitrumone": 175, "gate:eth": 170, "gate:base": 145, "gate:sol": 95, "gate:bsc": 85, "bybit:waves": 3200}
-BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6}
+BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6, "iost": 0.5}
 _block_sec = {}
 
 
@@ -10167,6 +10332,7 @@ def _keys_text():
             f"👛 Ultima (ULTIMA, тот же EVM-ключ): {_safe_addr('ultima')}\n"
             f"👛 BandChain (BAND, тот же EVM-ключ): {_safe_addr('band')}\n"
             f"👛 XION (VERONA, тот же EVM-ключ): {_safe_addr('verona')}\n"
+            f"👛 IOST: {_safe_addr('iost')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -12840,6 +13006,50 @@ async def cmd_key(message: types.Message, command: CommandObject):
         await message.answer("🗑 Ключ Aptos, заданный командой, удалён. Кошелёк Aptos снова — из EVM_PRIVATE_KEY "
                              "(или APTOS_PRIVATE_KEY в Render).")
         return
+    if len(args) == 3 and args[0].lower() == "iost":
+        try:
+            await message.delete()
+            gone = "сообщение с ключом удалил"
+        except Exception:
+            gone = "⚠️ сообщение с ключом удалить не смог — удали его сам"
+        old = dict(IOST)
+        try:
+            set_iost_key(args[1].lower(), args[2])
+            _iost_ok["t"] = 0.0
+            await iost_ready()
+            acc = await iost_account(IOST["name"])
+        except Exception as e:
+            IOST.update(old)
+            await message.answer(f"❌ IOST не подключил: {html.escape(_err(e)[:250])}\nНе сохранил ({gone}).", parse_mode="HTML")
+            return
+        saved = "сохранён в Upstash"
+        if ctx.redis:
+            try:
+                await ctx.redis("SET", "arb:iost_key", f"{args[1].lower()} {args[2]}")
+            except Exception as e:
+                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+        else:
+            saved = "⚠️ Upstash не настроен — после перезапуска задай снова"
+        await message.answer(f"✅ Аккаунт IOST <code>{IOST['name']}</code>: ключ подходит и {saved}; {gone}.\n"
+                             f"На нём {fmt(D(iost_raw(acc)) / D(10) ** 8)} IOST, газа {float(acc['gas_info']['current_total']):,.0f} "
+                             f"(на перевод нужно ~10 000).\n"
+                             f"Теперь добавь этот адрес в адресную книгу вывода HTX: монета IOST, адрес <code>{IOST['name']}</code>, без memo.\n"
+                             f"⚠️ Своих IOST на нём не держи: бот пересылает на биржу всё, что там лежит.", parse_mode="HTML")
+        return
+    if len(args) == 2 and args[0].lower() == "iost" and args[1].lower() == "off":
+        busy = sorted(c for c, d in deals.items() if d["cfg"].get("net") == "iost")
+        if busy:
+            await message.answer(f"❌ Идёт сделка {', '.join(busy)}: без ключа монеты застрянут. Убери ключ, когда она закончится.")
+            return
+        set_iost_key(None, None)
+        _iost_ok["t"] = 0.0
+        if ctx.redis:
+            try:
+                await ctx.redis("DEL", "arb:iost_key")
+            except Exception:
+                pass
+        await message.answer("🗑 Ключ IOST удалён, бот IOST больше не покупает.")
+        return
     if len(args) == 2 and args[0].lower() == "relay" and args[1].lower() != "off":
         try:
             await message.delete()
@@ -12959,6 +13169,7 @@ async def cmd_key(message: types.Message, command: CommandObject):
                            if exchanges.BINGX["key"] else "не задан") +
             "\nЗадать: <code>/arb_key bingx КЛЮЧ СЕКРЕТ</code>. Для сигналов хватит чтения; для сделок BingX → Gate "
             "нужны права «Спот: торговля» и «Вывод» и IP сервера в белом списке ключа.\n\n"
+            f"🔑 IOST: {_safe_addr('iost')}\nЗадать: <code>/arb_key iost ИМЯ_АККАУНТА ПРИВАТНЫЙ_КЛЮЧ</code>, удалить: <code>/arb_key iost off</code>\n\n"
             "🔑 Промежуточный кошелёк для USDT с Gate и Bybit: " + (f"<code>{RELAY['acct'].address}</code>" if RELAY["acct"] else "не задан") +
             "\nЗадать: <code>/arb_key relay ПРИВАТНЫЙ_КЛЮЧ</code> (цепочка Gate → он → кошелёк бота → HTX, /arb_set sweep)")
     try:
@@ -12975,7 +13186,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6, "iost": 8}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
