@@ -7380,11 +7380,11 @@ async def cb_carry_withdraw(callback: types.CallbackQuery):
         await notify(f"⚠️ <b>{coin}</b>: не вывел — {html.escape(why)}.")
 
 
-CARRY_REMIND_SEC = 2 * 3600  # напоминание о монете, которая копится на HTX
+CARRY_REMIND_SEC = 24 * 3600  # напоминание о монете, которая копится на HTX: не чаще раза в сутки
 
 
 async def carry_reminders():
-    """Раз в 2 часа — о каждой монете, которая висит на HTX накопленной: почему не выводится и сколько за неё дадут
+    """Раз в сутки — о каждой монете, которая висит на HTX накопленной: почему не выводится и сколько за неё дадут
     сейчас. Кнопка под сообщением отключает напоминания, пока эта партия не уйдёт с HTX."""
     notes, carry = arb.setdefault("carry_notes", {}), arb.get("carry", {})
     for c, n in list(notes.items()):
