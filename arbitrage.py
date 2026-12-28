@@ -12004,7 +12004,7 @@ async def _auto_offer(coin, net, route_contract, halal_v, spread, net_spread, ga
     need = D(str(arb.get("auto_net_pct", 3)))
     if net_spread is None or D(str(net_spread)) < need:
         return head + "не беру — чистый спред %s ниже порога %s%% (/arb_auto)" % (
-            "неизвестен" if net_spread is None else "%.2f%%" % net_spread, fmt(need))
+            "неизвестен или только на сумме меньше 10$," if net_spread is None else "не больше %.2f%%, это" % net_spread, fmt(need))
     sp = await ctx.spreader.check(coin, ref=float(htx_ask)) if getattr(ctx, "spreader", None) else {"status": "unknown",
                                                                                "note": "юзербот не настроен"}
     if sp["status"] != "ok":

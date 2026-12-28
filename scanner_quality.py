@@ -198,7 +198,7 @@ def arb_volume(asks, bids, min_spread_pct):
     return cost, ((proceeds - cost) / cost * 100 if cost else None), bool(asks and bids)
 
 
-def arb_volume_net(asks, bids, trade_fee_pct, withdraw_fee_usd, min_net_pct):
+def arb_volume_net(asks, bids, trade_fee_pct, withdraw_fee_usd, min_net_pct, min_cost=0.0):
     """
     Сколько прокрутить, чтобы ЧИСТЫЙ спред (после торговых комиссий обеих бирж и
     фиксированной комиссии вывода) был не ниже min_net_pct.
@@ -212,6 +212,7 @@ def arb_volume_net(asks, bids, trade_fee_pct, withdraw_fee_usd, min_net_pct):
 
     Возвращает dict {cost, gross, net} для этого объёма или None, если такого
     объёма нет; плюс best_net — лучший чистый спред, который вообще был (для /debug).
+    min_cost — суммы меньше этой ($) не считаем (автопокупке нужен хотя бы минимальный ордер).
     """
     i = j = 0
     rest_a = asks[0][1] if asks else 0.0
@@ -238,9 +239,9 @@ def arb_volume_net(asks, bids, trade_fee_pct, withdraw_fee_usd, min_net_pct):
             continue
         gross = (proceeds - cost) / cost * 100
         net = gross - trade_fee_pct - (withdraw_fee_usd or 0) / cost * 100
-        if best_net is None or net > best_net:
+        if cost >= min_cost and (best_net is None or net > best_net):
             best_net = net
-        if net >= min_net_pct:
+        if net >= min_net_pct and cost >= min_cost:
             best = {"cost": cost, "gross": gross, "net": net}
         if rest_a <= 1e-12:
             i += 1

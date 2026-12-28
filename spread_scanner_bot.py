@@ -1574,6 +1574,17 @@ async def retry_load_state():
 
 # ================= ОСНОВНОЙ ЦИКЛ =================
 
+AUTO_MIN_USD = 10  # меньше такой суммы с нужным спредом автопокупку не начинаем: минимальный ордер биржи
+
+
+def auto_net(asks, bids, trade_fees, fee_usd):
+    """Чистый спред для автопокупки: (процент, на сколько $). Сигнал считается на самую большую сумму с порогом сигнала (1%),
+    и процент там всегда около порога. Для покупки ищем сумму, где выходит порог автоарбитража: её и купит бот, дороже не
+    берёт. Такой суммы нет — лучший чистый спред на сумме от AUTO_MIN_USD (None — и её нет) и 0 $."""
+    r = sq.arb_volume_net(asks, bids, trade_fees, fee_usd or 0.0, float(arbitrage.arb.get("auto_net_pct", 3)), AUTO_MIN_USD)
+    return (r["net"], r["cost"]) if r["cost"] is not None else (r["best_net"], 0.0)
+
+
 def _withdraw_fee_usd(c):
     """Комиссия вывода в $ для кандидата — только по определённой общей сети.
     None = сеть не определена или комиссия неизвестна."""
@@ -2213,6 +2224,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             row["out"] = "net"
             continue
         tradable, gross, net = r["cost"], r["gross"], r["net"]
+        anet, ausd = auto_net(bbook[1], sbook[0], trade_fees, fee_usd)
         row.update(usd=round(tradable, 2), avg=round(gross, 3), net=round(net, 3))
         if settings["min_turnover_usd"] > 0 and tradable < settings["min_turnover_usd"]:
             row["out"] = "mt"
@@ -2223,7 +2235,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         is_quiet = (pair, b, sl) in quiet
         if is_quiet:
             row["out"] = "quiet"
-            if route["state"] != "open" or net < float(arbitrage.arb.get("auto_net_pct", 3)):
+            if route["state"] != "open" or anet is None or anet < float(arbitrage.arb.get("auto_net_pct", 3)):
                 continue
         send, halal_line, halal_v = await halal_gate(coin, pair)
         if send is None:
@@ -2255,11 +2267,14 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         async def offer():
             """Предложить связку автоарбитражу всего рынка: строка для сигнала."""
             if b == "bingx":
-                return await arbitrage.bx_auto(coin, route["contract"], halal_v, net, trade_fees, market_ok, tradable, venue=sl)
+                return await arbitrage.bx_auto(coin, route["contract"], halal_v, anet, trade_fees, market_ok, ausd or tradable, venue=sl)
+            need = float(arbitrage.arb.get("auto_net_pct", 3))
+            if coin not in arbitrage.arb["coins"] and (anet is None or anet < need):
+                return f"🤖 Автоарбитраж: не беру — {f'чистый спред не больше {anet:.2f}%, это' if anet is not None else 'чистый спред только на сумме меньше 10$,'} ниже порога {need:g}% (/arb_auto)"
             g = data["gate"].get(pair)
             if g and g["bid"] >= qs["bid"] and sq.find_route_any(nets(b, coin), nets("gate", coin))["state"] == "open":
                 return f"🤖 Автоарбитраж: на {names[sl]} не везу — на Gate цена не хуже, такие сделки беру через Gate"
-            return await arbitrage.auto_offer(coin, htx_net, route["contract"], halal_v, sp, net, qs["bid"], qb["ask"],
+            return await arbitrage.auto_offer(coin, htx_net, route["contract"], halal_v, sp, anet, qs["bid"], qb["ask"],
                                               trade_fees, venue=sl)
 
         rb = route.get("best") or {}
@@ -2272,7 +2287,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
                 print(f"[auto {b}>{sl}] {coin} сразу, спред {sp:.2f}%: {auto_line[:200]}", flush=True)
                 if "не на что" in auto_line:  # сигнала не будет — о нехватке денег скажем отдельно
                     await arbitrage.note_once(
-                        f"bxmoney:{coin}", f"❗️ <b>{coin}</b>: хотел купить на BingX → {names[sl]}, чистыми {net:+.2f}%, но на BingX "
+                        f"bxmoney:{coin}", f"❗️ <b>{coin}</b>: хотел купить на BingX → {names[sl]}, чистыми {anet:+.2f}%, но на BingX "
                                            f"нет денег. Переведи туда USDT.", every=6 * 3600)
             except Exception as e:
                 print(f"[auto bingx] {coin}: {type(e).__name__} {e}", flush=True)
@@ -2456,7 +2471,7 @@ async def _auto_offer(c, halal_verdict):
     try:
         return await arbitrage.auto_offer(
             c["base_coin"], arbitrage.net_from_names(*names) if names else None, c["route"]["contract"],
-            halal_verdict, c["best_spread"], c["net"], c["sell_price"], c["buy_price"],
+            halal_verdict, c["best_spread"], c.get("auto_net", c["net"]), c["sell_price"], c["buy_price"],
             settings["fee_htx_pct"] + settings["fee_gate_pct"])
     except Exception as e:  # сбой автоарбитража не должен терять сигналы всего прохода
         print(f"[auto] {c['base_coin']}: {type(e).__name__} {e}", flush=True)
@@ -2702,6 +2717,7 @@ async def scanner_task():
                         c["out"] = "net"
                         continue
                     c["tradable_usd"], c["avg_spread"], c["net"] = r["cost"], r["gross"], r["net"]
+                    c["auto_net"] = auto_net(asks, bids, trade_fees, fee_usd)[0]
                     # «Стакан глубже загруженного» — только если упёрлись в лимит
                     # загрузки (100+ уровней), а не в настоящий конец тонкого стакана.
                     c["depth_capped"] = r["capped"] and max(len(asks), len(bids)) >= 100
@@ -2757,7 +2773,8 @@ async def scanner_task():
                     continue
                 if c["quiet"]:
                     c["out"] = "quiet"
-                    if c["net"] is None or c["net"] < float(arbitrage.arb.get("auto_net_pct", 3)):
+                    anet = c.get("auto_net", c["net"])
+                    if anet is None or anet < float(arbitrage.arb.get("auto_net_pct", 3)):
                         continue
 
                 # ============ ХАЛЯЛЬ (после всех дешёвых фильтров, прямо перед отправкой) ============
