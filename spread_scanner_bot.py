@@ -1759,7 +1759,7 @@ def quiet_auto(key, coin, spread, fees_pct, now, bingx=False):
     if spread < float(a.get("auto_net_pct", 3)) + fees_pct:
         return False
     if bingx:
-        return bool(a.get("bx_on", True) and exchanges.BINGX["key"]) and coin not in arbitrage.deals
+        return bool(a.get("bx_on", True) and exchanges.BINGX["key"]) and (coin not in arbitrage.deals or arbitrage.deal_smooth(arbitrage.deals[coin]))
     return coin not in a["coins"]
 
 

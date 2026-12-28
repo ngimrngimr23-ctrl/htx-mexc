@@ -3141,7 +3141,7 @@ async def telos_ready():
 async def telos_arrived():
     """Наши TLOS, пришедшие с HTX и ещё не отправленные: (сколько в 0.0001 TLOS, [транзакции]). Сверяем с суммами выводов сделки."""
     acct, d = telos_account(), deals.get("TLOS")
-    want = [b for b in (d or {}).get("batches") or [] if b.get("ok") and not b.get("fwd")]
+    want = [b for b in (d or {}).get("batches") or [] if not b.get("tz")]  # tz — приход этой партии уже отправлен
     if not want or (d["cfg"].get("net") != "telos"):
         return 0, []
     after = datetime.datetime.fromtimestamp(min(b["at"] for b in want) - 60, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
@@ -3155,7 +3155,7 @@ async def telos_arrived():
             q = D(str(x.get("quantity") or "0 TLOS").split()[0]) if str(x.get("quantity") or "").endswith(" TLOS") else D(str(x.get("amount") or 0))
             if abs(q - D(b["amount"])) <= D("0.01"):
                 used.add(a["trx_id"])
-                ids.append(a["trx_id"])
+                ids.append((a["trx_id"], b))
                 total += int(q * 10000)
                 break
     return total, ids
@@ -3183,7 +3183,9 @@ async def telos_send_all(to):
             q, ids = await telos_arrived()
             if q <= 0:
                 raise ExchangeError(f"Telos: на кошельке {acct} нет пришедших с HTX монет")
-            leg = st["leg"] = {"q": q, "ids": ids, "to": to, "st": 1, "t": time.time()}
+            for i, b in ids:
+                b["tz"] = i
+            leg = st["leg"] = {"q": q, "ids": [i for i, _ in ids], "to": to, "st": 1, "t": time.time()}
             await save()
         net = await _evm_net_by_chain_id(TELOS_EVM_ID, "Telos EVM")
         if leg["st"] == 1:
@@ -5231,6 +5233,9 @@ async def check_opportunity(coin, cfg):
     if not gbids or not hasks:
         return None
     _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
+    gbids = bids_after(gbids, held_qty(deals.get(coin)))
+    if not gbids:
+        return None  # наши же едущие монеты заберут весь стакан
     _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
     gate_bid = gbids[0][0]
     pct = coin_pct(cfg)
@@ -5581,9 +5586,10 @@ async def engine_loop():
                     if _gone.get(c, 0) > now:
                         why_not[c] = (now, "пары нет на бирже (делистинг) — не проверяю, загляну через 6 ч")
                 coins = [(c, cfg) for c, cfg in arb["coins"].items()
-                         if cfg.get("htx_symbol") and not coin_paused(c) and c not in deals and not _in_rescue(c, cfg) and _gone.get(c, 0) <= now]
-                opps = await asyncio.gather(*[check_opportunity(c, cfg) for c, cfg in coins],
-                                            return_exceptions=True)
+                         if cfg.get("htx_symbol") and not coin_paused(c) and not _in_rescue(c, cfg) and _gone.get(c, 0) <= now
+                         and (c not in deals or (not is_bx(deals[c]) and deal_smooth(deals[c])))]
+                opps = await asyncio.gather(*[_check_in(deals[c].get("venue") or "gate", c, cfg) if c in deals else check_opportunity(c, cfg)
+                                              for c, cfg in coins], return_exceptions=True)
                 found = []
                 now = time.time()
                 for (coin, cfg), opp in zip(coins, opps):
@@ -5617,7 +5623,7 @@ async def engine_loop():
                 buyer = next((d for d in deals.values() if d.get("buying") and not is_bx(d)), None)
                 if buyer is None:
                     for _, coin, cfg, opp in found:
-                        if await try_start(coin, cfg, opp):
+                        if await (buy_more if coin in deals else try_start)(coin, cfg, opp):
                             break
                 elif not buyer.get("preempt") and not buyer.get("ioc"):
                     # Покупатель занят другой монетой. Если у этой монеты сейчас реальный
@@ -5625,7 +5631,9 @@ async def engine_loop():
                     for spread, coin, cfg, opp in found:
                         if not should_preempt(buyer, opp, bank, coin):
                             continue
-                        if await try_start(coin, cfg, opp, check_only=True):
+                        with in_venue((deals[coin].get("venue") or "gate") if coin in deals else VENUE.get()):
+                            can = await try_start(coin, cfg, opp, check_only=True)
+                        if can:
                             buyer["preempt"] = (f"переключаюсь на {coin}: спред {spread:.2f}%"
                                                 + (" и есть продавцы по нужной цене" if opp["mode"] == "taker" else ""))
                             break
@@ -6811,6 +6819,89 @@ def _add(d, k, v):
     d[k] = str(_dd(d, k) + D(v))
 
 
+# ---------- следующая покупка, пока прошлая партия ещё едет или продаётся ----------
+#
+# Монету ведёт одна запись сделки, но прошлая партия новой покупке не мешает: появился спред — покупаем снова, новые монеты идут
+# отдельным выводом и продаются вместе с остальными. Покупателей на бирже продажи считаем за вычетом наших ещё не проданных
+# монет: когда они доедут, заберут лучшие заявки. Если с прошлой партией что-то не так — сначала разбираемся с ней.
+
+MORE_BATCH_LATE = 30 * 60     # партия столько не доходит до кошелька или не зачисляется — это уже не штатно
+
+
+def held_qty(d):
+    """Монеты сделки, купленные и ещё не проданные: на HTX, в пути и на бирже продажи."""
+    if not d:
+        return D(0)
+    return max(_dd(d, "unw_qty") + sum((D(b["amount"]) for b in d.get("batches") or []), D(0)) - _dd(d, "sold_qty"), D(0))
+
+
+def bids_after(bids, qty):
+    """Стакан покупателей после того, как мы продадим в него qty монет."""
+    out = []
+    for p, q in bids:
+        took = min(q, qty)
+        qty -= took
+        if q - took > 0:
+            out.append((p, q - took))
+    return out
+
+
+def deal_smooth(d):
+    """Прошлые партии идут штатно — можно покупать ещё."""
+    if d.get("buying") or d.get("closing") or d.get("abandoned") or d.get("stop_req") or d.get("halted") or d.get("sell_manual") \
+            or d.get("manual_sold") or d.get("manual_request") or d.get("too_small") or d.get("closed_by_hist") or d.get("by_late"):
+        return False
+    if d.get("order") or d.get("ioc") or d.get("wd_try") or d.get("wd_retry_at") or d.get("wd_wait_since") or d.get("bx_try") \
+            or d.get("bx_wd_retry_at") or d.get("_net_err_since") or rescues_for(d):
+        return False
+    if d.get("by_test") and not d.get("credit_at"):
+        return False  # проверочная ещё не зачислилась
+    now = time.time()
+    if any(b.get("warned") or (not b.get("fwd") and now - b["at"] > MORE_BATCH_LATE) for b in d.get("batches") or []):
+        return False
+    # Самая старая непроданная партия (продаём по порядку, 3% — на комиссии) лежит слишком долго: не зачислили или не продаётся.
+    sold = _dd(d, "sold_qty") * D("1.03")
+    for b in sorted((b for b in d.get("batches") or [] if b.get("fwd_at")), key=lambda b: b["fwd_at"]):
+        sold -= D(b["amount"])
+        if sold < 0:
+            return now - b["fwd_at"] < max(3600, 3 * dep_usual(d))
+    return True
+
+
+def dep_usual(d):
+    """Обычный срок зачисления (сек.) по уже известным данным; не знаем — 0."""
+    k = f"{d.get('venue') or 'gate'}:{(d.get('cfg') or {}).get('net')}"
+    x = sorted((arb.get("dep_time") or {}).get(k) or [])
+    return x[len(x) // 2] if x else DEP_SEED.get(k, 0)
+
+
+async def buy_more(coin, cfg, opp):
+    """Новая покупка в идущую сделку. Проверки — те же, что перед новой сделкой."""
+    d = deals.get(coin)
+    if not d or not deal_smooth(d):
+        return False
+    with in_venue(d.get("venue") or "gate"):
+        if not await try_start(coin, cfg, opp, check_only=True):
+            return False
+    if deals.get(coin) is not d or not deal_smooth(d) or coin_paused(coin) or _in_rescue(coin, cfg) or not arb["enabled"] or halted() \
+            or any(x.get("buying") and not is_bx(x) for x in deals.values()):
+        return False  # пока шли проверки, что-то изменилось
+    if d.get("by_test"):
+        d["by_test"] = False  # проверочная зачислилась
+    d["cfg"]["pct"] = cfg["pct"]
+    d.pop("buy_pct", None)
+    d.pop("buy_until", None)
+    d["buying"], d["idle_since"], d["probe_left"] = True, None, None
+    await save()
+    print(f"[arb] {coin}: покупаю ещё, не дожидаясь прошлой партии (не продано {fmt(held_qty(d))} шт.), спред {opp['spread']:.2f}%", flush=True)
+    return True
+
+
+async def _check_in(venue, coin, cfg):
+    with in_venue(venue):
+        return await check_opportunity(coin, cfg)
+
+
 def new_deal(coin, cfg, res):
     return {
         "v": 3, "id": uuid.uuid4().hex[:8], "coin": coin, "cfg": dict(cfg),
@@ -6892,6 +6983,7 @@ async def run_deal(d):
             await save()
             d.pop("_net_err_since", None)
             if deal_finished(d):
+                d["closing"] = True  # дальше только итог: докупать в эту сделку уже нельзя
                 break
         except Halted:
             continue
@@ -7125,6 +7217,10 @@ async def buy_step(d):
     if not gbids:
         return
     _dl_book(coin, D(cfg["pct"]), hasks, hbids, gasks, gbids, deal="b")
+    gbids = bids_after(gbids, held_qty(d))
+    if not gbids:
+        await _idle(d, "наши же монеты в пути заберут всех покупателей на бирже продажи")
+        return
     free_usdt, _ = await htx_balance("usdt")
     o = d["order"]
     locked = (D(o["amount"]) - D(o["filled"])) * D(o["price"]) if o else D(0)
@@ -9111,6 +9207,10 @@ async def bx_buy_step(d):
     (gbids, _), (_, asks) = await asyncio.gather(gate_depth(gsym(coin)), bx_depth(coin))
     if not gbids:
         return
+    gbids = bids_after(gbids, held_qty(d))
+    if not gbids:
+        await _idle(d, "наши же монеты в пути заберут всех покупателей на бирже продажи")
+        return
     free_usdt, _ = await bx_balance("USDT")
     budget = free_usdt * D("0.995")
     pct = D(str(d["buy_pct"])) if d.get("buy_pct") and d.get("buy_until", 0) > time.time() else D(str(cfg["pct"]))
@@ -9446,7 +9546,14 @@ async def _bx_start(coin, pct, secs, auto, venue):
         if (d.get("venue") or "gate") != venue:
             return False, f"⚡ <b>{coin}</b>: по монете уже идёт сделка BingX с продажей на другой бирже."
         if not secs:
-            return False, f"⚡ <b>{coin}</b>: сделка BingX по ней уже идёт."
+            if not auto or not deal_smooth(d):
+                return False, f"⚡ <b>{coin}</b>: сделка BingX по ней уже идёт."
+            d["cfg"]["pct"] = float(pct)
+            d.pop("buy_pct", None)
+            d.pop("buy_until", None)
+            d["buying"], d["idle_since"] = True, None
+            await save()
+            return True, f"{coin}: покупаю ещё, не дожидаясь прошлой партии"
         text = _reopen_text(coin, d, pct, secs).replace("докупаю в неё", "докупаю на BingX в неё")
         await save()
         return True, text
@@ -9546,7 +9653,8 @@ async def bx_auto(coin, contract, halal_v, net_spread, trade_fees, market_ok, wa
         return head + "не беру — ключ BingX не задан (/arb_key bingx)"
     if venue == "bybit" and not exchanges.BYBIT["key"]:
         return head + "не беру — ключ Bybit не задан (/arb_key bybit)"
-    if coin.upper() in deals:
+    old = deals.get(coin.upper())
+    if old and not (is_bx(old) and (old.get("venue") or "gate") == venue and deal_smooth(old)):
         return head + "по монете уже идёт сделка"
     if any(is_bx(x) and x.get("buying") for x in deals.values()):
         return head + "не беру — идёт покупка в другой сделке BingX"
@@ -12325,7 +12433,7 @@ def reopen_buying(d, pct, secs):
     """«⚡» по монете, сделка по которой уже идёт (монеты едут на Gate / продаются): докупаем в неё же secs сек.
     с процентом pct. Новые монеты — отдельная партия вывода, продаются вместе с остальными по средней цене;
     цель продажи (cfg["pct"]) не меняется. Продаёшь сам — не докупаем (None)."""
-    if d.get("sell_manual") or d.get("manual_sold"):
+    if d.get("sell_manual") or d.get("manual_sold") or d.get("closing"):
         return None
     if not d["buying"] and not is_bx(d) and any(x is not d and x.get("buying") and not is_bx(x) for x in deals.values()):
         return False  # на HTX сейчас покупает другая сделка — весь USDT её; две покупки сразу делят одни деньги
