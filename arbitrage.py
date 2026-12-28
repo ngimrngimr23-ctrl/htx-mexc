@@ -10106,46 +10106,46 @@ async def left_step(key):
 
 
 async def gate_min_probe():
-    """Один раз: какой самый маленький ордер Gate принимает на деле. Смотрим исполненные ордера за месяц и ставим пробные далеко от
-    рынка (сразу снимаем). Итог — в журнал."""
-    for coin in ("CORE", "MON", "EGLD", "SCR", "TLOS", "DKA", "CRTS", "NFT"):
+    """Один раз, только чтение: когда и какие мелкие ордера Gate исполнял (в том числе с телефона) и какой курс даёт «Конвертация»
+    на мелочь (запрос цены без обмена). Итог — в журнал."""
+    try:
+        now, small = int(time.time()), []
+        for k in range(4):  # Gate отдаёт сделки кусками не длиннее 30 дней
+            for page in range(1, 6):
+                rows = await gate_req("GET", "/spot/my_trades", {"from": now - 30 * 86400 * (k + 1) + 60, "to": now - 30 * 86400 * k,
+                                                                 "limit": 1000, "page": page}) or []
+                small += rows
+                if len(rows) < 1000:
+                    break
+        orders = {}
+        for t in small:
+            o = orders.setdefault((t["currency_pair"], t["order_id"]), [int(t["create_time"]), t["side"], D(0), str(t.get("text"))[:10], t.get("role")])
+            o[2] += D(t["amount"]) * D(t["price"])
+        tiny = sorted((v[0], k[0], v[1], v[2], v[3], v[4]) for k, v in orders.items() if v[2] < 3)
+        print(f"[min2] сделок {len(small)}, ордеров {len(orders)}, исполнено меньше чем на 3$: {len(tiny)}", flush=True)
+        for t, sym, side, usd, text, role in tiny[-25:]:
+            print(f"[min2] {time.strftime('%d.%m %H:%M', time.gmtime(t))} {sym} {side} {usd:.3f}$ {text} {role}", flush=True)
+    except Exception as e:
+        print(f"[min2] сделки: {_err(e)[:150]}", flush=True)
+    try:
+        for t, c, side, q, usd in sorted(await gate_flash_orders(int(time.time()) - 60 * 86400))[-10:]:
+            print(f"[min2] конвертация {time.strftime('%d.%m %H:%M', time.gmtime(t))} {c} {side} {fmt(q)} = {fmt(usd)}$", flush=True)
+    except Exception as e:
+        print(f"[min2] конвертации: {_err(e)[:150]}", flush=True)
+    for coin in ("MON", "EGLD", "SCR", "CORE"):
         try:
-            rows = await gate_req("GET", "/spot/orders", {"currency_pair": gsym(coin), "status": "finished", "side": "sell", "limit": 100}) or []
-            done = sorted((round(float(o.get("filled_total") or 0), 3), str(o.get("text"))[:12], o.get("type"), o.get("time_in_force"), o.get("price"), o.get("amount"))
-                          for o in rows if float(o.get("filled_total") or 0) > 0)
-            print(f"[min] {coin}: продаж {len(done)}, самые мелкие: {done[:6]}", flush=True)
+            free = await gate_free(coin)
+            bid = (await gate_depth(gsym(coin)))[0][0][0]
+            r = await gate_req("POST", "/flash_swap/orders/preview", body={"sell_currency": coin, "sell_amount": str(free), "buy_currency": "USDT"})
+            print(f"[min2] {coin}: свободно {fmt(free)} ≈ {free * bid:.3f}$ по рынку, конвертация → {r}", flush=True)
         except Exception as e:
-            print(f"[min] {coin}: {_err(e)[:120]}", flush=True)
-    for coin in ("MON", "EGLD", "CORE", "SCR"):
-        try:
-            sym, info = gsym(coin), await gate_symbol(gsym(coin))
-            free = round_down(await gate_free(coin), info["step"])
-            bid = (await gate_depth(sym))[0][0][0]
-            if free <= 0 or coin in deals:
-                print(f"[min] {coin}: продавать нечего", flush=True)
-                continue
-            for k in ("1.3",):
-                price = round_up(bid * D(k), info["tick"])
-                for q in dict.fromkeys((free, round_down(free * D("0.6"), info["step"]))):
-                    if q <= 0:
-                        continue
-                    try:
-                        oid = await gate_place(sym, "sell", "gtc", q, price, cid="probe" + uuid.uuid4().hex[:12])
-                        await gate_cancel(sym, oid)
-                        res = "ПРИНЯЛ"
-                    except ExchangeError as e:
-                        res = _err(e)[:140]
-                    print(f"[min] {coin}: лимитка на {fmt((q * price).quantize(D('0.001')))}$ (по рынку {fmt((q * bid).quantize(D('0.001')))}$), минимум по API "
-                          f"{info['min_value']}$ → {res}", flush=True)
-                    await asyncio.sleep(1)
-        except Exception as e:
-            print(f"[min] {coin}: {_err(e)[:150]}", flush=True)
+            print(f"[min2] {coin}: {_err(e)[:150]}", flush=True)
 
 
 async def left_loop():
     await asyncio.sleep(30)
-    if store["loaded"] and not arb.get("min_probe"):
-        arb["min_probe"] = 1
+    if store["loaded"] and not arb.get("min_probe2"):
+        arb["min_probe2"] = 1; arb.pop("min_probe", None)
         await save()
         await gate_min_probe()
     while True:
