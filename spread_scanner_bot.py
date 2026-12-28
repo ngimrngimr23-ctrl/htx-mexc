@@ -2299,6 +2299,8 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
         own = _bot_route(b, sl)  # эти связки бот отрабатывает сам
         if b == "htx" and sl == "bingx" and coin in arbitrage.hold_coins():
             lines.append(f"🛒 Покупаю сам от {arbitrage.hold_coins()[coin]:g}% чистыми и держу на HTX, выводишь ты (/arb_hold)")
+        elif b == "htx" and sl == "bingx" and (arbitrage.arb["coins"].get(coin) or {}).get("net") == "telos":
+            lines.append(f"🤖 Покупаю сам от {arbitrage.arb['coins'][coin]['pct']:g}% (с торговыми), вожу через мост (/arb_telos)")
         elif not own:
             lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Сам бот возит HTX → Gate / Bybit / BingX и BingX → Gate / Bybit.</i>")
         elif route["state"] != "open":

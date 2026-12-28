@@ -525,7 +525,7 @@ async def scr_stats(arg=""):
 # ---------- сети ----------
 
 # Здесь ходит только своя монета сети, и комиссия берётся из неё самой: отдельный газ не нужен.
-SELF_PAID = {"waves", "egld", "xec", "ultima", "atom", "band", "verona", "iost", "akt"}
+SELF_PAID = {"waves", "egld", "xec", "ultima", "atom", "band", "verona", "iost", "akt", "telos"}
 GAS_MIN = {"sol": 2_100_000, "sui": 10_000_000}
 DECIMALS = {"sui": 9, "sol": 9, "trx": 6}
 _gas_seen = {}  # сеть → (когда, хватает ли (None — не узнали), сколько)
@@ -560,6 +560,8 @@ def _net_coins(net):
 
 async def _net_line(net):
     """(значок, строка о газе)"""
+    if net == "telos" and not (A.arb.get("telos") or {}).get("acct"):
+        return "⛔", "нужен аккаунт Telos: /arb_telos ИМЯ"
     if net == "iost" and not A.IOST["name"]:
         return "⛔", "нужен аккаунт IOST: /arb_key iost ИМЯ КЛЮЧ"
     if net in SELF_PAID:

@@ -88,6 +88,7 @@ RPC_URLS = {
     "waves": os.environ.get("WAVES_NODE_URL") or "https://nodes.wavesnodes.com",
     "egld": os.environ.get("EGLD_GATEWAY_URL") or "https://gateway.multiversx.com",
     "xec": os.environ.get("XEC_CHRONIK_URL") or "https://chronik.e.cash",
+    "telos": (os.environ.get("TELOS_NODE_URL") or "https://mainnet.telos.net").rstrip("/"),
     "iost": (os.environ.get("IOST_NODE_URL") or "https://api.iost.io").rstrip("/"),
     "ultima": (os.environ.get("ULTIMA_NODE_URL") or "https://public.ultimachain.network").rstrip("/"),
     # Cosmos Hub: REST (LCD) API ноды, не JSON-RPC.
@@ -123,10 +124,10 @@ _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal 
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "base": "Base", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
-              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)", "iost": "IOST", "akt": "Akash"}
+              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)", "iost": "IOST", "akt": "Akash", "telos": "Telos (мост в EVM)"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "base": "ETH", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA", "iost": "IOST", "akt": "AKT"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona", "iost", "akt")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA", "iost": "IOST", "akt": "AKT", "telos": "TLOS"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona", "iost", "akt", "telos")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -146,6 +147,7 @@ NET_ALIASES = {
     "verona": {"VERONA", "XION"},
     "iost": {"IOST", "IOST2"},
     "akt": {"AKT", "AKASH", "AKASHNET"},
+    "telos": {"TELOSZERO", "TLOS2", "TLOS", "TELOS"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
 # Сеть Theta: адрес тот же, что EVM (0x…, тот же ключ), но THETA — «родная» монета сети, не EVM-токен:
@@ -2994,6 +2996,258 @@ async def iost_send_all(to, memo=None):
         raise ExchangeError(f"IOST: перевод {tx_hash} не подтвердился за 2,5 мин — проверь в iostscan.com")
 
 
+# ---------- Telos: HTX (Telos Zero) → мост → Telos EVM → BingX ----------
+# HTX выводит TLOS в Telos Zero на аккаунт человека (имя из 12 букв), BingX принимает в Telos EVM. Мост — перевод TLOS на
+# eosio.evm с адресом 0x… в memo: монеты сразу появляются на этом адресе в EVM. Дальше — с промежуточного кошелька на BingX.
+# Аккаунт — человека, поэтому: ключ бота отдельный (право htxbot, разрешён только eosio.token::transfer, заводится в Anchor),
+# и отправляем только то, что сами вывели с HTX: приход ищем в истории по сумме вывода, остальные TLOS на аккаунте не наши.
+# Перевод идёт двумя шагами; где остановились — в arb["telos"]["leg"], чтобы перезапуск ничего не потерял и не удвоил.
+TELOS_CHAIN = "4667b205c6838ef70ff7988f6e8257e8be0e1284a2f59699054a018f743b1d11"
+TELOS_NODES = [RPC_URLS["telos"], "https://telos.greymass.com", "https://telos.eu.eosamsterdam.net"]
+TELOS_PERM = "htxbot"
+TELOS_EVM_ID = 40
+TELOS_NAME = re.compile(r"[a-z1-5.]{1,12}\Z")
+_telos_ok = {"t": 0.0}
+
+
+def _telos_name(s):
+    """Имя аккаунта Telos → 8 байт (как в eosio: 12 символов по 5 бит + 13-й 4 бита)."""
+    val = lambda c: ord(c) - 97 + 6 if "a" <= c <= "z" else ord(c) - 49 + 1 if "1" <= c <= "5" else 0
+    n = 0
+    for i in range(13):
+        c = val(s[i]) if i < len(s) else 0
+        n |= (c & 31) << (64 - 5 * (i + 1)) if i < 12 else c & 15
+    return n.to_bytes(8, "little")
+
+
+def _telos_str(b):
+    b = b.encode() if isinstance(b, str) else b
+    return _uleb(len(b)) + b
+
+
+def _telos_asset(q):
+    """q — в 0.0001 TLOS."""
+    return int(q).to_bytes(8, "little") + b"\x04TLOS\0\0\0"
+
+
+def _telos_action(code, name, actor, perm, data):
+    return (_telos_name(code) + _telos_name(name) + _uleb(1) + _telos_name(actor) + _telos_name(perm) + _telos_str(data))
+
+
+def telos_key():
+    """(ключ eth_keys, сжатый pubkey): свой ключ бота для Telos — из его EVM-ключа, сам EVM-ключ в Telos не светим."""
+    from eth_keys import keys
+    evm = (EVM_PRIVATE_KEY or "").strip()
+    if not evm:
+        raise ExchangeError("не задан EVM_PRIVATE_KEY для Telos")
+    pk = keys.PrivateKey(hashlib.sha256(b"htx-mexc telos v1:" + bytes.fromhex(evm[2:] if evm.startswith("0x") else evm)).digest())
+    return pk, pk.public_key.to_compressed_bytes()
+
+
+def telos_pub():
+    pub = telos_key()[1]
+    return "EOS" + _b58e(pub + _ripemd160(pub)[:4])
+
+
+def telos_sign(packed):
+    """Подпись SIG_K1_… или None, если она вышла не «канонической» — тогда транзакцию надо чуть изменить."""
+    sig = telos_key()[0].sign_msg_hash(hashlib.sha256(bytes.fromhex(TELOS_CHAIN) + packed + bytes(32)).digest())
+    r, s = sig.r.to_bytes(32, "big"), sig.s.to_bytes(32, "big")
+    if r[0] & 0x80 or (r[0] == 0 and not r[1] & 0x80) or s[0] & 0x80 or (s[0] == 0 and not s[1] & 0x80):
+        return None
+    raw = bytes([sig.v + 31]) + r + s
+    return "SIG_K1_" + _b58e(raw + _ripemd160(raw + b"K1")[:4])
+
+
+def telos_transfer_tx(info, acct, to, q, memo):
+    """Подписанный перевод TLOS: (байты, подпись, id, когда истекает)."""
+    head = datetime.datetime.fromisoformat(info["head_block_time"]).replace(tzinfo=datetime.timezone.utc).timestamp()
+    ref = bytes.fromhex(info["last_irreversible_block_id"])
+    data = _telos_name(acct) + _telos_name(to) + _telos_asset(q) + _telos_str(memo)
+    action = _telos_action("eosio.token", "transfer", acct, TELOS_PERM, data)
+    for i in range(100):
+        exp = int(head) + 90 + i
+        packed = (exp.to_bytes(4, "little") + (int(info["last_irreversible_block_num"]) & 0xFFFF).to_bytes(2, "little") + ref[8:12]
+                  + b"\0\0\0" + b"\0" + _uleb(1) + action + b"\0")
+        sig = telos_sign(packed)
+        if sig:
+            return packed, sig, hashlib.sha256(packed).hexdigest(), exp
+    raise ExchangeError("Telos: не вышло подписать перевод")
+
+
+def telos_link(acct):
+    """Ссылка для Anchor: добавить аккаунту право htxbot с ключом бота и разрешить ему только переводы TLOS (формат ESR, версия 2)."""
+    auth = ((1).to_bytes(4, "little") + _uleb(1) + b"\0" + telos_key()[1] + (1).to_bytes(2, "little") + _uleb(0) + _uleb(0))
+    a1 = _telos_action("eosio", "updateauth", acct, "active", _telos_name(acct) + _telos_name(TELOS_PERM) + _telos_name("active") + auth)
+    a2 = _telos_action("eosio", "linkauth", acct, "active", _telos_name(acct) + _telos_name("eosio.token") + _telos_name("transfer") + _telos_name(TELOS_PERM))
+    req = b"\x02" + b"\x01" + bytes.fromhex(TELOS_CHAIN) + b"\x01" + _uleb(2) + a1 + a2 + b"\x01" + _telos_str("") + _uleb(0)
+    return base64.urlsafe_b64encode(req).decode().rstrip("=")
+
+
+async def telos_req(path, body=None):
+    """Запрос к сети Telos; нода не ответила — следующая. История (/v2/) есть только у первой."""
+    last = None
+    for base in TELOS_NODES if path.startswith("/v1/") else TELOS_NODES[:1]:
+        try:
+            async with (http().post(base + path, json=body, timeout=TIMEOUT) if body is not None else http().get(base + path, timeout=TIMEOUT)) as r:
+                data = json.loads(await r.text())
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            last = e
+            continue
+        if isinstance(data, dict) and data.get("error"):
+            err = data["error"]
+            det = "; ".join(str(x.get("message")) for x in err.get("details") or []) if isinstance(err, dict) else str(err)
+            raise ExchangeError(f"Telos: {(det or str(data.get('message')))[:250]}")
+        return data
+    raise aiohttp.ClientError(f"Telos: ноды не ответили ({type(last).__name__})")
+
+
+def telos_account():
+    acct = (arb.get("telos") or {}).get("acct")
+    if not acct:
+        raise ExchangeError("не подключён аккаунт Telos — /arb_telos ИМЯ_АККАУНТА")
+    return acct
+
+
+async def telos_check(acct):
+    """Почему бот пока не может переводить с этого аккаунта ('' — может)."""
+    if not RELAY["acct"]:
+        return "не задан промежуточный кошелёк (/arb_key relay) — TLOS из моста принимает он"
+    a = await telos_req("/v1/chain/get_account", {"account_name": acct})
+    pub = telos_pub()
+    perm = next((p for p in a.get("permissions") or [] if p.get("perm_name") == TELOS_PERM), None)
+    if not perm or not any(k.get("key") == pub and int(k.get("weight") or 0) >= int(perm["required_auth"].get("threshold") or 1)
+                           for k in perm["required_auth"].get("keys") or []):
+        return "ключ бота ещё не добавлен к аккаунту (право htxbot)"
+    if not any(x.get("account") == "eosio.token" and x.get("action") == "transfer" for x in perm.get("linked_actions") or []):
+        return "ключу бота ещё не разрешены переводы TLOS"
+    if int((a.get("cpu_limit") or {}).get("available") or 0) < 3000 or int((a.get("net_limit") or {}).get("available") or 0) < 500:
+        return "на аккаунте кончились ресурсы сети (CPU/NET) — обычно восстанавливаются за сутки"
+    return ""
+
+
+async def telos_ready():
+    acct = telos_account()
+    if (VENUE.get() or "gate") != "bingx":
+        raise ExchangeError("TLOS через мост вожу только на BingX")
+    if time.time() - _telos_ok["t"] < 300:
+        return
+    why = await telos_check(acct)
+    if why:
+        raise ExchangeError(f"Telos, аккаунт {acct}: {why}")
+    _telos_ok["t"] = time.time()
+
+
+async def telos_arrived():
+    """Наши TLOS, пришедшие с HTX и ещё не отправленные: (сколько в 0.0001 TLOS, [транзакции]). Сверяем с суммами выводов сделки."""
+    acct, d = telos_account(), deals.get("TLOS")
+    want = [b for b in (d or {}).get("batches") or [] if b.get("ok") and not b.get("fwd")]
+    if not want or (d["cfg"].get("net") != "telos"):
+        return 0, []
+    after = datetime.datetime.fromtimestamp(min(b["at"] for b in want) - 60, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    r = await telos_req(f"/v2/history/get_actions?account={acct}&filter=eosio.token:transfer&after={after}&limit=100&sort=asc")
+    used, total, ids = set(arb["telos"].get("used") or []), 0, []
+    for b in sorted(want, key=lambda b: b["at"]):
+        for a in r.get("actions") or []:
+            x = (a.get("act") or {}).get("data") or {}
+            if x.get("to") != acct or x.get("from") in (acct, "eosio.evm") or a["trx_id"] in used:
+                continue
+            q = D(str(x.get("quantity") or "0 TLOS").split()[0]) if str(x.get("quantity") or "").endswith(" TLOS") else D(str(x.get("amount") or 0))
+            if abs(q - D(b["amount"])) <= D("0.01"):
+                used.add(a["trx_id"])
+                ids.append(a["trx_id"])
+                total += int(q * 10000)
+                break
+    return total, ids
+
+
+async def telos_balance():
+    leg = (arb.get("telos") or {}).get("leg")
+    return leg["q"] if leg else (await telos_arrived())[0]
+
+
+_telos_lock = asyncio.Lock()
+
+
+async def telos_send_all(to):
+    """Наши TLOS с аккаунта → мост → промежуточный кошелёк → to (0x…). (хэш в Telos EVM, отправлено в 0.0001 TLOS)."""
+    st = arb.setdefault("telos", {})
+    async with _telos_lock:
+        acct, relay = telos_account(), RELAY["acct"]
+        if not relay:
+            raise ExchangeError("Telos: не задан промежуточный кошелёк (/arb_key relay)")
+        leg = st.get("leg")
+        if not leg:
+            if not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(to)):
+                raise ExchangeError(f"Telos: адрес биржи не похож на адрес Telos EVM: {to}")
+            q, ids = await telos_arrived()
+            if q <= 0:
+                raise ExchangeError(f"Telos: на кошельке {acct} нет пришедших с HTX монет")
+            leg = st["leg"] = {"q": q, "ids": ids, "to": to, "st": 1, "t": time.time()}
+            await save()
+        net = await _evm_net_by_chain_id(TELOS_EVM_ID, "Telos EVM")
+        if leg["st"] == 1:
+            await _telos_bridge(acct, relay.address, leg)
+        tx = await _telos_out(net, relay, leg)
+        st["used"] = ((st.get("used") or []) + leg["ids"])[-300:]
+        st.pop("leg")
+        await save()
+        return tx, leg["sent"]
+
+
+async def _telos_bridge(acct, evm, leg):
+    """Шаг 1: перевод на eosio.evm. Номер транзакции запоминаем до отправки: ответ мог потеряться, а перевод — пройти."""
+    for _ in range(60):
+        if leg.get("trx"):
+            r = await telos_req(f"/v2/history/get_transaction?id={leg['trx']}")
+            if r.get("executed"):
+                leg["st"] = 2
+                await save()
+                return
+            seen = datetime.datetime.fromisoformat(r["last_indexed_block_time"]).replace(tzinfo=datetime.timezone.utc).timestamp()
+            if seen < leg["exp"] + 30:  # история ещё не дошла до срока перевода — он мог пройти
+                await asyncio.sleep(3)
+                continue
+            leg.pop("trx")  # истекла и в сеть не попала — подписываем заново
+        a = await telos_req("/v1/chain/get_account", {"account_name": acct})
+        if int(D(str(a.get("core_liquid_balance") or "0 TLOS").split()[0]) * 10000) < leg["q"]:
+            raise ExchangeError(f"Telos: на аккаунте {acct} меньше TLOS, чем пришло с HTX ({fmt(D(leg['q']) / 10000)}) — их кто-то перевёл")
+        packed, sig, trx, exp = telos_transfer_tx(await telos_req("/v1/chain/get_info"), acct, "eosio.evm", leg["q"], evm.lower())
+        leg.update(trx=trx, exp=exp)
+        await save()
+        try:
+            await telos_req("/v1/chain/send_transaction", {"signatures": [sig], "compression": "none", "packed_context_free_data": "",
+                                                           "packed_trx": packed.hex()})
+        except ExchangeError as e:
+            if "duplicate" not in str(e).lower():
+                leg.pop("trx")  # сеть явно отказала — перевода нет
+                await save()
+                raise
+        await asyncio.sleep(3)
+    raise ExchangeError("Telos: мост не подтвердил перевод за 3 минуты — проверяю дальше")
+
+
+async def _telos_out(net, relay, leg):
+    """Шаг 2: Telos EVM → биржа. Номер очередной отправки (nonce) запоминаем до неё — по нему видно, ушла ли она до сбоя."""
+    want = leg["q"] * 10 ** 14
+    if "nonce" in leg and int(await rpc(net, "eth_getTransactionCount", [relay.address, "latest"]), 16) > leg["nonce"]:
+        leg.setdefault("sent", leg["q"])
+        return leg.get("tx") or ""
+    if "nonce" in leg and int(await rpc(net, "eth_getTransactionCount", [relay.address, "pending"]), 16) > leg["nonce"]:
+        raise ExchangeError("Telos: отправка на биржу ещё не подтвердилась в Telos EVM — жду")
+    for _ in range(40):
+        if await evm_balance(net, None, relay) >= want:
+            break
+        await asyncio.sleep(3)
+    else:
+        raise ExchangeError("Telos: мост перевёл, а в Telos EVM монет пока не видно — проверяю дальше")
+    leg["nonce"] = int(await rpc(net, "eth_getTransactionCount", [relay.address, "pending"]), 16)
+    await save()
+    tx, wei = await evm_send_all(net, None, leg["to"], want, relay)
+    leg.update(tx=tx, sent=wei // 10 ** 14)
+    return tx
+
+
 def is_theta_net(net):
     return (arb.get("networks", {}).get(net) or {}).get("chain_id") == THETA_CHAIN_ID
 
@@ -3484,6 +3738,8 @@ async def xec_send_all(to):
 
 
 def wallet_address(net):
+    if net == "telos":
+        return telos_account()
     if net == "iost":
         return iost_account_name()
     if net == "ultima":
@@ -3508,6 +3764,8 @@ def wallet_address(net):
 async def wallet_balance(net, token):
     if token == THETA_TOKEN:
         return (await theta_account(evm_account(net).address))[0]
+    if net == "telos":
+        return await telos_balance()
     if net == "iost":
         return iost_raw(await iost_account(iost_account_name()))
     if net == "waves":
@@ -3534,6 +3792,8 @@ async def wallet_decimals(net, token):
         return 18
     if net in ("waves", "iost"):
         return 8
+    if net == "telos":
+        return 4
     if net == "egld":
         return 18
     if net == "xec":
@@ -3554,6 +3814,10 @@ async def wallet_decimals(net, token):
 async def wallet_send_all(net, token, to, memo=None):
     if token == THETA_TOKEN:
         return await theta_send_all(net, to)
+    if net == "telos":
+        if memo:
+            raise ExchangeError("Telos: биржа требует memo, а в Telos EVM его не передать")
+        return await telos_send_all(to)
     if net == "iost":
         return await iost_send_all(to, memo)
     if net == "waves":
@@ -3607,7 +3871,7 @@ async def tx_gas(net, token, tx):
                            f"{{ computationCost storageCost storageRebate }} }} }} }} }}")
         g = r["transaction"]["effects"]["gasEffects"]["gasSummary"]
         return "SUI", D(int(g["computationCost"]) + int(g["storageCost"]) - int(g["storageRebate"])) / D(10) ** 9
-    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima", "iost"):
+    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima", "iost", "telos"):
         return None  # здесь бот пересылает только родную монету
     r = await rpc(net, "eth_getTransactionReceipt", [tx])
     if not r:
@@ -4087,6 +4351,8 @@ async def resolve_coin(coin, cfg):
     """Сети, комиссии и контракт монеты + оценка комиссии сети за пересылку на Gate (gas_usd)."""
     if cfg.get("net") == "iost":
         await iost_ready()
+    if cfg.get("net") == "telos":
+        await telos_ready()
     res = await _resolve_coin(coin, cfg)
     dep_min = D((res.get("gate_net") or {}).get("dep_min") or 0)
     if dep_min > 0:  # меньше минимума депозита Bybit не зачислит — считаем его минимумом вывода с HTX
@@ -7819,6 +8085,8 @@ async def _absorb_htx_rest(d):
     free, _ = await htx_balance(hc)
     unw_q, unw_c = _dd(d, "unw_qty"), _dd(d, "unw_cost")
     extra = free - unw_q
+    if d.get("by_test") and d["cfg"].get("net") == "telos":
+        return free  # проверочная сделка через мост: только купленное ею, остальные TLOS на HTX не трогаем
     if d["coin"] in _csell():
         return free  # накопленное ещё под ордером на HTX — его ведёт carry_sell_loop
     if any(time.time() - b["at"] < STALE_SEC for b in d["batches"]):
@@ -8038,7 +8306,7 @@ DEP_PRICE = D("1.003")       # без разницы во времени мен�
 # Сколько на деле шли депозиты с кошелька бота (сек., по сделкам 14–25.12), пока не накопится своя история.
 DEP_SEED = {"gate:manta": 7800, "gate:waves": 6000, "gate:xec": 1260, "gate:theta": 1020, "gate:scroll": 290, "gate:monad": 230,
             "gate:arbitrumone": 175, "gate:eth": 170, "gate:base": 145, "gate:sol": 95, "gate:bsc": 85, "bybit:waves": 3200}
-BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6, "iost": 0.5, "akt": 6}
+BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6, "iost": 0.5, "akt": 6, "telos": 0.5}
 _block_sec = {}
 
 
@@ -10349,6 +10617,7 @@ def _keys_text():
             f"👛 XION (VERONA, тот же EVM-ключ): {_safe_addr('verona')}\n"
             f"👛 Akash (AKT, тот же EVM-ключ): {_safe_addr('akt')}\n"
             f"👛 IOST: {_safe_addr('iost')}\n"
+            f"👛 Telos Zero (TLOS): {_safe_addr('telos')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
             + "".join(f"\n👛 {NET_TITLES.get(n, n)} (свой ключ): {_safe_addr(n)}" for n in EVM_NET_KEYS))
 
@@ -13204,7 +13473,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6, "iost": 8, "akt": 6}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6, "iost": 8, "akt": 6, "telos": 4}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")
@@ -14598,7 +14867,82 @@ async def cmd_hold(message: types.Message, command: CommandObject):
     await message.answer(_hold_text(), parse_mode="HTML")
 
 
+TELOS_FEES = HTX_TRADE_FEE * 100 + D(str(exchanges.TAKER_FEE["bingx"]))
+
+
+@router.message(Command("arb_telos"))
+async def cmd_telos(message: types.Message, command: CommandObject):
+    """/arb_telos АККАУНТ [%] — TLOS полностью сам: HTX → аккаунт Telos → мост → BingX; off — выключить."""
+    if not await _guard(message):
+        return
+    a = (command.args or "").replace(",", ".").replace("%", "").split()
+    st = arb.setdefault("telos", {})
+    if a and a[0].lower() in ("off", "выкл"):
+        if "TLOS" in deals or st.get("leg"):
+            await message.answer("❌ Идёт сделка по TLOS. Выключи, когда она закончится (новых покупок не будет: /arb_stop TLOS).")
+            return
+        if (arb["coins"].get("TLOS") or {}).get("net") == "telos":
+            arb["coins"].pop("TLOS")
+        await save()
+        await message.answer("⏸ TLOS через мост выключен. Право htxbot можно убрать в Anchor.\nТолько покупать и держать: /arb_hold TLOS 1")
+        return
+    acct = (a[0].lower() if a else st.get("acct")) or ""
+    if not TELOS_NAME.fullmatch(acct):
+        await message.answer("Напиши имя аккаунта Telos: /arb_telos bososjanano2")
+        return
+    try:
+        net_pct = float(a[1]) if len(a) > 1 else float(st.get("pct") or hold_coins().get("TLOS") or 1)
+        if not 0.1 <= net_pct <= 100:
+            raise ValueError
+    except ValueError:
+        await message.answer("Процент не понял. Пример: /arb_telos bososjanano2 1")
+        return
+    if acct != st.get("acct") and ("TLOS" in deals or st.get("leg")):
+        await message.answer("❌ Идёт сделка по TLOS, аккаунт сменить можно после неё.")
+        return
+    st.update(acct=acct, pct=net_pct)
+    _telos_ok["t"] = 0.0
+    try:
+        why = await telos_check(acct)
+        if not why:
+            with in_venue("bingx"):
+                nets = [n for n in await gate_networks("TLOS") if matches_net("telos", *gate_net_names(n))]
+                addr, memo = await gate_deposit_address("TLOS", nets[0]) if len(nets) == 1 else ("", None)
+            if memo or not re.fullmatch(r"0x[0-9a-fA-F]{40}", addr or ""):
+                why = "BingX не дал адрес депозита TLOS в сети Telos EVM"
+    except Exception as e:
+        await save()
+        await message.answer(f"❌ Не проверил: {html.escape(_err(e)[:250])}\nПовтори через минуту: /arb_telos", parse_mode="HTML")
+        return
+    if why:
+        await save()
+        link = telos_link(acct)
+        await message.answer(
+            f"🔑 <b>TLOS через мост</b>, аккаунт <code>{acct}</code>\nПока не готово: {html.escape(why)}.\n\n"
+            "Нажми кнопку, в Anchor откроются две операции. Проверь и подтверди:\n"
+            f"1. <b>updateauth</b> — новое право <code>{TELOS_PERM}</code> с ключом бота\n<code>{telos_pub()}</code>\n"
+            "2. <b>linkauth</b> — этому праву разрешено только <code>eosio.token transfer</code>\n"
+            "Твой главный ключ остаётся в Anchor, боту он не нужен.\n\nПотом отправь /arb_telos — проверю и включу.\n"
+            f"Кнопка не открыла Anchor — вставь туда ссылку:\n<code>esr://{link}</code>", parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔑 Открыть в Anchor", url=f"https://eosio.to/{link}")]]))
+        return
+    hold = dict(hold_coins())
+    hold.pop("TLOS", None)
+    arb["hold"] = hold
+    if "TLOS" not in deals:
+        arb["coins"]["TLOS"] = {"pct": float(D(str(net_pct)) + TELOS_FEES), "net": "telos", "probe": 0, "htx_chain": None, "gate_net": None,
+                                "sell_ex": "bingx"}
+    await save()
+    first = "" if by_ready("TLOS", "bingx") else f"\nПервая сделка — проверочная, до {fmt(BY_TEST_USD)}$. Дошла и зачислилась — дальше на весь баланс."
+    await message.answer(
+        f"✅ <b>TLOS включён</b>: HTX → <code>{acct}</code> → мост → <code>{RELAY['acct'].address}</code> → BingX.\n"
+        f"Покупаю от {net_pct:g}% чистыми.{first}\n\nПроверь адресную книгу вывода HTX: TLOS → <code>{acct}</code>, без memo.\n"
+        "Свои TLOS на этом аккаунте бот не трогает, отправляет только то, что сам вывел с HTX.\n"
+        "Процент: /arb_telos " + acct + " 1.5 · выключить: /arb_telos off", parse_mode="HTML")
+
+
 BOT_COMMANDS = [
+    ("arb_telos", "TLOS сам: HTX → мост → BingX. АККАУНТ 1 · off"),
     ("arb_hold", "Купить на HTX и не выводить: TLOS 1 · TLOS off"),
     ("arb", "Автоарбитраж: статус, спред, сделка, балансы"),
     ("arb_help", "Автоарбитраж: помощь"),
