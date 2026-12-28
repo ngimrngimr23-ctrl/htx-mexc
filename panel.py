@@ -448,6 +448,7 @@ async def scr_money(arg=""):
     return text, _kb(
         [_b(f"Gate: от {A.arb.get('gate_sweep_min', 700):g}$", "p:ask:m_gate"), _b("Gate: " + ("✅" if gate else "⏸"), "p:do:mgate")],
         [_b(f"Bybit: от {A.arb.get('by_sweep_min', 10):g}$", "p:ask:m_bybit"), _b("Bybit: " + ("✅" if by else "⏸"), "p:do:mbybit")],
+        [_b(f"BingX: от {A.arb.get('bx_sweep_min', 600):g}$", "p:ask:m_bingx"), _b("BingX: " + ("✅" if A.arb.get("bx_sweep", True) else "⏸"), "p:do:mbingx")],
         [_b(f"Bybit через Arbitrum: от {float(A.arb.get('by_arb_min', 300) or 0):g}$", "p:ask:m_byarb")],
         [_b(f"Держать на HTX: {float(A.arb.get('topup_usd') or 0):g}$", "p:ask:m_htx")],
         [_b("🔑 Ключи бирж", "p:do:keys"), _b("👛 Кошельки", "p:do:wallet")],
@@ -690,10 +691,11 @@ ASKS = {
     "channel": "📢 Напиши канал, например <code>@mychannel</code> (бот должен быть там админом)",
     "m_gate": "💸 С какой суммы выводить USDT с Gate? Сейчас от {cur}$. Напиши число от 10",
     "m_bybit": "💸 С какой суммы выводить USDT с Bybit? Сейчас от {cur}$. Напиши число от 10",
+    "m_bingx": "💸 С какой суммы выводить USDT с BingX? Сейчас от {cur}$. Напиши число от 10",
     "m_byarb": "💸 Если Aptos на Bybit закрыт, с какой суммы выводить через Arbitrum? Сейчас от {cur}$. Напиши число от 10, 0 — не выводить",
     "m_htx": "💸 Сколько USDT держать на HTX? Сейчас {cur}$. Напиши число, 0 — не пополнять",
 }
-_MONEY = {"m_gate": "gate_sweep_min", "m_bybit": "by_sweep_min", "m_byarb": "by_arb_min", "m_htx": "topup_usd"}
+_MONEY = {"m_gate": "gate_sweep_min", "m_bybit": "by_sweep_min", "m_bingx": "bx_sweep_min", "m_byarb": "by_arb_min", "m_htx": "topup_usd"}
 
 
 async def ask(message, key, arg=""):
@@ -795,10 +797,10 @@ async def on_number(message: types.Message):
         elif key == "m_byarb":
             A.arb["by_arb_min"] = max(min(v, 1e6), float(A.GATE_SWEEP_FLOOR)) if v > 0 else 0.0
         elif v <= 0:
-            A.arb["gate_sweep" if key == "m_gate" else "by_sweep"] = False
+            A.arb[_MONEY[key][:-4]] = False
         else:
             A.arb[_MONEY[key]] = max(min(v, 1e6), float(A.GATE_SWEEP_FLOOR))
-            A.arb["gate_sweep" if key == "m_gate" else "by_sweep"] = True
+            A.arb[_MONEY[key][:-4]] = True
         await A.save()
         await show(message, "money", note="✅ Готово\n\n")
         return
@@ -1040,9 +1042,9 @@ async def do(callback, what, coin):
     elif what == "carry":
         await A.cb_carry_withdraw(SimpleNamespace(from_user=callback.from_user, data=f"arbwd:{coin}", message=callback.message, answer=callback.answer))
         return None
-    elif what in ("mgate", "mbybit"):
-        k = "gate_sweep" if what == "mgate" else "by_sweep"
-        A.arb[k] = not A.arb.get(k, k == "by_sweep")
+    elif what in ("mgate", "mbybit", "mbingx"):
+        k = {"mgate": "gate_sweep", "mbybit": "by_sweep", "mbingx": "bx_sweep"}[what]
+        A.arb[k] = not A.arb.get(k, k != "gate_sweep")
         await A.save()
         return "money", ""
     elif what == "nochannel":
@@ -1132,6 +1134,6 @@ async def on_button(callback: types.CallbackQuery):
             await ok()
         after = await do(callback, arg, rest[1] if len(rest) > 1 else "")
         if after:
-            await show(callback.message, *after, edit=arg in ("mgate", "mbybit", "mute", "unmute", "zero", "gateprice"))
+            await show(callback.message, *after, edit=arg in ("mgate", "mbybit", "mbingx", "mute", "unmute", "zero", "gateprice"))
     else:
         await ok("Кнопка устарела — открой /arb")
