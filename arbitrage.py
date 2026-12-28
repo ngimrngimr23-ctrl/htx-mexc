@@ -4287,8 +4287,8 @@ def _px_snap(text):
         d, cfg = deals.get(coin), arb["coins"].get(coin)
         carry = arb.get("carry", {}).get(coin)
         res = next((x for x in rescues if (x.get("sell_coin") or x.get("mexc_coin") or x.get("coin")) == coin), None)
-        if not (d or cfg or carry or res):
-            continue
+        if not (d or cfg or carry or res) or (coin in hold_coins() and not d):
+            continue  # монету «купить и не выводить» продают на BingX, а не на Gate — цены пишет само сообщение
         c = d["cfg"] if d else cfg or {}
         venue = (d.get("venue") if d else None) or venue_of(coin)
         x = {"coin": coin, "buy": None, "sell": None, "sold": False,
