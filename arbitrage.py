@@ -10085,6 +10085,7 @@ async def left_step(key):
         free = await gate_free(coin)
         unit = D(r["cost"]) / D(r["q"]) if D(r["q"]) > 0 else D(0)
         if free < D(r["q"]) * D("0.05") or unit <= 0:
+            print(f"[arb] остатки {key}: записано {r['q']}, а на бирже {fmt(free)} — уже проданы или выведены, забываю", flush=True)
             arb["left"].pop(key)  # продал или вывел сам
             await save()
             return
@@ -10092,6 +10093,9 @@ async def left_step(key):
         bids, _ = await gate_depth(sym)
         price = max(bids[0][0] if bids else D(0), round_up(unit, info["tick"]))
         if q < info["min_qty"] or q * price < info["min_value"] or coin in deals:
+            if r.get("seen") != str(q):
+                r["seen"] = str(q)
+                print(f"[arb] остатки {key}: {fmt(q)} шт. (записано {r['q']}, на бирже {fmt(free)}) — на ордер от {fmt(info['min_value'])}$ не хватает", flush=True)
             return
         r.update(q=str(q), cost=str(q * unit))
         r["oid"] = await gate_place(sym, "sell", "gtc", q, price, cid="left" + uuid.uuid4().hex[:16])
@@ -10105,8 +10109,8 @@ async def left_loop():
     await asyncio.sleep(30)
     while True:
         if store["loaded"]:
-            if not arb.get("left_seed"):  # восемь партий CORE, застрявших на Gate 27–28.12, — до этого учёта
-                arb["left_seed"] = 1
+            if arb.get("left_seed", 0) < 2:  # восемь партий CORE, застрявших на Gate 27–28.12, — до этого учёта
+                arb["left_seed"] = 2
                 if (arb.get("coins") or {}).get("CORE"):
                     arb.setdefault("left", {}).setdefault("gate:CORE", {"q": "1749", "cost": "13.66"})
             for key in list(arb.get("left") or {}):
