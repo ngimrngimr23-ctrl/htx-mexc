@@ -10105,8 +10105,49 @@ async def left_step(key):
                      f"Поставил на продажу по {fmt(price)}" + (f", сейчас покупают по {fmt(bids[0][0])}" if bids and bids[0][0] < price else "") + ".")
 
 
+async def gate_min_probe():
+    """Один раз: какой самый маленький ордер Gate принимает на деле. Смотрим исполненные ордера за месяц и ставим пробные далеко от
+    рынка (сразу снимаем). Итог — в журнал."""
+    for coin in ("CORE", "MON", "EGLD", "SCR", "TLOS", "DKA", "CRTS", "NFT"):
+        try:
+            rows = await gate_req("GET", "/spot/orders", {"currency_pair": gsym(coin), "status": "finished", "side": "sell", "limit": 100}) or []
+            done = sorted((round(float(o.get("filled_total") or 0), 3), str(o.get("text"))[:12], o.get("type"), o.get("time_in_force"), o.get("price"), o.get("amount"))
+                          for o in rows if float(o.get("filled_total") or 0) > 0)
+            print(f"[min] {coin}: продаж {len(done)}, самые мелкие: {done[:6]}", flush=True)
+        except Exception as e:
+            print(f"[min] {coin}: {_err(e)[:120]}", flush=True)
+    for coin in ("MON", "EGLD", "CORE", "SCR"):
+        try:
+            sym, info = gsym(coin), await gate_symbol(gsym(coin))
+            free = round_down(await gate_free(coin), info["step"])
+            bid = (await gate_depth(sym))[0][0][0]
+            if free <= 0 or coin in deals:
+                print(f"[min] {coin}: продавать нечего", flush=True)
+                continue
+            for k in ("1.3",):
+                price = round_up(bid * D(k), info["tick"])
+                for q in dict.fromkeys((free, round_down(free * D("0.6"), info["step"]))):
+                    if q <= 0:
+                        continue
+                    try:
+                        oid = await gate_place(sym, "sell", "gtc", q, price, cid="probe" + uuid.uuid4().hex[:12])
+                        await gate_cancel(sym, oid)
+                        res = "ПРИНЯЛ"
+                    except ExchangeError as e:
+                        res = _err(e)[:140]
+                    print(f"[min] {coin}: лимитка на {fmt((q * price).quantize(D('0.001')))}$ (по рынку {fmt((q * bid).quantize(D('0.001')))}$), минимум по API "
+                          f"{info['min_value']}$ → {res}", flush=True)
+                    await asyncio.sleep(1)
+        except Exception as e:
+            print(f"[min] {coin}: {_err(e)[:150]}", flush=True)
+
+
 async def left_loop():
     await asyncio.sleep(30)
+    if store["loaded"] and not arb.get("min_probe"):
+        arb["min_probe"] = 1
+        await save()
+        await gate_min_probe()
     while True:
         if store["loaded"]:
             if arb.get("left_seed", 0) < 2:  # восемь партий CORE, застрявших на Gate 27–28.12, — до этого учёта
