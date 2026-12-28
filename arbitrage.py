@@ -228,6 +228,8 @@ TIMEOUT = aiohttp.ClientTimeout(total=15)
 
 # ================= НАСТРОЙКИ АВТОТОРГОВЛИ =================
 arb = {
+    # «Купить и не выводить»: монета → чистый спред к BingX, от которого покупаем на HTX (/arb_hold). Выводит человек сам.
+    "hold": {"TLOS": 1.0},
     "enabled": False,     # /arb on /arb off
     "dry_run": True,      # тестовый режим: только сообщает, что сделал бы
     # "PEPE": {"pct": 3.0, "net": "bsc", "probe": 0, "htx_chain": None, "gate_net": None}
@@ -5236,6 +5238,11 @@ async def _halt_deal(d, alarm):
     await save()
 
 
+def hold_coins():
+    """Монеты «купить и не выводить» (/arb_hold): обычный арбитраж их не трогает — он бы их вывел."""
+    return arb.get("hold") or {}
+
+
 def coin_stopped(coin):
     """Покупку монеты остановили командой /arb_stop — до /arb_resume или ⚡."""
     return coin in (arb.get("stopped") or {})
@@ -5249,7 +5256,7 @@ def _unstop(coin):
 
 
 def coin_paused(coin):
-    if coin_stopped(coin):
+    if coin_stopped(coin) or coin in hold_coins():
         return True
     until = arb.setdefault("paused", {}).get(coin)
     if until and time.time() < until:
@@ -5279,7 +5286,7 @@ async def engine_loop():
                 # Сначала — монеты, для которых ещё не найдена настоящая пара на HTX:
                 # без этого спред считался бы по чужой монете с тем же тикером.
                 for coin, cfg in list(arb["coins"].items()):
-                    if not cfg.get("htx_symbol"):
+                    if not cfg.get("htx_symbol") and coin not in hold_coins():
                         try:
                             res = await resolve_coin(coin, cfg)
                             await save()
@@ -5301,6 +5308,7 @@ async def engine_loop():
                 for c in arb["coins"]:
                     if coin_paused(c):
                         why_not[c] = (time.time(), f"{STOP_WHY} — /arb_resume {c}" if coin_stopped(c) else
+                                      "покупаю отдельно и не вывожу (/arb_hold)" if c in hold_coins() else
                                       "на паузе после /stop аварии — /arb_resume")
                 now = time.time()
                 for c in arb["coins"]:
@@ -11652,7 +11660,7 @@ async def add_coin(coin, cfg):
         except Exception as e:
             text += f"\n❔ Адрес бота: {e}"
     except Exception as e:
-        text += f"\n⚠️ Проверка сетей: {e}"
+        text += f"\n⚠️ Проверка сетей: {html.escape(str(e))}"
     return text
 
 
@@ -11686,6 +11694,8 @@ async def auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gat
 async def _auto_offer(coin, net, route_contract, halal_v, spread, net_spread, gate_bid, htx_ask, trade_fees, venue):
     """Возвращает строку для сигнала («🤖 …») или "" — если монета уже в списке вручную."""
     head = "🤖 Автоарбитраж: "
+    if coin in hold_coins():
+        return head + "эту монету покупаю отдельно и не вывожу (/arb_hold)"
     cfg0 = arb["coins"].get(coin)
     if cfg0 is not None and not (cfg0.get("auto") and _venue_movable(coin, venue)):
         now_on = "\u2060" + venue_title(venue_of(coin))
@@ -14100,7 +14110,7 @@ async def start():
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
-             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
+             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(hold_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
              asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
              asyncio.create_task(carry_sell_loop()), asyncio.create_task(card_loop()), asyncio.create_task(stats_loop()),
@@ -14355,7 +14365,241 @@ async def cmd_server(message: types.Message, command: CommandObject):
                          f"Ключ Hostinger: {auto}\nДругая дата: /server ДД.ММ.ГГГГ", parse_mode="HTML")
 
 
+# ---------- купить на HTX и не выводить (/arb_hold) ----------
+#
+# TLOS: на HTX это Telos Zero, на BingX — Telos EVM, общей сети нет, поэтому через мост монеты переводит человек. Бот только
+# покупает на HTX, когда на BingX за монету чистыми дают на заданный % больше, и пишет, сколько купил. Больше, чем BingX
+# сейчас купит с этим %, не берёт: уже купленное за сутки (минус проданное на BingX) из её стакана вычитает.
+
+HOLD_EVERY = 3
+HOLD_TELL_SEC = 60       # покупки подряд — одним сообщением не чаще
+HOLD_KEEP_SEC = 86400
+_hold_sold = {}          # монета → (когда смотрели, сколько продано на BingX за сутки)
+_hold_why = {}           # монета → что сейчас (для /arb_hold)
+
+
+def hold_plan(asks, bids, need_pct, held, usdt):
+    """Сколько взять: (монет, $, цена последнего продавца). Покупаем, пока цена BingX выше цены HTX на need_pct."""
+    bids, skip = [list(x) for x in bids], held
+    while bids and skip > 0:
+        took = min(bids[0][1], skip)
+        bids[0][1] -= took
+        skip -= took
+        if bids[0][1] <= 0:
+            bids.pop(0)
+    qty = cost = D(0)
+    last = None
+    for p, q in asks:
+        while q > 0 and bids and bids[0][0] >= p * (1 + need_pct / 100):
+            n = min(q, bids[0][1], (usdt - cost) / p)
+            if n <= 0:
+                return qty, cost, last
+            qty, cost, last = qty + n, cost + n * p, p
+            q -= n
+            bids[0][1] -= n
+            if bids[0][1] <= 0:
+                bids.pop(0)
+        if q > 0:
+            break
+    return qty, cost, last
+
+
+async def _hold_held(coin, st):
+    """Сколько купленного за сутки ещё не продано на BingX."""
+    now = time.time()
+    st["buys"] = [b for b in st.get("buys") or [] if now - b[0] < HOLD_KEEP_SEC]
+    got = sum((D(b[1]) for b in st["buys"]), D(0))
+    if got <= 0:
+        return D(0)
+    if now - _hold_sold.get(coin, (0, 0))[0] > 120:
+        sold = _hold_sold.get(coin, (0, D(0)))[1]
+        try:
+            if exchanges.BINGX["key"]:
+                ev = _bx_events(coin, await _bx_fills(coin, st["buys"][0][0], now, strict=False))
+                sold = sum((q for t, _, side, q, _, _ in ev if side == "sell" and t >= st["buys"][0][0]), D(0))
+        except Exception as e:
+            print(f"[hold] {coin}: продажи на BingX не прочитал: {_err(e)[:100]}", flush=True)
+        _hold_sold[coin] = (now, sold)
+    return max(got - _hold_sold[coin][1], D(0))
+
+
+async def _hold_closed(coin):
+    """Почему купленное потом не перевезти ('' — открыто или не узнали)."""
+    chains = await htx_chains(coin)
+    if chains and not any(c.get("withdrawStatus") == "allowed" for c in chains):
+        return "вывод с HTX закрыт"
+    nets = (await exchanges.nets_bingx(http())).get(coin) or []
+    if nets and not any(n.get("deposit") for n in nets):
+        return "депозит на BingX закрыт"
+    return ""
+
+
+def _hold_took(st, o, now):
+    st["ioc"] = None
+    if o["filled"] > 0:
+        st.setdefault("buys", []).append([now, str(o["filled"]), str(o["cash"])])
+        t = st.setdefault("tell", {"q": "0", "usd": "0"})
+        t["q"], t["usd"] = str(D(t["q"]) + o["filled"]), str(D(t["usd"]) + o["cash"])
+
+
+async def hold_step(coin, pct):
+    st = arb.setdefault("hold_st", {}).setdefault(coin, {})
+    sym, now = f"{coin.lower()}usdt", time.time()
+    io = st.get("ioc")
+    if io:  # прошлая покупка осталась без ответа — сначала узнаём, что с ней
+        if not io.get("id"):
+            for cid in (io["cid"], io["cid"][:40] + "r"):
+                try:
+                    r = await htx_req("GET", "/v1/order/orders/getClientOrder", {"clientOrderId": cid})
+                except ExchangeError as e:
+                    if _is_net_error(e):
+                        return
+                    r = None
+                if r and r.get("id"):
+                    io["id"] = str(r["id"])
+                    break
+            if not io.get("id"):
+                if now - io["t"] >= 60:
+                    st["ioc"] = None  # HTX такого ордера не знает: не дошёл
+                    await save()
+                return
+        o = await htx_wait_final(io["id"])
+        if o["state"] in HTX_FINAL:
+            _hold_took(st, o, now)
+            await save()
+        return
+    if not arb["enabled"] or arb["dry_run"] or halted() or _stopping["on"] or coin_stopped(coin):
+        _hold_why[coin] = "покупки выключены"
+        return
+    if any(d.get("buying") and not is_bx(d) for d in deals.values()):
+        _hold_why[coin] = "жду: деньги HTX заняты другой покупкой"
+        return
+    (_, asks), (bids, _) = await asyncio.gather(htx_depth(sym), bx_depth(coin))
+    if not asks or not bids:
+        _hold_why[coin] = "стакан пуст"
+        return
+    need = D(str(pct)) + HTX_TRADE_FEE * 100 + D(str(exchanges.TAKER_FEE["bingx"]))
+    gross = (bids[0][0] / asks[0][0] - 1) * 100
+    _hold_why[coin] = f"сейчас чистыми {gross - need + D(str(pct)):+.2f}%, покупаю от {pct:g}%"
+    if gross < need:
+        return
+    asks = await without_my_asks(sym, asks)
+    cap = exact_cap(sym)
+    if cap is not None:
+        asks = [x for x in asks if x[0] <= cap]
+    held = await _hold_held(coin, st)
+    free, _ = await htx_balance("usdt")
+    qty, cost, price = hold_plan(asks, bids, need, held, free * D("0.995"))
+    info = await htx_symbol(sym)
+    qty = clamp_qty(info, qty, price or asks[0][0]) if qty > 0 else D(0)
+    if qty <= 0 or qty < info["min_qty"] or qty * price < max(info["min_value"], D(5)):
+        _hold_why[coin] += (f"; уже куплено {fmt(held)} шт. — больше BingX с таким спредом сейчас не возьмёт" if held > 0 and free > 10 else
+                            f"; на HTX свободно только {fmt(free)} USDT" if free < 10 else "; подходящих монет меньше минимального ордера")
+        return
+    closed = await _hold_closed(coin)
+    if closed:
+        _hold_why[coin] = f"спред есть, но {closed} — не покупаю"
+        await note_once(f"hold:{coin}", f"ℹ️ <b>{coin}</b>: спред к BingX есть, но {closed} — не покупаю.", every=DAILY)
+        return
+    if _stopping["on"] or halted() or not arb["enabled"]:
+        return
+    cid = "hold" + uuid.uuid4().hex[:20]
+    st["ioc"] = {"cid": cid, "t": time.time()}
+    await save()
+    try:
+        with sending(f"покупку {coin}"):
+            st["ioc"]["id"] = await htx_place(sym, "buy-ioc", qty, price, client_id=cid)
+    except ExchangeError as e:
+        if not _is_net_error(e):
+            st["ioc"] = None  # HTX отказала — ордера нет
+            await save()
+        raise
+    o = await htx_wait_final(st["ioc"]["id"])
+    if o["state"] in HTX_FINAL:
+        _hold_took(st, o, time.time())
+    await save()
+
+
+async def hold_tell(coin):
+    st = (arb.get("hold_st") or {}).get(coin) or {}
+    t = st.get("tell")
+    if not t or time.time() - st.get("told", 0) < HOLD_TELL_SEC:
+        return
+    q, usd = D(t["q"]), D(t["usd"])
+    st.pop("tell")
+    st["told"] = time.time()
+    await save()
+    day = [b for b in st.get("buys") or [] if time.time() - b[0] < HOLD_KEEP_SEC]
+    bid = (_seen_px.get(("bingx", coin)) or (0, None, None))[1]
+    now_pct = ((D(str(bid)) / (usd / q) - 1) * 100 - HTX_TRADE_FEE * 100 - D(str(exchanges.TAKER_FEE["bingx"]))) if bid else None
+    await notify(f"🛒 <b>{coin}</b>: купил на HTX {fmt(q)} шт. на {fmt(usd.quantize(D('0.01')))}$ (по {_px(usd, q)})\n"
+                 + (f"На BingX сейчас покупают по {fmt(D(str(bid)))}: чистыми {now_pct:+.2f}%\n" if now_pct is not None else "")
+                 + f"За сутки куплено {fmt(sum((D(b[1]) for b in day), D(0)))} шт. на {fmt(sum((D(b[2]) for b in day), D(0)).quantize(D('0.01')))}$\n"
+                 + "Монеты лежат на HTX, сам не вывожу. Не покупать больше: /arb_hold " + coin + " off")
+
+
+async def hold_loop():
+    while True:
+        await asyncio.sleep(HOLD_EVERY)
+        if not store["loaded"]:
+            continue
+        for coin in sorted(set(hold_coins()) | {c for c, st in (arb.get("hold_st") or {}).items() if st.get("ioc") or st.get("tell")}):
+            try:
+                if coin in hold_coins() or arb["hold_st"][coin].get("ioc"):
+                    await hold_step(coin, hold_coins().get(coin, 10 ** 6))  # убрали из списка — только дочитываем последний ордер
+                await hold_tell(coin)
+            except Exception as e:
+                _hold_why[coin] = f"ошибка: {_err(e)[:120]}"
+                print(f"[hold] {coin}: {type(e).__name__} {_err(e)[:200]}", flush=True)
+                if is_auth_error(e):
+                    await notify_auth_error(e)
+                await asyncio.sleep(15)
+
+
+def _hold_text():
+    rows = [f"• <b>{c}</b>: от {p:g}% чистыми — {html.escape(_hold_why.get(c, 'ещё не проверял'))}" for c, p in sorted(hold_coins().items())]
+    return ("🛒 <b>Купить и не выводить</b>\nПокупаю на HTX, когда на BingX дороже, и пишу, сколько купил. Выводишь сам.\n\n"
+            + ("\n".join(rows) or "Монет нет.") + "\n\nЗадать: <code>/arb_hold TLOS 1</code> · убрать: <code>/arb_hold TLOS off</code>")
+
+
+@router.message(Command("arb_hold"))
+async def cmd_hold(message: types.Message, command: CommandObject):
+    """/arb_hold — список; /arb_hold TLOS 1 — покупать на HTX от 1% чистыми к BingX и не выводить; off — убрать."""
+    if not await _guard(message):
+        return
+    a = (command.args or "").replace(",", ".").replace("%", "").split()
+    if a:
+        coin = a[0].upper()
+        if len(a) == 2 and a[1].lower() in ("off", "0", "выкл"):
+            hold = dict(hold_coins())
+            hold.pop(coin, None)
+            arb["hold"] = hold
+        else:
+            try:
+                pct = float(a[1])
+                if not re.fullmatch(r"[A-Z0-9]{1,20}", coin) or not 0.1 <= pct <= 100:
+                    raise ValueError
+            except (IndexError, ValueError):
+                await message.answer("Пример: /arb_hold TLOS 1 · /arb_hold TLOS off")
+                return
+            if coin in deals:
+                await message.answer(f"❌ По {coin} сейчас идёт обычная сделка. Дождись её конца и повтори.")
+                return
+            try:
+                await htx_symbol(f"{coin.lower()}usdt")
+                if not (await bx_depth(coin))[0]:
+                    raise ExchangeError("на BingX нет покупателей этой пары")
+            except Exception as e:
+                await message.answer(f"❌ {coin}: {_err(e)[:200]}")
+                return
+            arb["hold"] = {**hold_coins(), coin: pct}
+        _hold_why.pop(coin, None)
+        await save()
+    await message.answer(_hold_text(), parse_mode="HTML")
+
+
 BOT_COMMANDS = [
+    ("arb_hold", "Купить на HTX и не выводить: TLOS 1 · TLOS off"),
     ("arb", "Автоарбитраж: статус, спред, сделка, балансы"),
     ("arb_help", "Автоарбитраж: помощь"),
     ("arb_list", "Список монет в автоарбитраже"),

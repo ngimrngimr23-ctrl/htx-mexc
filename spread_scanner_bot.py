@@ -5,7 +5,7 @@ import json
 import re
 import socket
 import sys
-from aiogram import Bot, Dispatcher, F, types
+from aiogram import Bot, Dispatcher, F, Router, types
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command, CommandObject
 from aiogram.exceptions import TelegramRetryAfter
@@ -2297,7 +2297,9 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             *route_lines,
         ]
         own = _bot_route(b, sl)  # эти связки бот отрабатывает сам
-        if not own:
+        if b == "htx" and sl == "bingx" and coin in arbitrage.hold_coins():
+            lines.append(f"🛒 Покупаю сам от {arbitrage.hold_coins()[coin]:g}% чистыми и держу на HTX, выводишь ты (/arb_hold)")
+        elif not own:
             lines.append(f"✋ <i>Сам не куплю: {B} → {S} — только вручную. Сам бот возит HTX → Gate / Bybit / BingX и BingX → Gate / Bybit.</i>")
         elif route["state"] != "open":
             lines.append("✋ <i>Сам не куплю: не уверен, что у бирж есть общая сеть для этой монеты.</i>")
@@ -2909,6 +2911,39 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
     ("help", "📖 Справка"),
 )]
 
+# Остальные команды — в конце того же списка: скрытых подсказок в Telegram не бывает, он подсказывает только то, что в списке.
+# Набираешь «/arb_m» — остаются подходящие.
+_MORE = [(c, d) for c, d in arbitrage.BOT_COMMANDS] + [
+    ("arb_data", "Выгрузка данных"), ("arb_reset", "Забыть сделку: да DKA"), ("arb_test", "Проверка связи с биржами"),
+    ("settings", "Настройки"), ("menu", "Кнопки внизу экрана"), ("sp", "Порог чистого спреда для сигналов, %"),
+    ("spm", "Порог спреда Gate → HTX, %"), ("spmax", "Самый большой спред, %"), ("gap", "Самый большой разрыв в стакане, %"),
+    ("v", "Мин. оборот за сутки, $"), ("mt", "Мин. объём для прокрутки, $"), ("mp", "Мин. прибыль в сигнале, $"),
+    ("ss", "Сколько секунд спред должен держаться"), ("cd", "Пауза между сигналами, мин"), ("int", "Как часто проверять рынок, сек"),
+    ("fee", "Комиссии бирж"), ("dir", "Сигналы Gate → HTX вкл/выкл"), ("ca", "Сверка контрактов вкл/выкл"),
+    ("tr", "Только открытые переводы вкл/выкл"), ("ex", "Биржи в сигналах"), ("b", "Чёрный список: добавить или убрать"),
+    ("bl", "Показать чёрный список"), ("mute", "Заглушить монету"), ("unmute", "Вернуть монету"), ("channel", "Канал для сигналов"),
+    ("halal", "Проверка халяль"), ("ask", "Спросить бота халяль о монете"), ("debug", "Почему нет сигналов"),
+]
+_main = {c.command for c in BOT_COMMANDS}
+ALL_COMMANDS = BOT_COMMANDS + [BotCommand(command=c, description=d[:256]) for c, d in dict(reversed(_MORE)).items() if c not in _main]
+ALL_COMMANDS[len(BOT_COMMANDS):] = sorted(ALL_COMMANDS[len(BOT_COMMANDS):], key=lambda c: c.command)
+
+unknown_router = Router()
+
+
+@unknown_router.message(F.text.startswith("/"))
+async def unknown_command(message: types.Message):
+    """Отправлено только начало команды (или с ошибкой) — показываем подходящие, их можно нажать."""
+    word = message.text[1:].split()[0].split("@")[0].lower() if message.text[1:].split() else ""
+    hits = [c for c in ALL_COMMANDS if c.command.startswith(word)] or [c for c in ALL_COMMANDS if len(word) > 2 and word in c.command]
+    if not hits:
+        await message.answer("Такой команды нет. Все команды: набери / или /help")
+        return
+    await message.answer("\n".join(f"/{c.command} — {html.escape(c.description)}" for c in hits[:40]), parse_mode="HTML")
+
+
+dp.include_router(unknown_router)  # последним: сюда попадает только то, что не узнали остальные
+
 
 async def handle_ping(request):
     return web.Response(text="OK", status=200)
@@ -2963,7 +2998,7 @@ async def main():
 
         # Регистрируем список команд в Telegram — по нажатию "/" в чате сразу
         # всплывает меню с подсказками, без этого вызова Telegram о командах не знает.
-        await bot.set_my_commands(BOT_COMMANDS)
+        await bot.set_my_commands(ALL_COMMANDS)
 
         # Нажатия и команды, пришедшие за время обновления, выполняем, а не теряем.
         await bot.delete_webhook(drop_pending_updates=await load_session() if UPSTASH_REDIS_REST_URL else True)
