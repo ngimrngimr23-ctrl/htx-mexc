@@ -4679,6 +4679,34 @@ CARD_EDIT_SEC = 4     # чаще одну карточку не правим
 CARD_PX_SEC = 60      # ничего не изменилось — раз в столько освежаем цену
 
 
+NOTE_MIN_USD = D(1)   # о сделках, где прибыль (или убыток) меньше, в чат не пишем — они только в отчёте. О сбоях пишем всегда
+
+
+def deal_estimate(d):
+    """Сколько $ сделка принесёт, если непроданное продать по нынешней цене. None — цены пока не видели."""
+    out, sold = d.get("batches") or [], _dd(d, "sold_qty")
+    unw = max(_dd(d, "unw_qty") - D(d.get("wd_fee") or 0), D(0))
+    left = max(unw + sum((D(b["amount"]) for b in out), D(0)) - sold, D(0))
+    x = _px_snap(f"<b>{d['coin']}</b>")
+    bid = (_seen_px.get(x["sell_at"]) or (0, None, None))[1] if x else None
+    if bid is None and left > 0:
+        return None
+    return _dd(d, "proceeds") + left * D(str(bid or 0)) - _dd(d, "unw_cost") - sum((D(b["cost"]) for b in out), D(0))
+
+
+def deal_shown(d):
+    """Сделку в чате уже видели или начали сами: карточка показана, кнопка «⚡», проверка биржи, продаёшь сам."""
+    return bool(d.get("card_id") or d.get("loud") or d.get("buy_pct") or d.get("by_test") or d.get("sell_manual"))
+
+
+def deal_loud(d):
+    """Писать ли о сделке в чат: её уже видели или речь хотя бы об 1$."""
+    if deal_shown(d):
+        return True
+    est = deal_estimate(d)
+    return est is not None and abs(est) >= NOTE_MIN_USD
+
+
 async def deal_note(d, text, kb=None):
     """Шаг сделки: попадёт в её карточку. Не идущая сделка — обычное сообщение."""
     if getattr(ctx, "bot", None) is None or deals.get(d["coin"]) is not d:
@@ -4737,6 +4765,12 @@ async def _card_step(d):
         return
     if text == d.get("card_key") and now - d.get("card_t", 0) < CARD_PX_SEC:
         return
+    if not deal_shown(d):
+        x = _px_snap(f"<b>{d['coin']}</b>")  # пока молчим, цену проверяем сами: подешевело на 1$ и больше — покажем
+        if x and now - (_seen_px.get(x["sell_at"]) or (0,))[0] > 20:
+            await _px_fresh(dict(x, buy=x["buy"] or D(1), sell=None))
+        if not deal_loud(d):
+            return
     chat = ctx.chat_get() or next(iter(ADMIN_IDS), None)
     if not chat:
         return
@@ -5894,9 +5928,9 @@ async def _amb_account(coin, o, filled, cash):
     spread = float((gb[0][0] * dq / dc - 1) * 100) if gb and dc > 0 else None
     _dl_add("fill", lambda: {"c": coin, "ev": "amb_fill", "kind": o["kind"], "q": float(dq), "usd": float(dc),
                              "price": float(dc / dq), "spread": spread})
-    # Пылинки (0.0004 шт. на 0.00001$) учитываем молча: сообщение — когда их набралось на 1$.
+    # Мелочь учитываем молча: сообщение — когда её набралось на 1$ прибыли (или убытка).
     mq, mc = D(o.get("quiet_q") or 0) + dq, D(o.get("quiet_c") or 0) + dc
-    if mc < 1:
+    if mc < 1 or (gb and abs(gb[0][0] * mq - mc) < NOTE_MIN_USD):
         o["quiet_q"], o["quiet_c"] = str(mq), str(mc)
     else:
         o.pop("quiet_q", None)
@@ -5911,7 +5945,7 @@ async def _amb_account(coin, o, filled, cash):
         ok, why = await _amb_wd_now(coin, c, gb)
         if ok:
             o["fast_wd"] = True  # комиссия вывода мала против прибыли — выводим сразу, не дожидаясь конца заявки
-        elif why:
+        elif why and abs(gb[0][0] * D(c["qty"]) - D(c["cost"])) >= NOTE_MIN_USD:
             res = await _amb_res(coin, arb["coins"].get(coin) or {}) or {}
             closed = res.get("htx_withdraw_ok") is False or res.get("gate_deposit_ok") is False
             more, kb = await _carry_offer(coin, D(c["qty"]), D(c["cost"]), gb, None if closed else res.get("htx_fee"), res.get("gas_usd"))
@@ -6781,7 +6815,7 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
     deals[coin] = d  # место занято сразу: ниже есть ожидания
     if forced:
         # «⚡ Всё равно отработать» — одна сделка с меньшим процентом; комиссия вывода учитывается как обычно.
-        d["cfg"]["pct"] = float(coin_pct(cfg))
+        d["cfg"]["pct"], d["loud"] = float(coin_pct(cfg)), True
         if cfg.get("force_ratio"):
             d["cfg"]["deal_ratio"] = cfg["force_ratio"]  # процент сделки — от цены рынка, как на кнопке
     d["cfg"]["spike_ok"] = _spike_ok(cfg)
@@ -7626,6 +7660,8 @@ async def _csell_report(coin, final=False):
     hist = arb.setdefault("history", [])
     hist.append({"t": time.time(), "coin": coin, "cost": str(cost), "proceeds": str(cash), "gas": "0"})
     del hist[:-500]
+    if abs(cash - cost) < NOTE_MIN_USD:
+        return  # мелочь — только в отчёте
     left = arb.get("carry", {}).get(coin)
     await notify(f"🏁 <b>{coin}</b>: накопленное продано прямо на HTX, без вывода — {fmt(q)} шт. за {fmt(cash)}$ "
                  f"(куплено за {fmt(cost)}$).\nИтог: <b>{cash - cost:+.2f}$</b> ({((cash / cost - 1) * 100 if cost else 0):+.2f}%)"
@@ -8342,10 +8378,11 @@ async def withdraw_batch(d):
             d["wd_retry_at"] = time.time() + WD_RETRY_SEC
             d.setdefault("wd_wait_since", time.time())
             lim = re.search(r"limit is currently\s+\S+\s+([\d.]+)", errors[-1])
-            await note_once(f"wdwait:{coin}", f"⏳ <b>{coin}</b>: HTX пока не даёт вывести {fmt(amount)} шт.: на аккаунт "
-                                              f"пришёл депозит, он ещё не подтверждён в сети"
-                                              + (f" (сейчас можно вывести {fmt(D(lim.group(1)))} шт.)" if lim else "")
-                                              + f". Пробую вывести снова каждые {WD_RETRY_SEC} сек.", every=1800)
+            if deal_loud(d):
+                await note_once(f"wdwait:{coin}", f"⏳ <b>{coin}</b>: HTX пока не даёт вывести {fmt(amount)} шт.: на аккаунт "
+                                                  f"пришёл депозит, он ещё не подтверждён в сети"
+                                                  + (f" (сейчас можно вывести {fmt(D(lim.group(1)))} шт.)" if lim else "")
+                                                  + f". Пробую вывести снова каждые {WD_RETRY_SEC} сек.", every=1800)
             await save()
             return
         reason = "HTX отклонил заявку на вывод: " + (errors[-1] if errors else "?")
@@ -8359,7 +8396,8 @@ async def withdraw_batch(d):
     d.pop("wd_try", None)
     if d.pop("wd_retry_at", None) and d.get("wd_wait_since"):
         waited = time.time() - d.pop("wd_wait_since")
-        await notify(f"✅ <b>{coin}</b>: депозит на HTX подтвердился — вывожу (ждал {int(waited // 60)} мин.).")
+        if deal_loud(d):
+            await notify(f"✅ <b>{coin}</b>: депозит на HTX подтвердился — вывожу (ждал {int(waited // 60)} мин.).")
     d["batches"].append({"id": str(wid), "at": time.time(), "amount": str(amount),
                          "qty": str(amount), "bought": str(unw_q), "cost": str(unw_c), "ok": False, "fwd": False})
     d["unw_qty"] = d["unw_cost"] = d["htx_rest"] = "0"
@@ -9634,6 +9672,7 @@ async def _bx_start(coin, pct, secs, auto, venue):
              sell_min=str(sell_info.get("min_value") or 0))
     if secs:
         d["buy_pct"], d["buy_until"] = float(pct), time.time() + secs
+    d["loud"] = not auto
     deals[coin] = d
     await save()
     spawn(run_deal(d))
@@ -10231,6 +10270,9 @@ async def finish_deal(d, recheck=False):
     hist = arb.setdefault("history", [])
     hist.append({"t": time.time(), "coin": d["coin"], "cost": str(cost), "proceeds": str(proceeds), "gas": str(gas)})
     del hist[:-500]
+    if abs(pnl) < NOTE_MIN_USD and not recheck and not deal_shown(d):
+        print(f"[arb] {d['coin']}: сделка завершена, итог {pnl:+.3f}$ — меньше {NOTE_MIN_USD}$, в чат не пишу", flush=True)
+        return True
     await notify(
         f"🏁 <b>{d['coin']}</b>: сделка завершена.\n"
         f"Куплено на {buy_ex_title(d)}: {fmt(bought)} шт. "
@@ -14794,8 +14836,9 @@ async def _resume():
                          f"проверь HTX/кошелёк/Gate вручную.")
             deals.pop(coin)
             continue
-        await note_once(f"resume:{d.get('id')}", f"♻️ Бот перезапущен посреди сделки <b>{coin}</b> — продолжаю.",
-                        every=DAILY)  # об одной сделке — раз, сколько бы обновлений за это время ни вышло
+        if d.get("card_id"):  # о мелкой сделке в чат не писали — и о перезапуске не пишем
+            await note_once(f"resume:{d.get('id')}", f"♻️ Бот перезапущен посреди сделки <b>{coin}</b> — продолжаю.",
+                            every=DAILY)  # об одной сделке — раз, сколько бы обновлений за это время ни вышло
         tasks.append(spawn(run_deal(d)))
     await save()
     for r in list(rescues):
