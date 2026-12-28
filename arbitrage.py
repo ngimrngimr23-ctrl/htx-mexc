@@ -4377,7 +4377,7 @@ async def _resolve_coin(coin, cfg):
     nets = await gate_networks(coin)
     if not nets:
         raise CoinNotOnGate(f"монеты {coin} нет на Gate — проверь тикер (как в паре {coin}/USDT на бирже)")
-    await gate_symbol(gsym(coin))  # пары к USDT нет — CoinNotOnGate
+    sell_info = await gate_symbol(gsym(coin))  # пары к USDT нет — CoinNotOnGate
     nk = {"bybit": "bybit_net", "bingx": "bingx_net"}.get(VENUE.get(), "gate_net")
     if cfg.get(nk):
         mx = [n for n in nets if cfg[nk] in gate_net_names(n)]
@@ -4493,6 +4493,7 @@ async def _resolve_coin(coin, cfg):
         "htx_min_withdraw": D(htx.get("minWithdrawAmt") or 0),
         "htx_withdraw_step": step_of(htx.get("withdrawPrecision", 8)),
         "gate_net": mx,
+        "sell_min": sell_info["min_value"],  # меньше биржа продажи ордер не примет
         "gate_deposit_ok": mx["deposit_ok"],
         "token": token,
         "htx_contract": htx_ca,
@@ -5946,6 +5947,8 @@ async def _amb_wd_now(coin, c, gbids):
         left -= take
         if left <= 0:
             break
+    if proceeds < D(res.get("sell_min") or 0) * SELL_MIN_X:
+        return False, ""  # на бирже продажи такую мелочь продать не дадут — копим
     gas = D(res.get("gas_usd") or 0)
     profit = proceeds * (1 - AMB_TRADE_FEE) - cost - gas
     if profit <= 0:
@@ -6784,7 +6787,7 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         c_.pop("force_pct", None)
         c_.pop("force_ratio", None)
     d["wd_fee"] = str(res["htx_fee"])
-    d["wd_min"] = str(res["htx_min_withdraw"])
+    d["wd_min"], d["sell_min"] = str(res["htx_min_withdraw"]), str(res.get("sell_min") or 0)
     d["gas_usd"] = str(res.get("gas_usd") or 0)
     try:
         if d["venue"] != "gate" and not by_ready(coin, d["venue"]):
@@ -7015,6 +7018,7 @@ async def run_deal(d):
         alarm_end(alarm["id"])
     if not d.get("too_small"):
         await _sell_tail(d)
+    await left_add(d)
     await finish_deal(d)
     await card_close(d)
     deals.pop(d["coin"], None)
@@ -7478,6 +7482,16 @@ FEE_NEGLIGIBLE_PCT = D("0.1")  # пока покупка идёт: вывод ч
 FEE_SANE_PCT = D("10")          # после покупки: выводим всё, если комиссия не съедает > 10% партии
 
 
+SELL_MIN_X = D("1.15")  # запас к минимальному ордеру биржи продажи: цена, пока монеты едут, может упасть
+
+
+def _too_small_to_sell(d, bid):
+    """Партию на бирже продажи продать не дадут: она меньше минимального ордера (CORE 27–28.12: 8 партий по 1–2.5$ застряли
+    на Gate, где минимум 3$). Такую копим на HTX. Покупки на самой BingX не касается: там копить негде."""
+    low = D(d.get("sell_min") or 0) * SELL_MIN_X
+    return not is_bx(d) and low > 0 and (_dd(d, "unw_qty") - D(d.get("wd_fee") or 0)) * D(str(bid)) < low
+
+
 def _worth_withdrawing(d, gate_bid, final=False):
     """Процент выгоды проверяется ПРИ ПОКУПКЕ (с учётом комиссии вывода). После покупки
     условия по % нет — монеты выводим, чтобы продать по той выгоде, что есть:
@@ -7491,6 +7505,8 @@ def _worth_withdrawing(d, gate_bid, final=False):
     if unw_q <= 0 or unw_c < (D(1) if final else D(arb["batch_usd"])):
         return False
     if final and unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0):
+        return False
+    if D(str(gate_bid)) > 0 and _too_small_to_sell(d, gate_bid):
         return False
     if d.get("wd_fee") is None:  # сделка из старой версии
         return unw_c >= D(d.get("min_batch") or arb["batch_usd"])
@@ -7511,8 +7527,11 @@ def hold_reason(d, bid):
     fee = D(d.get("wd_fee") or 0) * bid + D(d.get("gas_usd") or 0)
     pct = D(str(d["unw_pct"] if d.get("unw_pct") is not None else d["cfg"].get("pct") or 0))
     over = max(D(d.get("unw_ratio") or 0), unw_q * bid / unw_c) - 1 - pct / 100
-    goal = max(fee / over if over > 0 else D(0), (D(d.get("wd_min") or 0) + D(d.get("wd_fee") or 0)) * bid)
+    small = _too_small_to_sell(d, bid)
+    goal = max(fee / over if over > 0 else D(0), (D(d.get("wd_min") or 0) + D(d.get("wd_fee") or 0)) * bid,
+               D(d.get("sell_min") or 0) * SELL_MIN_X + D("0.5") if small else D(0))
     why = ("меньше минимума вывода HTX" if unw_q - D(d.get("wd_fee") or 0) < D(d.get("wd_min") or 0) else
+           f"меньше минимального ордера биржи продажи ({fmt(D(d['sell_min']))}$)" if small else
            f"комиссии вывода и сети ~{fee:.2f}$ съедят твои {fmt(pct)}%")
     return why + (f"; выведу, когда накоплю ~{goal:.0f}$" if goal > unw_c else "")
 
@@ -8039,7 +8058,7 @@ async def flush_carry(coin, cfg, force=False):
                 return f"меньше минимума вывода HTX ({fmt(res['htx_min_withdraw'])} шт. + комиссия {fmt(res['htx_fee'])})"
         d = new_deal(coin, cfg, res)
         d["wd_fee"] = str(res["htx_fee"])
-        d["wd_min"] = str(res["htx_min_withdraw"])
+        d["wd_min"], d["sell_min"] = str(res["htx_min_withdraw"]), str(res.get("sell_min") or 0)
         d["gas_usd"] = str(res.get("gas_usd") or 0)
         d["buying"] = False
         if selling and not force and not _worth_withdrawing(
@@ -9853,7 +9872,7 @@ async def sell_step(d, alarm):
             # (EGLD на 1.6$ — с 18 по 24.12).
             ok = await _sell_tail(d)
             await notify(f"ℹ️ <b>{coin}</b>: партия на {fmt(left * breakeven)}$ меньше минимального ордера биржи "
-                         f"({fmt(info['min_value'])}$). " + (d["tail"] if ok else f"{fmt(new)} шт. остаются на бирже продажи.")
+                         f"({fmt(info['min_value'])}$). " + (d["tail"] if ok else f"{fmt(new)} шт. продам вместе с другими остатками, когда наберётся на ордер.")
                          + " Сделку закрываю.")
             d["sell_dust"] = d["too_small"] = True
     if not s and not has_more:
@@ -10005,6 +10024,97 @@ async def _sell_tail(d):
     del tails[:-30]
     d["tail"] = f"Остаток {fmt(qty)} шт. выставил лимиткой по {fmt(price)}: по рынку он меньше минимального ордера биржи."
     return True
+
+
+# ---------- остатки прошлых сделок на бирже продажи ----------
+#
+# Монеты, которые не дали продать (меньше минимального ордера), раньше так и лежали: следующая сделка считает их «чужими».
+# Теперь записываем и, как только по монете набралось на ордер, ставим одной лимиткой по закупке или лучше.
+
+LEFT_EVERY = 120
+
+
+async def left_add(d):
+    """Сделка кончается, а её монеты остались на бирже продажи и ордера на них нет — запомнить."""
+    if d.get("tail") or d.get("sell_manual") or d.get("manual_sold") or d.get("abandoned") or d.get("gate_baseline") is None:
+        return
+    be, q = deal_breakeven(d), _dd(d, "forwarded") - _dd(d, "sold_qty")
+    try:
+        q = min(q, await gate_free(d["coin"]) - D(d["gate_baseline"]))
+    except Exception as e:
+        print(f"[arb] {d['coin']}: остаток не проверил: {_err(e)[:100]}", flush=True)
+    if not be or q * be < D("0.2"):
+        return
+    r = arb.setdefault("left", {}).setdefault(f"{d.get('venue') or 'gate'}:{d['coin']}", {"q": "0", "cost": "0"})
+    r["q"], r["cost"] = str(D(r["q"]) + q), str(D(r["cost"]) + q * be)
+
+
+async def left_step(key):
+    venue, coin = key.split(":", 1)
+    r, sym = arb["left"][key], gsym(coin)
+    with in_venue(venue):
+        info = await gate_symbol(sym)
+        if r.get("oid"):
+            o = await gate_order(sym, r["oid"])
+            dq, dc = o["filled"] - D(r.get("filled") or 0), o["quote"] - D(r.get("quote") or 0)
+            if dq > 0:
+                unit = D(r["cost"]) / D(r["q"])
+                r.update(filled=str(o["filled"]), quote=str(o["quote"]), q=str(D(r["q"]) - dq), cost=str(D(r["cost"]) - dq * unit))
+                if venue != "gate":  # продажи на Gate отчёт видит сам
+                    arb.setdefault("by_sells", []).append({"t": time.time(), "c": coin, "q": str(dq), "usd": str(dc), "ex": venue_title(venue)})
+                await save()
+            if o["status"] == "NEW" or o["status"] == "PARTIALLY_FILLED":
+                if D(r["q"]) - (D(r["placed"]) - o["filled"]) < info["step"] or coin in deals or halted():
+                    return
+                r["self"] = 1
+                await gate_cancel(sym, r["oid"])  # добавились новые остатки — переставим одним ордером (в следующий проход)
+                return
+            done = o["filled"]
+            for k in ("oid", "filled", "quote"):
+                r.pop(k, None)
+            if o["status"] == "FILLED":
+                await notify(f"🧹 <b>{coin}</b>: остатки прошлых сделок проданы на {venue_title(venue)}: {fmt(done)} шт. на {fmt(o['quote'].quantize(D('0.01')))}$.")
+                if D(r["q"]) * D(r["price"]) < D("0.2"):
+                    arb["left"].pop(key)
+            elif not r.pop("self", None) and not r.pop("halt", None):
+                arb["left"].pop(key)  # ордер снял человек — дальше он сам
+            await save()
+            return
+        if coin in deals or halted() or arb["dry_run"]:
+            return  # баланс монеты сейчас меряет сделка
+        free = await gate_free(coin)
+        unit = D(r["cost"]) / D(r["q"]) if D(r["q"]) > 0 else D(0)
+        if free < D(r["q"]) * D("0.05") or unit <= 0:
+            arb["left"].pop(key)  # продал или вывел сам
+            await save()
+            return
+        q = round_down(min(D(r["q"]), free), info["step"])
+        bids, _ = await gate_depth(sym)
+        price = max(bids[0][0] if bids else D(0), round_up(unit, info["tick"]))
+        if q < info["min_qty"] or q * price < info["min_value"] or coin in deals:
+            return
+        r.update(q=str(q), cost=str(q * unit))
+        r["oid"] = await gate_place(sym, "sell", "gtc", q, price, cid="left" + uuid.uuid4().hex[:16])
+        r.update(placed=str(q), price=str(price))
+        await save()
+        await notify(f"🧹 <b>{coin}</b>: на {venue_title(venue)} накопились остатки прошлых сделок, {fmt(q)} шт. (закупка ~{fmt((q * unit).quantize(D('0.01')))}$). "
+                     f"Поставил на продажу по {fmt(price)}" + (f", сейчас покупают по {fmt(bids[0][0])}" if bids and bids[0][0] < price else "") + ".")
+
+
+async def left_loop():
+    await asyncio.sleep(30)
+    while True:
+        if store["loaded"]:
+            if not arb.get("left_seed"):  # восемь партий CORE, застрявших на Gate 27–28.12, — до этого учёта
+                arb["left_seed"] = 1
+                if (arb.get("coins") or {}).get("CORE"):
+                    arb.setdefault("left", {}).setdefault("gate:CORE", {"q": "1749", "cost": "13.66"})
+            for key in list(arb.get("left") or {}):
+                try:
+                    await left_step(key)
+                except Exception as e:
+                    print(f"[arb] остатки {key}: {type(e).__name__} {_err(e)[:150]}", flush=True)
+        await asyncio.sleep(LEFT_EVERY)
 
 
 UNSETTLED_CHECK_SEC = 300       # сделки без найденных продаж: как часто перепроверять историю Gate
@@ -13647,6 +13757,14 @@ async def halt_all():
     frozen = [f"• <b>{c}</b> — {deal_stage(d)}" for c, d in sorted(deals.items())]
     frozen += [f"• <b>{r.get('sell_coin') or r['coin']}</b> — не вывелась, продавал на HTX" for r in rescues]
     arb["halt"], arb["enabled"] = time.time(), False
+    for key, x in (arb.get("left") or {}).items():
+        if x.get("oid"):
+            with in_venue(key.split(":")[0]):
+                try:
+                    x["halt"] = 1
+                    await asyncio.wait_for(gate_cancel(gsym(key.split(":", 1)[1]), x["oid"]), 8)
+                except Exception as e:
+                    print(f"[arb] {key}: ордер на остатки не снял: {_err(e)[:100]}", flush=True)
     for t in arb.pop("tails", []):  # лимитки на остатки закрытых сделок
         if time.time() - t["t"] < 30 * 86400:
             with in_venue(t["v"]):
@@ -14625,7 +14743,7 @@ async def start():
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
-             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(bx_sweep_loop()), asyncio.create_task(hold_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
+             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(bx_sweep_loop()), asyncio.create_task(left_loop()), asyncio.create_task(hold_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
              asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
              asyncio.create_task(carry_sell_loop()), asyncio.create_task(card_loop()), asyncio.create_task(stats_loop()),
