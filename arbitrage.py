@@ -5834,12 +5834,14 @@ async def _amb_plan(coin, cfg, b):
                                            info["min_value"], need_q, D(carry["qty"]) if carry else D(0),
                                            fee=wd_fee, carry_cost=D(carry["cost"]) if carry else D(0),
                                            bank=await _bank(), accum=not cfg.get("probe") and not spike_need(coin, cfg),
-                                           share=wd_share(cfg.get("net")))
+                                           share=wd_share(cfg.get("net")), sell_min=D((res or {}).get("sell_min") or 0))
         if tradable:
             return None
     qty = clamp_qty(info, round_down(usd / price, step), price)  # больше лимита HTX на ордер не поставить
     if qty <= 0 or qty < info["min_qty"] or qty * price < info["min_value"]:
         return None
+    if res and (qty - wd_fee) * gate_bid < D(res.get("sell_min") or 0) * SELL_MIN_X:
+        return None  # купленное биржа продажи не примет: меньше её минимального ордера
     return {"kind": "live" if live else "small", "pct": pct, "price": price, "qty": qty, "usd": qty * price,
             "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
             "info": info, "fee_known": wd_fee is not None}
@@ -6433,7 +6435,7 @@ async def mexc_cross_check(coin, gate_bid, htx_ask, pct):
 
 
 def _sellers_tradable(asks, ref_bid, base_pct, gbids, cap, min_value, need_qty, have_q=D(0),
-                      fee=None, carry_cost=D(0), bank=D(10) ** 9, accum=True, share=D(15)):
+                      fee=None, carry_cost=D(0), bank=D(10) ** 9, accum=True, share=D(15), sell_min=D(0)):
     """Хватает ли продавцов HTX на настоящую покупку — РОВНО по правилам покупки в сделке (buy_step):
     цена с процентом монеты И запасом на комиссии (fee_reserve_pct: малое копим), не больше денег; не меньше
     минимальной суммы ордера HTX; до минимума вывода можно докопить (accum). fee — все комиссии. Общая проверка для
@@ -6454,6 +6456,8 @@ def _sellers_tradable(asks, ref_bid, base_pct, gbids, cap, min_value, need_qty, 
     else:
         qty, cost = D(0), D(0)
     enough = have_q + qty * D("0.997") >= need_qty or need_qty * gbids[0][0] <= limit  # до минимума вывода докопим
+    if (have_q + qty * D("0.997") - D(fee or 0)) * gbids[0][0] < D(sell_min) * SELL_MIN_X:
+        enough = False  # столько биржа продажи потом продать не даст
     return (cost > 0 and cost >= min_value and enough), qty, cost
 
 
@@ -6548,11 +6552,11 @@ async def _sellers_enough(coin, cfg, opp, res):
                                       fee=full_fee(res.get("htx_fee"), res.get("gas_usd"), opp["gate_bid"]),
                                       carry_cost=D(carry["cost"]) if carry else D(0),
                                       bank=bank, accum=not cfg.get("probe") and not spike_need(coin, cfg),
-                                      share=wd_share(cfg.get("net")))
+                                      share=wd_share(cfg.get("net")), sell_min=D(res.get("sell_min") or 0))
     if ok:
         return True
     why_not[coin] = (time.time(), f"продавцов по цене с твоим % после всех комиссий мало: {fmt(qty)} шт. на "
-                                  f"{fmt(cost)}$ (ордер HTX — от {fmt(min_value)}$, вывод — от {fmt(need)} шт.) — "
+                                  f"{fmt(cost)}$ (ордер HTX — от {fmt(min_value)}$, вывод — от {fmt(need)} шт., продажа — от {fmt(D(res.get('sell_min') or 0))}$) — "
                                   f"не начинаю")
     return False
 
@@ -7320,6 +7324,9 @@ async def buy_step(d):
             # Продавцов по цене, дающей твой % после всех комиссий, нет — не покупаем, ждём.
             await _idle(d, "продавцов по цене, выгодной с учётом комиссии вывода, нет")
             return
+        if _buy_too_small(d, qty, gbids[0][0]):
+            await _idle(d, f"у продавцов меньше, чем потом примет биржа продажи (ордер от {fmt(D(d['sell_min']))}$)")
+            return
         price = min(cap, round_up(last, tick)) if (last is not None and arb.get("book_depth", True)) else cap
         qty = clamp_qty(info, round_down(qty, info["step"]), price)  # лимит HTX на ордер; остальное — следующим
         if _stopping["on"]:
@@ -7490,6 +7497,13 @@ def _too_small_to_sell(d, bid):
     на Gate, где минимум 3$). Такую копим на HTX. Покупки на самой BingX не касается: там копить негде."""
     low = D(d.get("sell_min") or 0) * SELL_MIN_X
     return not is_bx(d) and low > 0 and (_dd(d, "unw_qty") - D(d.get("wd_fee") or 0)) * D(str(bid)) < low
+
+
+def _buy_too_small(d, qty, bid):
+    """Покупать qty нет смысла: вместе с уже купленным (не выведенным) не наберётся на минимальный ордер биржи продажи.
+    Для BingX тоже: там копить негде, мелочь сразу уехала бы и застряла."""
+    low = D(d.get("sell_min") or 0) * SELL_MIN_X
+    return low > 0 and (_dd(d, "unw_qty") + qty * D("0.997") - D(d.get("wd_fee") or 0)) * D(str(bid)) < low
 
 
 def _worth_withdrawing(d, gate_bid, final=False):
@@ -9266,6 +9280,9 @@ async def bx_buy_step(d):
     if qty <= 0 or cost <= 0 or _dd(d, "unw_qty") + qty * D("0.997") < wd_min:
         await _idle(d, "продавцов на BingX по цене, выгодной с учётом комиссии вывода, нет")
         return
+    if _buy_too_small(d, qty, gbids[0][0]):
+        await _idle(d, f"у продавцов меньше, чем потом примет биржа продажи (ордер от {fmt(D(d['sell_min']))}$)")
+        return
     price = min(cap, round_up(last, tick)) if last is not None else cap
     qty = round_down(qty, info["step"])
     if info["max_value"] and qty * price > info["max_value"]:
@@ -9591,7 +9608,7 @@ async def _bx_start(coin, pct, secs, auto, venue):
         info = await bx_symbol(coin)
         if not info["buy_ok"]:
             return False, f"{coin}: BingX не даёт покупать эту пару через API"
-        await gate_symbol(gsym(coin))
+        sell_info = await gate_symbol(gsym(coin))
         address, memo = await bx_gate_address(coin, route)
         usdt, _ = await bx_balance("USDT")
         await gate_free(coin)
@@ -9613,7 +9630,8 @@ async def _bx_start(coin, pct, secs, auto, venue):
         return False, f"⚡ <b>{coin}</b>: сначала вывожу с HTX то, что уже куплено. Нажми ещё раз через минуту."
     cfg = {"pct": float(pct), "net": None, "probe": 0, "bx_auto": bool(auto), "spike_ok": not auto}
     d = new_deal(coin, cfg, {"token": None})
-    d.update(venue=venue, buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0)
+    d.update(venue=venue, buy_ex="bingx", bx=route, wd_fee=route["fee"], wd_min=route["min"], decimals=0,
+             sell_min=str(sell_info.get("min_value") or 0))
     if secs:
         d["buy_pct"], d["buy_until"] = float(pct), time.time() + secs
     deals[coin] = d
@@ -10105,49 +10123,8 @@ async def left_step(key):
                      f"Поставил на продажу по {fmt(price)}" + (f", сейчас покупают по {fmt(bids[0][0])}" if bids and bids[0][0] < price else "") + ".")
 
 
-async def gate_min_probe():
-    """Один раз, только чтение: когда и какие мелкие ордера Gate исполнял (в том числе с телефона) и какой курс даёт «Конвертация»
-    на мелочь (запрос цены без обмена). Итог — в журнал."""
-    try:
-        now, small = int(time.time()), []
-        for k in range(4):  # Gate отдаёт сделки кусками не длиннее 30 дней
-            for page in range(1, 6):
-                rows = await gate_req("GET", "/spot/my_trades", {"from": now - 30 * 86400 * (k + 1) + 60, "to": now - 30 * 86400 * k,
-                                                                 "limit": 1000, "page": page}) or []
-                small += rows
-                if len(rows) < 1000:
-                    break
-        orders = {}
-        for t in small:
-            o = orders.setdefault((t["currency_pair"], t["order_id"]), [int(t["create_time"]), t["side"], D(0), str(t.get("text"))[:10], t.get("role")])
-            o[2] += D(t["amount"]) * D(t["price"])
-        tiny = sorted((v[0], k[0], v[1], v[2], v[3], v[4]) for k, v in orders.items() if v[2] < 3)
-        print(f"[min2] сделок {len(small)}, ордеров {len(orders)}, исполнено меньше чем на 3$: {len(tiny)}", flush=True)
-        for t, sym, side, usd, text, role in tiny[-25:]:
-            print(f"[min2] {time.strftime('%d.%m %H:%M', time.gmtime(t))} {sym} {side} {usd:.3f}$ {text} {role}", flush=True)
-    except Exception as e:
-        print(f"[min2] сделки: {_err(e)[:150]}", flush=True)
-    try:
-        for t, c, side, q, usd in sorted(await gate_flash_orders(int(time.time()) - 60 * 86400))[-10:]:
-            print(f"[min2] конвертация {time.strftime('%d.%m %H:%M', time.gmtime(t))} {c} {side} {fmt(q)} = {fmt(usd)}$", flush=True)
-    except Exception as e:
-        print(f"[min2] конвертации: {_err(e)[:150]}", flush=True)
-    for coin in ("MON", "EGLD", "SCR", "CORE"):
-        try:
-            free = await gate_free(coin)
-            bid = (await gate_depth(gsym(coin)))[0][0][0]
-            r = await gate_req("POST", "/flash_swap/orders/preview", body={"sell_currency": coin, "sell_amount": str(free), "buy_currency": "USDT"})
-            print(f"[min2] {coin}: свободно {fmt(free)} ≈ {free * bid:.3f}$ по рынку, конвертация → {r}", flush=True)
-        except Exception as e:
-            print(f"[min2] {coin}: {_err(e)[:150]}", flush=True)
-
-
 async def left_loop():
     await asyncio.sleep(30)
-    if store["loaded"] and not arb.get("min_probe2"):
-        arb["min_probe2"] = 1; arb.pop("min_probe", None)
-        await save()
-        await gate_min_probe()
     while True:
         if store["loaded"]:
             if arb.get("left_seed", 0) < 2:  # восемь партий CORE, застрявших на Gate 27–28.12, — до этого учёта
