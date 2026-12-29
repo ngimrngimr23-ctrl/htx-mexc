@@ -9190,8 +9190,9 @@ async def bx_wait_final(coin, oid, timeout=15):
         await asyncio.sleep(1)
 
 
-async def bx_withdraw(coin, network, address, memo, amount):
-    p = {"coin": coin.upper(), "network": network, "address": address, "amount": dstr(amount), "walletType": 15}
+async def bx_withdraw(coin, network, address, memo, amount, wallet=15):
+    """wallet — с какого счёта BingX: 15 — спот, 1 — Fund."""
+    p = {"coin": coin.upper(), "network": network, "address": address, "amount": dstr(amount), "walletType": wallet}
     if memo:
         p["addressTag"] = memo
     r = await bx_req("/openApi/wallets/v1/capital/withdraw/apply", p, "POST") or {}
@@ -14507,6 +14508,9 @@ async def bx_aptos_way():
             "step": step_of(min(int(prec), 6)) if str(prec or "").isdigit() else D("0.01"), "to": keys[2]}
 
 
+BX_DEPOSIT_WAIT = "100437"  # BingX не выводит ничего, пока не подтвердится последний депозит
+
+
 async def bx_sweep_step():
     """USDT с BingX → Aptos-кошелёк промежуточного: всё, когда накопилось от bx_sweep_min. Дальше — кошелёк бота и HTX."""
     if not exchanges.BINGX["key"] or not arb.get("bx_sweep", True) or not arb["enabled"] or arb["dry_run"] or not store["loaded"] or halted():
@@ -14553,32 +14557,38 @@ async def bx_sweep_step():
     if ch["fee"] > (spot + fund) * D("0.02"):
         _bx_say(f"комиссия вывода {fmt(ch['fee'])} USDT слишком большая — коплю")
         return
-    if fund >= 1:  # выводим со спота
-        await bx_req("/openApi/api/asset/v1/transfer", {"fromAccount": "fund", "toAccount": "spot", "asset": "USDT", "amount": dstr(fund)}, "POST")
-        await asyncio.sleep(2)
-        spot, _ = await bx_balance("USDT")
+    # Деньги могут лежать и на споте, и на Fund (туда BingX уносит их, когда отклоняет вывод). Выводим с того счёта, где их больше:
+    # переводить между счетами не надо — на это у ключа нужно отдельное право. Остальное уйдёт в следующий раз.
+    have, wallet = (fund, 1) if fund > spot else (spot, 15)
     if _stopping["on"] or halted():
         return
     wid, err, amount = None, None, D(0)
     with sending("вывод USDT с BingX"):
-        for x, inside in ((spot, True), (spot - ch["fee"], False)):  # комиссия из суммы, а не принял — сверху
+        for x in (have, have - ch["fee"]):  # комиссия из суммы, а не принял — сверху
             amount = round_down(x, ch["step"])
             if amount < max(ch["min"], D(1)):
                 continue
             arb["bx_sweep_try"] = {"t": time.time(), "amount": str(amount)}  # до запроса: ответ мог потеряться, а вывод — уйти
             await save()
             try:
-                wid = await bx_withdraw("USDT", ch["net"], ch["to"], None, amount)
+                wid = await bx_withdraw("USDT", ch["net"], ch["to"], None, amount, wallet)
                 break
             except ExchangeError as e:
                 if _is_net_error(e):
                     raise
                 arb.pop("bx_sweep_try")
                 err = e
+                if BX_DEPOSIT_WAIT in str(e):
+                    break  # на BingX ещё не подтверждён чей-то депозит — вторая попытка не поможет
                 await asyncio.sleep(1)
         if wid is None:
-            arb["bx_sweep_hold"] = time.time() + 600
+            wait = err is not None and BX_DEPOSIT_WAIT in str(err)
+            arb["bx_sweep_hold"] = time.time() + (180 if wait else 600)
             await save()
+            if wait:  # обычное дело, проходит само: в чат не пишем
+                _bx_say("жду: BingX подтверждает последний депозит, потом выведу")
+                print(f"[arb] вывод с BingX: {_err(err)[:150]} — повторю", flush=True)
+                return
             raise err or ExchangeError("сумма меньше минимума вывода BingX")
         arb.pop("bx_sweep_try")
         arb["bx_sweep_wd"] = {"id": wid, "amount": str(amount), "t": time.time()}
