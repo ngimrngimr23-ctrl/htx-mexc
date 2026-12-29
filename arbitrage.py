@@ -7037,7 +7037,7 @@ async def run_deal(d):
             await asyncio.sleep(60)
             continue
         except Exception as e:
-            print(f"[arb] сделка {d['coin']}: {traceback.format_exc()}", flush=True)
+            print(f"[arb] сделка {d['coin']}: {_err(e)[:150] if _bx_banned(e) else traceback.format_exc()}", flush=True)
             if is_auth_error(e):
                 await notify_auth_error(e)
             elif _is_net_error(e) and time.time() - d.setdefault("_net_err_since", time.time()) < CHK_FAIL_SEC:
@@ -8859,11 +8859,75 @@ def buy_ex_title(d):
     return "BingX" if is_bx(d) else "HTX"
 
 
-async def bx_req(path, params=None, method="GET"):
+# BingX за пачку запросов в одну секунду закрывает аккаунт на 5 минут (100410) — ни продать, ни проверить монеты. Поэтому:
+# одинаковые запросы идут по очереди с паузой, одновременные вопросы о балансе — одним запросом, баланс Fund помним 10 с.
+_BX_BAL = ("/openApi/spot/v1/account/balance", "/openApi/fund/v1/account/balance")
+BX_GAP = {_BX_BAL[0]: 0.6, _BX_BAL[1]: 1.0}   # остальные — BX_GAP_REST
+BX_GAP_REST = 0.2
+BX_FUND_CACHE = 10
+_bx_next, _bx_live, _bx_fund_hit = {}, {}, {}   # путь → когда можно; запрос → идущая задача; запрос → (когда, ответ)
+_bx_ban = {}   # путь → до какого времени BingX его закрыл
+
+
+def _bx_banned(e):
+    """Сколько ещё секунд BingX не принимает запросы (0 — ошибка не об этом)."""
+    m = re.search(r"BingX 100410.*after (\d{13})", str(e))
+    return max(int(m.group(1)) / 1000 - time.time(), 0) if m else 0
+
+
+async def _bx_send(path, params, method):
+    now = time.time()
+    at = max(now, _bx_next.get(path, 0))
+    _bx_next[path] = at + BX_GAP.get(path, BX_GAP_REST)
+    if at > now:
+        await asyncio.sleep(at - now)
+    until = _bx_ban.get(path, 0)
+    if time.time() < until:  # пока закрыто, зря не спрашиваем
+        raise ExchangeError(f"BingX 100410: Account rate limit exceeded. Please retry after {int(until * 1000)} (in {int(until - time.time())}s).")
     try:
         return await exchanges.bingx_signed(http(), path, params, method)
     except exchanges.BingxError as e:
+        ban = _bx_banned(e)
+        if 0 < ban < 900 and "Account rate limit" in str(e):
+            _bx_ban[path] = time.time() + ban
+            print(f"[arb] BingX закрыл запросы на {int(ban)} с (слишком часто): {path}", flush=True)
         raise ExchangeError(str(e)) from None
+
+
+async def bx_req(path, params=None, method="GET"):
+    if method != "GET":  # ордер, перевод, вывод меняют баланс: прежние ответы о нём больше не годятся
+        _bx_live.clear()
+        _bx_fund_hit.clear()
+        try:
+            return await _bx_send(path, params, method)
+        finally:
+            _bx_live.clear()
+            _bx_fund_hit.clear()
+    if path not in _BX_BAL:
+        return await _bx_send(path, params, method)
+    key = (path, json.dumps(params or {}, sort_keys=True))
+    hit = _bx_fund_hit.get(key)
+    if hit and time.time() - hit[0] < BX_FUND_CACHE:
+        return hit[1]
+    task = _bx_live.get(key)
+    if task is None or task.done():
+        task = _bx_live[key] = asyncio.ensure_future(_bx_send(path, params, method))
+    got = await asyncio.shield(task)
+    if path == _BX_BAL[1] and _bx_live.get(key) is task:
+        _bx_fund_hit[key] = (time.time(), got)
+    return got
+
+
+async def bx_patient(call):
+    """Для отчёта: BingX закрыл запросы на несколько минут — дождаться и спросить ещё раз, а не считать без BingX."""
+    try:
+        return await call()
+    except ExchangeError as e:
+        ban = _bx_banned(e)
+        if not 0 < ban < 330:
+            raise
+    await asyncio.sleep(ban + 2)
+    return await call()
 
 
 async def bx_balance(asset):
@@ -11535,9 +11599,10 @@ def _qty(x):
     return f"{x:,.4f}".rstrip("0").rstrip(".").replace(",", " ")
 
 
-async def usdt_capital():
+async def usdt_capital(patient=False):
     """USDT, доступный боту сейчас: HTX + Gate + кошельки бота (BNB, Arbitrum, Avalanche, Aptos) +
-    промежуточный кошелёк цепочки. Возвращает (сумма, [(где, сколько)], [что не посчиталось])."""
+    промежуточный кошелёк цепочки. Возвращает (сумма, [(где, сколько)], [что не посчиталось]).
+    patient — для отчёта в фоне: если BingX закрыл запросы, дождаться."""
     parts, errs = [], []
 
     async def one(name, coro):
@@ -11574,7 +11639,7 @@ async def usdt_capital():
         async def bx_usdt():
             (free, locked), fund = await asyncio.gather(bx_balance("USDT"), bxs_fund("USDT"))
             return free + locked + fund
-        jobs.append(one("BingX", bx_usdt()))
+        jobs.append(one("BingX", bx_patient(bx_usdt) if patient else bx_usdt()))
     if exchanges.BYBIT["key"]:
         async def by_usdt():
             return sum(await by_accounts("USDT"))
@@ -11853,8 +11918,8 @@ async def build_stats(say=None):
         safe("HTX балансы", htx_all_balances()), safe("Gate балансы", gate_all_balances()),
         safe("HTX сделки за 48 ч", htx_recent_assets()),
         quiet(gate_flash_orders(since_all)),  # «Конвертация» Gate: нет прав у ключа — просто без неё
-        safe("BingX депозиты/выводы", bxs_transfers(since_all, now)) if with_bx else asyncio.sleep(0, None),
-        safe("BingX балансы", bx_all_balances()) if with_bx else asyncio.sleep(0, None))
+        safe("BingX депозиты/выводы", bx_patient(lambda: bxs_transfers(since_all, now))) if with_bx else asyncio.sleep(0, None),
+        safe("BingX балансы", bx_patient(bx_all_balances)) if with_bx else asyncio.sleep(0, None))
     def norm(a):  # PROPY → PRO, MONAD → MON; MAGIC-ARB, ZIL-ZILEVM, USDT-BSC — та же монета в другой сети
         a = str(a).upper().split("-")[0]
         return htx2asset.get(a, a)
@@ -11981,7 +12046,7 @@ async def build_stats(say=None):
     where_all = "HTX, Gate и BingX" if with_bx else "HTX и Gate"
     blocks = []
     (usdt, cap_parts, cap_err), (coins_usd, coin_places, coin_items, coin_err) = await asyncio.gather(
-        usdt_capital(), coins_capital(hb, gb, bxb))
+        usdt_capital(patient=True), coins_capital(hb, gb, bxb))
     capital = usdt + coins_usd
     shown = [x for x in coin_items if x[2] >= 1][:12]
     rest = coins_usd - sum((x[2] for x in shown), D(0))
@@ -14776,7 +14841,7 @@ async def capital_log_loop():
                 row["gate_err"] = _err(e)[:80]
             if time.time() - last_full >= CAP_FULL_EVERY:
                 last_full = time.time()
-                total, parts, errs = await usdt_capital()
+                total, parts, errs = await usdt_capital(patient=True)
                 row.update(total=float(total), parts={k: float(v) for k, v in parts}, errs=errs or None)
             datalog.log.add("cap", row)
         except Exception as e:
