@@ -3172,6 +3172,86 @@ async def telos_balance():
 _telos_lock = asyncio.Lock()
 
 
+# 29.12 в 22:57 бот купил TLOS, а запись о покупке не сохранилась (Upstash закрылся) и сервер перезагрузился: монеты пришли на
+# аккаунт Telos, сделки по ним нет. Забираем этот один приход: мост → BingX → «остатки», их продаёт left_step. Дальше выключено.
+LOST_FROM, LOST_TO, LOST_COST = "2026-12-29T22:57:00", "2026-12-29T23:00:00", D("10.9403")
+
+
+async def telos_lost_step():
+    """True — закончено (или нечего забирать). Состояние в arb["telos"]["lost"]: перезапуск продолжит с того же места."""
+    st = arb.get("telos") or {}
+    x = st.get("lost") or {}
+    if x.get("st") == "done" or not st.get("acct"):
+        return True
+    if not x:
+        if "TLOS" in deals or "TLOS" in _fix_busy or st.get("leg") or halted() or arb["dry_run"] or _stopping["on"] or "TLOS" not in arb["coins"]:
+            return False
+        _fix_busy.add("TLOS")  # пока монеты едут, новую сделку TLOS не начинаем: приняла бы их за свои
+        try:
+            r = await telos_req(f"/v2/history/get_actions?account={st['acct']}&filter=eosio.token:transfer&after={LOST_FROM}.000Z&before={LOST_TO}.000Z&limit=20&sort=asc")
+            got = {a["trx_id"]: a["act"]["data"] for a in r.get("actions") or [] if a["act"]["data"].get("to") == st["acct"]
+                   and str(a["act"]["data"].get("from")).startswith("htx") and a["trx_id"] not in (st.get("used") or [])}
+            bal = D(str((await telos_req("/v1/chain/get_account", {"account_name": st["acct"]})).get("core_liquid_balance") or "0 TLOS").split()[0])
+            q = D(str(next((v.get("quantity") or v.get("amount") or 0 for v in got.values()))).split()[0]) if len(got) == 1 else D(0)
+            if q <= 0 or bal < q:
+                print(f"[arb] TLOS без сделки: приходов {len(got)}, на аккаунте {fmt(bal)} — забирать нечего", flush=True)
+                st["lost"] = {"st": "done"}
+                await save()
+                _fix_busy.discard("TLOS")
+                return True
+            with in_venue("bingx"):
+                res = await resolve_coin("TLOS", arb["coins"]["TLOS"])
+                to, memo = await gate_deposit_address("TLOS", res["gate_net"])
+                base = await gate_total("TLOS")
+            if memo or not re.fullmatch(r"0x[0-9a-fA-F]{40}", str(to)):
+                raise ExchangeError("BingX дал неожиданный адрес TLOS")
+            if "TLOS" in deals or st.get("leg") or halted() or _stopping["on"]:
+                raise ExchangeError("пока проверял, стало занято — повторю")
+            x = st["lost"] = {"st": "send", "q": str(q), "base": str(base), "t": time.time()}
+            st["leg"] = {"q": int(q * 10000), "ids": list(got), "to": to, "st": 1, "t": time.time()}
+            await save()
+        except BaseException:
+            _fix_busy.discard("TLOS")
+            raise
+    _fix_busy.add("TLOS")
+    if x["st"] == "send":
+        if halted() or _stopping["on"]:
+            return False
+        if st.get("leg"):
+            with sending("застрявшие TLOS"):
+                tx, _ = await telos_send_all(st["leg"]["to"])
+            print(f"[arb] TLOS без сделки: {x['q']} шт. отправлены на BingX, tx {tx}", flush=True)
+        x.update(st="wait", t=time.time())
+        await save()
+    with in_venue("bingx"):
+        came = await gate_total("TLOS") - D(x["base"])
+    q = D(x["q"])
+    if came < q * D("0.9"):
+        if time.time() - x["t"] > 3600 and not x.get("warned"):
+            x["warned"] = True
+            await save()
+            await notify(f"⏳ <b>TLOS</b>: застрявшие {fmt(q)} шт. отправил на BingX, но час прошёл, а он их не зачислил. Жду дальше, новых сделок TLOS пока не начинаю.")
+        return False
+    q = min(q, came)
+    left = arb.setdefault("left", {}).setdefault("bingx:TLOS", {"q": "0", "cost": "0"})
+    left["q"], left["cost"] = str(D(left["q"]) + q), str(D(left["cost"]) + LOST_COST)
+    x["st"] = "done"
+    await save()
+    _fix_busy.discard("TLOS")
+    await notify(f"✅ <b>TLOS</b>: застрявшие {fmt(q)} шт. дошли до BingX, ставлю на продажу.")
+    return True
+
+
+async def telos_lost_loop():
+    while True:
+        await asyncio.sleep(20)
+        try:
+            if store["loaded"] and await telos_lost_step():
+                return
+        except Exception as e:
+            print(f"[arb] TLOS без сделки: {type(e).__name__} {_err(e)[:200]}", flush=True)
+
+
 async def telos_send_all(to):
     """Наши TLOS с аккаунта → мост → промежуточный кошелёк → to (0x…). (хэш в Telos EVM, отправлено в 0.0001 TLOS)."""
     st = arb.setdefault("telos", {})
@@ -5726,7 +5806,7 @@ def _in_rescue(coin, cfg):
     """Монету сейчас аварийно продаём на HTX (или «Исправил» забирает её остаток на вывод) — покупать её нельзя: выкупим
     свои же монеты, а новая сделка перехватит остаток."""
     hc = hcoin(coin, cfg)
-    return coin in _fix_busy or any(r.get("coin") == hc for r in rescues)
+    return coin in _fix_busy or (coin == "TLOS" and ((arb.get("telos") or {}).get("lost") or {}).get("st") in ("send", "wait")) or any(r.get("coin") == hc for r in rescues)
 
 
 def _forced(cfg):
@@ -11599,10 +11679,11 @@ def _qty(x):
     return f"{x:,.4f}".rstrip("0").rstrip(".").replace(",", " ")
 
 
-async def usdt_capital(patient=False):
+async def usdt_capital(patient=False, htx_bal=None):
     """USDT, доступный боту сейчас: HTX + Gate + кошельки бота (BNB, Arbitrum, Avalanche, Aptos) +
     промежуточный кошелёк цепочки. Возвращает (сумма, [(где, сколько)], [что не посчиталось]).
-    patient — для отчёта в фоне: если BingX закрыл запросы, дождаться."""
+    patient — для отчёта в фоне: если BingX закрыл запросы, дождаться.
+    htx_bal — уже прочитанные балансы HTX: USDT и монеты должны быть из одного ответа, иначе покупка между ними теряется."""
     parts, errs = [], []
 
     async def one(name, coro):
@@ -11612,6 +11693,8 @@ async def usdt_capital(patient=False):
             errs.append(f"{name}: {_err(e)[:60]}")
 
     async def htx_usdt():
+        if htx_bal is not None:
+            return htx_bal.get("USDT", D(0))
         free, frozen = await htx_balance("usdt")
         return free + frozen
 
@@ -11673,25 +11756,26 @@ async def bid_prices():
     return hx, gt, errs
 
 
-async def deals_in_transit(gate_bal):
-    """Монеты идущих сделок, которые ушли с HTX, но ещё не зачислены на Gate (едут на кошелёк бота,
-    лежат на нём или едут на Gate): {монета: кол-во}. gate_bal — {монета Gate: свободно + в ордерах}."""
+async def deals_in_transit(gate_bal, htx_bal=None, bx_bal=None):
+    """Монеты идущих сделок, которые ушли с биржи покупки, но ещё не зачислены на биржу продажи: {монета: кол-во}.
+    Балансы — {монета: свободно + в ордерах}. Партию считаем с момента вывода, а не после его проверки: с HTX монеты уходят
+    раньше, и до проверки их не было видно нигде."""
     out = {}
     for coin, d in list(deals.items()):
         if d.get("manual_sold") or (d.get("sell_manual") and d.get("manual_seen")):
-            continue  # продаёшь сам и монеты уже дошли до Gate — дальше они на Gate (или уже не наши)
-        sent = sum((D(b["amount"]) for b in d.get("batches") or [] if b.get("ok")), D(0))
+            continue  # продаёшь сам и монеты уже дошли до биржи — дальше они на ней (или уже не наши)
+        sent = sum((D(b["amount"]) for b in d.get("batches") or [] if b.get("ok") or not is_bx(d)), D(0))
         if sent <= 0:
             continue
         arrived = _dd(d, "sold_qty")
-        if d.get("gate_baseline") is not None:
-            arrived += max(D(0), D(gate_bal.get(coin.upper(), 0)) - D(d["gate_baseline"]))
+        there = {"gate": gate_bal, "bingx": bx_bal}.get(d.get("venue") or "gate")
+        if d.get("gate_baseline") is not None and there:
+            arrived += max(D(0), D(there.get(coin.upper(), 0)) - D(d["gate_baseline"]))
         left = sent - arrived
         if left > 0 and not is_bx(d):
-            try:  # вывод ещё обрабатывается на HTX — эти монеты пока в «заморожено» HTX, уже посчитаны там
-                left -= (await htx_balance(hcoin(coin, d["cfg"])))[1]
-            except Exception:
-                pass
+            # Вывод ещё обрабатывается — монеты партии пока на HTX и посчитаны там (кроме купленных после неё и отложенных).
+            here = D((htx_bal or {}).get(hcoin(coin, d["cfg"]).upper(), 0))
+            left -= max(D(0), here - _dd(d, "unw_qty") - D((arb.get("carry", {}).get(coin) or {}).get("qty") or 0))
         if left > 0:
             out[coin.upper()] = out.get(coin.upper(), D(0)) + left
     return out
@@ -11718,8 +11802,8 @@ async def coins_capital(htx_bal, gate_bal, bx_bal=None):
         if c != "USDT":
             add(c, q, gt.get(c) or hx.get(c), "BingX")
     try:
-        for c, q in (await deals_in_transit({str(k).upper(): v for k, v in (gate_bal or {}).items()})).items():
-            add(c, q, gt.get(c) or hx.get(c), "в пути на Gate")
+        for c, q in (await deals_in_transit({str(k).upper(): v for k, v in (gate_bal or {}).items()}, htx_bal, bx_bal)).items():
+            add(c, q, gt.get(c) or hx.get(c), "в пути")
     except Exception as e:
         errs.append(f"монеты в пути: {_err(e)[:60]}")
     if htx_bal is None:
@@ -12045,8 +12129,12 @@ async def build_stats(say=None):
 
     where_all = "HTX, Gate и BingX" if with_bx else "HTX и Gate"
     blocks = []
+    # Балансы читаем заново: история собиралась минуты, за это время бот покупал и продавал.
+    hb2, gb2, bxb2 = await asyncio.gather(safe("Балансы HTX", htx_all_balances()), quiet(gate_all_balances()),
+                                          quiet(bx_patient(bx_all_balances)) if with_bx else asyncio.sleep(0, None))
+    hb, gb, bxb = hb2 if hb2 is not None else hb, gb2 if gb2 is not None else gb, bxb2 if bxb2 is not None else bxb
     (usdt, cap_parts, cap_err), (coins_usd, coin_places, coin_items, coin_err) = await asyncio.gather(
-        usdt_capital(patient=True), coins_capital(hb, gb, bxb))
+        usdt_capital(patient=True, htx_bal=hb2), coins_capital(hb, gb, bxb))
     capital = usdt + coins_usd
     shown = [x for x in coin_items if x[2] >= 1][:12]
     rest = coins_usd - sum((x[2] for x in shown), D(0))
@@ -12070,7 +12158,7 @@ async def build_stats(say=None):
         held.setdefault(c, {}).setdefault("BingX", D(0))
         held[c]["BingX"] += q
     for c, q, _, w in coin_items:
-        if w == "в пути на Gate":
+        if w == "в пути":
             held.setdefault(c, {})["в пути"] = q
     if settled:
         blocks.append("🔄 Сверил сделки с историей Gate: <b>" + ", ".join(settled) + "</b> — монеты уже ушли с Gate "
@@ -14882,7 +14970,7 @@ async def start():
     loaded = await load()
     tasks = [asyncio.create_task(spam_loop()), asyncio.create_task(engine_loop()),
              asyncio.create_task(topup_loop()), asyncio.create_task(track_assets_loop()),
-             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(bx_sweep_loop()), asyncio.create_task(left_loop()), asyncio.create_task(hold_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
+             asyncio.create_task(gate_sweep_loop()), asyncio.create_task(relay_aptos_loop()), asyncio.create_task(bx_sweep_loop()), asyncio.create_task(left_loop()), asyncio.create_task(telos_lost_loop()), asyncio.create_task(hold_loop()), asyncio.create_task(by_sweep_loop()), asyncio.create_task(datalog.log.loop()),
              asyncio.create_task(capital_log_loop()), asyncio.create_task(unsettled_loop()),
              asyncio.create_task(server_sub_loop()), asyncio.create_task(carry_remind_loop()),
              asyncio.create_task(carry_sell_loop()), asyncio.create_task(card_loop()), asyncio.create_task(stats_loop()),
