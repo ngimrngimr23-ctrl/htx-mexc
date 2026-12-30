@@ -4944,7 +4944,7 @@ async def load():
     err = next((r for r in raw if isinstance(r, Exception)), None)
     if err is not None:
         store["err"] = str(err)[:200] or type(err).__name__
-        print(f"[arb] Upstash не ответил, состояние не прочитано: {store['err']}", flush=True)
+        print(f"[arb] состояние не прочитано: {store['err']}", flush=True)
         return False
     raw_cfg, raw_deal, raw_resc, raw_key, raw_apt, raw_evm, raw_bx, raw_relay, raw_by, raw_iost = raw
     try:
@@ -5586,7 +5586,7 @@ async def engine_loop():
         try:
             if not store["loaded"]:
                 for c in arb["coins"]:
-                    why_not[c] = (time.time(), "Upstash не отвечает — сделки не начинаю, пока не прочитаю состояние")
+                    why_not[c] = (time.time(), "данные ещё не прочитаны — сделки не начинаю, пока не прочитаю состояние")
             elif arb["enabled"] and arb["coins"]:
                 if auto_cleanup():
                     await save()
@@ -7972,7 +7972,7 @@ async def cb_carry_withdraw(callback: types.CallbackQuery):
         return
     coin = callback.data.split(":", 1)[1]
     cfg = arb["coins"].get(coin)
-    why = ("Upstash не отвечает — попробуй позже" if not store["loaded"] else
+    why = ("данные ещё не прочитаны — попробуй позже" if not store["loaded"] else
            HALT_WHY if halted() else
            "включён тестовый режим (/arb on)" if arb["dry_run"] else
            "по монете уже идёт сделка — она заберёт накопленное" if coin in deals else
@@ -9675,7 +9675,7 @@ async def _bx_start(coin, pct, secs, auto, venue):
     if not arb["enabled"]:
         return False, f"⚡ {coin}: автоарбитраж выключен — /arb on"
     if not store["loaded"]:
-        return False, f"⚡ {coin}: Upstash не отвечает — сделку не начинаю, пока не прочитаю состояние"
+        return False, f"⚡ {coin}: данные ещё не прочитаны — сделку не начинаю, пока не прочитаю состояние"
     if coin_stopped(coin):
         return False, f"⚡ <b>{coin}</b>: {STOP_WHY} — вернуть: /arb_resume {coin}"
     if coin_paused(coin) or any(r.get("sell_coin") == coin or r.get("coin") == coin for r in rescues):
@@ -11200,7 +11200,7 @@ async def _hist_cache_save():
         await ctx.redis("SET", "arb:hist", raw)
     except Exception as e:
         # Раньше ошибка глоталась молча — и история каждый раз качалась заново, как в первый раз.
-        print(f"[arb] история сделок не сохранилась в Upstash ({len(raw) // 1024} КБ): {_err(e)}", flush=True)
+        print(f"[arb] история сделок не сохранилась ({len(raw) // 1024} КБ): {_err(e)}", flush=True)
 
 
 # ---------- загрузка истории ----------
@@ -13116,7 +13116,7 @@ async def _cmd_bybit_key(message, args):
         try:
             await ctx.redis("SET", "arb:bybit_key", json.dumps({"key": args[0], "secret": args[1]}))
         except Exception:
-            text += "\n⚠️ в Upstash не сохранился — после перезапуска задай снова"
+            text += "\n⚠️ не сохранился — после перезапуска задай снова"
     if not lack:
         arb.setdefault("sell_ex", {}).setdefault("WAVES", "bybit")
         await save()
@@ -13553,14 +13553,14 @@ async def cmd_key(message: types.Message, command: CommandObject):
                                  f"Ключ не сохранил ({gone}). Проверь права (Спот: чтение и торговля, "
                                  f"Кошелёк: чтение) и IP — /arb_key покажет IP бота.", parse_mode="HTML")
             return
-        saved = "сохранён в Upstash"
+        saved = "сохранён"
         if ctx.redis:
             try:
                 await ctx.redis("SET", "arb:gate_key", json.dumps({"key": args[1], "secret": args[2]}))
             except Exception as e:
-                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         else:
-            saved = "⚠️ Upstash не настроен — после перезапуска задай снова"
+            saved = "⚠️ хранилища нет — после перезапуска задай снова"
         await message.answer(f"✅ Ключ Gate <code>{_mask(args[1])}</code> работает: на Gate {fmt(usdt)} USDT. "
                              f"Ключ {saved}; {gone}.", parse_mode="HTML")
         return
@@ -13593,12 +13593,12 @@ async def cmd_key(message: types.Message, command: CommandObject):
             await message.answer(f"❌ Ключ не подошёл: <code>{html.escape(_err(e)[:200])}</code>. Не сохранил{gone}.\n"
                                  f"Нужен приватный ключ EVM-кошелька: 0x + 64 символа.", parse_mode="HTML")
             return
-        saved = "сохранено в Upstash"
+        saved = "сохранено"
         if ctx.redis:
             try:
                 await ctx.redis("SET", "arb:evm_keys", json.dumps(EVM_NET_KEYS))
             except Exception as e:
-                saved = f"⚠️ в Upstash не сохранилось ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранилось ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         await message.answer(
             (f"🗑 Свой ключ для {NET_TITLES[net]} удалён — там снова общий кошелёк " if off else
              f"✅ Кошелёк бота в {NET_TITLES[net]}: ") +
@@ -13622,14 +13622,14 @@ async def cmd_key(message: types.Message, command: CommandObject):
                                  f"Не сохранил ({gone}). Нужен приватный ключ ed25519: 0x + 64 символа "
                                  f"или ed25519-priv-0x…", parse_mode="HTML")
             return
-        saved = "сохранён в Upstash"
+        saved = "сохранён"
         if ctx.redis:
             try:
                 await ctx.redis("SET", "arb:aptos_key", args[1])
             except Exception as e:
-                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         else:
-            saved = "⚠️ Upstash не настроен — после перезапуска задай снова"
+            saved = "⚠️ хранилища нет — после перезапуска задай снова"
         await message.answer(f"✅ Ключ Aptos принят. Кошелёк бота в Aptos: <code>{addr}</code>\n"
                              f"На нём {fmt(D(usdt) / D(10) ** 6)} USDT и {fmt(D(apt) / D(10) ** 8)} APT (на газ). "
                              f"Ключ {saved}; {gone}.", parse_mode="HTML")
@@ -13661,14 +13661,14 @@ async def cmd_key(message: types.Message, command: CommandObject):
             IOST.update(old)
             await message.answer(f"❌ IOST не подключил: {html.escape(_err(e)[:250])}\nНе сохранил ({gone}).", parse_mode="HTML")
             return
-        saved = "сохранён в Upstash"
+        saved = "сохранён"
         if ctx.redis:
             try:
                 await ctx.redis("SET", "arb:iost_key", f"{args[1].lower()} {args[2]}")
             except Exception as e:
-                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         else:
-            saved = "⚠️ Upstash не настроен — после перезапуска задай снова"
+            saved = "⚠️ хранилища нет — после перезапуска задай снова"
         await message.answer(f"✅ Аккаунт IOST <code>{IOST['name']}</code>: ключ подходит и {saved}; {gone}.\n"
                              f"На нём {fmt(D(iost_raw(acc)) / D(10) ** 8)} IOST, газа {float(acc['gas_info']['current_total']):,.0f} "
                              f"(на перевод нужно ~10 000).\n"
@@ -13700,12 +13700,12 @@ async def cmd_key(message: types.Message, command: CommandObject):
         except Exception:
             await message.answer(f"❌ Это не приватный ключ EVM-кошелька ({gone}).")
             return
-        saved = "сохранён в Upstash"
+        saved = "сохранён"
         if ctx.redis:
             try:
                 await ctx.redis("SET", "arb:relay_key", RELAY["key"])
             except Exception as e:
-                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         arb["gate_sweep"] = True
         await save()
         await message.answer(f"✅ Промежуточный кошелёк <code>{RELAY['acct'].address}</code>: ключ {saved}; {gone}.\n\n"
@@ -13738,12 +13738,12 @@ async def cmd_key(message: types.Message, command: CommandObject):
                                  f"Не сохранил ({gone}). Если в ключе белый список IP — добавь IP бота (/arb_key).",
                                  parse_mode="HTML")
             return
-        saved = "сохранён в Upstash"
+        saved = "сохранён"
         if ctx.redis:
             try:
                 await ctx.redis("SET", "arb:bingx_key", json.dumps({"key": args[1], "secret": args[2]}))
             except Exception as e:
-                saved = f"⚠️ в Upstash не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         await message.answer(f"✅ Ключ BingX <code>{_mask(args[1])}</code> работает: вижу сети {len(rows or [])} монет. "
                              f"Ключ {saved}; {gone}. Теперь сигналы с BingX учитывают депозит, вывод и комиссии.\n"
                              + await bx_key_rights(), parse_mode="HTML")
@@ -14151,7 +14151,7 @@ async def _topup_try_done():
 async def topup_step():
     """USDT на HTX меньше порога — переводим недостающее с кошелька бота (BNB / Arbitrum / Avalanche / Aptos)."""
     if not store["loaded"]:
-        _topup_say("Upstash не отвечает — не пополняю, пока не прочитаю, когда был прошлый перевод")
+        _topup_say("данные ещё не прочитаны — не пополняю, пока не прочитаю, когда был прошлый перевод")
         return
     need_level = D(str(arb.get("topup_usd") or 0))
     if need_level <= 0 or not arb["enabled"] or arb["dry_run"]:
@@ -14862,16 +14862,16 @@ async def topup_loop():
 def _store_warning():
     if store["loaded"]:
         return None
-    return (f"⚠️ <b>Upstash не отвечает</b>: <code>{html.escape(store['err'] or '?')}</code>\n"
-            f"Список монет и сделки не прочитаны. Новых сделок не начинаю и ничего не сохраняю, "
-            f"чтобы не затереть данные; пробую прочитать раз в минуту.")
+    return (f"⚠️ <b>Данные бота не прочитаны</b>: <code>{html.escape(store['err'] or '?')}</code>\n"
+            f"Список монет, ключи и сделки неизвестны. Новых сделок не начинаю и ничего не сохраняю, "
+            f"чтобы не затереть данные; пробую прочитать раз в минуту.\nПеренести данные из Upstash файлом: /upload")
 
 
 async def _reload_loop():
     while True:
         await asyncio.sleep(60)
         if await load():
-            await notify(f"✅ Upstash снова отвечает: прочитал состояние автоарбитража "
+            await notify(f"✅ Данные прочитаны "
                          f"(монет: {len(arb['coins'])}, сделок: {len(deals)}) — продолжаю.")
             await _resume()
             return
@@ -15109,7 +15109,7 @@ async def cmd_server(message: types.Message, command: CommandObject):
             try:
                 await ctx.redis("SET", "arb:hostinger_key", args[1])
             except Exception as e:
-                saved = f"⚠️ не сохранился в Upstash ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
+                saved = f"⚠️ не сохранился ({html.escape(_err(e)[:80])}) — после перезапуска задай снова"
         if api:
             arb["server_expiry"] = api.isoformat()
             await save()

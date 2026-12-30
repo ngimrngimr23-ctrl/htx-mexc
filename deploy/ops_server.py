@@ -7,13 +7,19 @@
   GET /ops/chat[?old=1]                 последние сообщения чата с ботом и нажатия (без ключей, chatlog.py)
   GET /ops/chat?days=1                  какие дни есть в архиве чата; ?day=2026-12-26 — сам день
   GET /ops/check                        доступ к API бирж и Telegram с этого сервера
+  /ops/upload/<код>                     страница загрузки файла с данными бота (единственное, что пишет на диск): код
+                                        одноразовый, его выдаёт бот командой /upload, файл попадает только боту
 Заголовок: Authorization: Bearer <токен из /etc/htx-ops/token>.
 """
+import hashlib
 import hmac
 import json
 import os
+import pwd
 import re
+import shutil
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -93,16 +99,98 @@ def status(name="htx"):
     }
 
 
+UP_CODE = "/var/lib/htx-bot/upload.json"
+UP_DIR = "/var/lib/htx-upload"
+UP_MAX = 1_000_000_000
+UP_LOCK = threading.Lock()
+UP_PAGE = """<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Загрузка данных</title><style>body{font:17px/1.5 system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px 16px;background:#fff;color:#111}
+input,button{font:inherit;width:100%;box-sizing:border-box;margin:12px 0;padding:14px;border-radius:12px;border:1px solid #888}
+button{background:#1769e0;color:#fff;border:0}button:disabled{opacity:.5}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}}</style>
+<h2>Данные бота из Upstash</h2><p>Выбери файл, который скачал в Upstash (Backups → Export), и нажми «Загрузить».</p>
+<input type="file" id="f"><button id="b">Загрузить</button><p id="s"></p><script>
+const f=document.getElementById("f"),b=document.getElementById("b"),s=document.getElementById("s");
+b.onclick=()=>{if(!f.files[0]){s.textContent="Сначала выбери файл";return}
+const x=new XMLHttpRequest();b.disabled=true;x.open("POST",location.pathname);
+x.upload.onprogress=e=>{s.textContent="Загружаю: "+Math.round(e.loaded/e.total*100)+"%"};
+x.onload=()=>{let t="";try{t=JSON.parse(x.responseText).text}catch(e){}s.textContent=t||("Ошибка "+x.status);b.disabled=x.status==200};
+x.onerror=()=>{s.textContent="Связь оборвалась, попробуй ещё раз";b.disabled=false};x.send(f.files[0])}</script></html>"""
+
+
+def up_ok(code):
+    """Код из ссылки верный и не просрочен."""
+    try:  # папку может менять пользователь bot: по ссылкам не ходим
+        with os.fdopen(os.open(UP_CODE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            x = json.loads(f.read(1000))
+        return time.time() < float(x["until"]) and hmac.compare_digest(str(x["sha"]).encode(), hashlib.sha256(code.encode()).hexdigest().encode())
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def up_save(stream, size):
+    """Файл — в папку root, сам файл принадлежит боту (внутри ключи: читать может только он)."""
+    who = pwd.getpwnam("bot")
+    os.makedirs(UP_DIR, mode=0o711, exist_ok=True)
+    os.chmod(UP_DIR, 0o711)
+    tmp = os.path.join(UP_DIR, "db.tmp")
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "wb") as f:
+            while size > 0:
+                part = stream.read(min(size, 1 << 20))
+                if not part:
+                    raise OSError("обрыв")
+                f.write(part)
+                size -= len(part)
+            os.fchown(f.fileno(), who.pw_uid, who.pw_gid)
+        os.replace(tmp, os.path.join(UP_DIR, "db.rdb"))
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
 class Handler(BaseHTTPRequestHandler):
+    timeout = 120
+
+    def _upload(self, code):
+        if not up_ok(code):
+            return self._send(404, {"text": "Ссылка устарела или уже использована. Новая — команда /upload в боте."})
+        if self.command == "GET":
+            return self._send(200, UP_PAGE, "text/html")
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = 0
+        if not 0 < size <= UP_MAX or shutil.disk_usage("/").free < size + 3_000_000_000:
+            return self._send(400, {"text": "Файл пустой или слишком большой."})
+        if not UP_LOCK.acquire(blocking=False):
+            return self._send(409, {"text": "Файл уже загружается."})
+        try:
+            up_save(self.rfile, size)
+        except (OSError, KeyError):
+            return self._send(400, {"text": "Файл не догрузился, попробуй ещё раз."})
+        finally:
+            UP_LOCK.release()
+        return self._send(200, {"text": "Готово. Файл у бота, результат он напишет в чат."})
+
+    def do_POST(self):
+        if self.path.startswith("/ops/upload/"):
+            return self._upload(self.path[len("/ops/upload/"):])
+        self.close_connection = True
+        return self._send(404, {"error": "not found"})
+
     def _send(self, code, body, ctype="application/json"):
         data = body.encode() if isinstance(body, str) else json.dumps(body, ensure_ascii=False, indent=1).encode()
         self.send_response(code)
         self.send_header("Content-Type", f"{ctype}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.startswith("/ops/upload/"):
+            return self._upload(self.path[len("/ops/upload/"):])
         auth = self.headers.get("Authorization", "")
         if not hmac.compare_digest(auth.encode(), f"Bearer {TOKEN}".encode()):
             return self._send(401, {"error": "unauthorized"})

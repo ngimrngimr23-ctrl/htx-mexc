@@ -22,6 +22,7 @@ import datalog
 import exchanges
 import halal
 import help_text
+import localstore
 import panel
 import scanner_quality as sq
 import spreader
@@ -337,7 +338,7 @@ async def start_cmd(message: types.Message):
         f"{'🧪 тест' if arb['dry_run'] else '💸 реальные сделки'}, монет в списке: {len(arb['coins'])} (/arb)\n"
         f"Весь рынок: <b>{'вкл' if arb.get('auto_on') else 'выкл'}</b> (/arb_auto) · "
         f"Халяль: <b>{halal_mode()}</b> (/halal)\n"
-        f"💾 Upstash: {'подключён' if UPSTASH_REDIS_REST_URL else '⚠️ не настроен — настройки слетят при перезапуске'}\n\n"
+        f"💾 Данные: {'сохраняются' if UPSTASH_REDIS_REST_URL or localstore.enabled() else '⚠️ не настроен — настройки слетят при перезапуске'}\n\n"
         "Главный экран — /arb, справка — /help. Чтобы открыть монету, просто напиши её название",
         parse_mode="HTML", reply_markup=help_text.keyboard())
     await message.answer("Меню настроек — кнопки внизу чата 👇", reply_markup=main_menu())
@@ -902,13 +903,46 @@ async def unmute_coin(message: types.Message, command: CommandObject):
         await message.answer(f"ℹ️ <b>{pair}</b> и так не в муте", parse_mode="HTML")
 
 
+def _server_host():
+    """Имя сервера для ссылки — из настройки Caddy (первая строка: «имя {»)."""
+    try:
+        with open("/etc/caddy/Caddyfile") as f:
+            m = re.search(r"^\s*([a-z0-9][a-z0-9.-]+\.[a-z]{2,})\s*\{", f.read(), re.M)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return f"{socket.gethostname()}.hstgr.cloud"
+
+
+@dp.message(Command("upload"))
+async def upload_cmd(message: types.Message):
+    """Одноразовая ссылка, чтобы перенести данные из Upstash файлом."""
+    if not localstore.enabled():
+        await message.answer("Бот работает не на своём сервере — загружать некуда.")
+        return
+    if localstore.ready():
+        await message.answer("Данные уже на сервере, загружать ничего не надо.")
+        return
+    url = f"https://{_server_host()}/ops/upload/{localstore.new_upload()}"
+    await message.answer(
+        "<b>Перенос данных из Upstash файлом</b>\n\n"
+        "1. console.upstash.com → твоя база → вкладка <b>Backups</b>\n"
+        "2. <b>Backup &amp; Export</b> → <b>Export</b>, подожди и нажми <b>Download</b>\n"
+        "3. Нажми кнопку ниже и выбери скачанный файл\n\n"
+        "⚠️ В файле ключи бирж: никому его не пересылай, после переноса удали с телефона. Ссылка только для тебя, работает час.",
+        parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📤 Загрузить файл", url=url)]]))
+
+
 @dp.message(Command("s"))
 async def status_cmd(message: types.Message):
     stable_display = "Выкл" if settings["spread_stable_sec"] == 0 else f"{settings['spread_stable_sec']} сек"
     turnover_display = "Выкл" if settings["min_turnover_usd"] == 0 else f"{settings['min_turnover_usd']:,.0f}$"
     spm_display = "Выкл (общий /sp)" if settings["spread_percent_gate_to_htx"] == 0 else f"{settings['spread_percent_gate_to_htx']}%"
     spmax_display = "Выкл" if settings["max_spread_percent"] == 0 else f"{settings['max_spread_percent']}%"
-    if not UPSTASH_REDIS_REST_URL:
+    if localstore.enabled() and localstore.ready() and state_loaded["ok"]:
+        upstash_line = "<b>на сервере бота</b>, копия раз в сутки"
+    elif not UPSTASH_REDIS_REST_URL:
         upstash_line = ("<b>⚠️ НЕ НАСТРОЕН</b> — настройки слетят при перезапуске Render "
                         "(задай их через переменные BOT_*, они переживают рестарт)")
     elif redis_state["err"] or not state_loaded["ok"]:
@@ -931,7 +965,7 @@ async def status_cmd(message: types.Message):
         f"🚫 В чёрном списке: <b>{len(blacklist)} шт.</b>\n"
         f"🕌 Халяль: <b>{halal_mode()}</b> · юзербот {html.escape(ub.describe())}\n"
         f"🔇 В муте сейчас: <b>{len(muted_until)} шт.</b>\n"
-        f"💾 Upstash: {upstash_line}\n"
+        f"💾 Данные: {upstash_line}\n"
         f"📢 Канал: {settings['channel_id'] or 'Не задан'}\n"
         f"🔁 Интервал проверки: {settings['check_interval']} сек\n"
         f"↔️ Направления: {'оба' if settings['scan_gate_to_htx'] else 'только HTX→Gate'}\n"
@@ -1387,6 +1421,18 @@ state_loaded = {"ok": False}
 
 
 async def redis_cmd(*args):
+    """Одна команда к хранилищу бота: база на сервере (localstore.py). Прежние данные ещё в Upstash — сначала забираем их
+    оттуда; не вышло — ошибка: писать в пустую базу нельзя."""
+    if not localstore.enabled():
+        return await upstash_cmd(*args)
+    if not localstore.ready():
+        if not UPSTASH_REDIS_REST_URL:
+            raise RuntimeError("данные ещё не перенесены на сервер — /upload")
+        await localstore.pull(upstash_cmd)
+    return await localstore.cmd(*args)
+
+
+async def upstash_cmd(*args):
     """Одна команда к Upstash Redis через REST API (POST с JSON-массивом
     команды). Возвращает result (None — ключа нет) или None, если Upstash не
     настроен. Ошибку (лимит запросов, неверный токен, обрыв) бросает: «ключа
@@ -1480,7 +1526,7 @@ async def load_session():
 async def save_state():
     """Сохраняет settings/blacklist/muted_until/халяль в Upstash. Вызывается сразу
     после любого изменения (fire-and-forget из команд и проверок)."""
-    if not UPSTASH_REDIS_REST_URL or not state_loaded["ok"]:
+    if not (UPSTASH_REDIS_REST_URL or localstore.enabled()) or not state_loaded["ok"]:
         return
     await asyncio.gather(
         redis_cmd("SET", "spread_bot:settings", json.dumps(settings)),
@@ -1497,7 +1543,7 @@ async def load_state():
     """Восстанавливает состояние из Upstash при старте бота. Если ключей нет
     (первый запуск) или Upstash не настроен — просто ничего не делает, бот
     стартует с дефолтами, как раньше."""
-    if not UPSTASH_REDIS_REST_URL:
+    if not (UPSTASH_REDIS_REST_URL or localstore.enabled()):
         return
     raw_settings, raw_blacklist, raw_muted, raw_halal = await asyncio.gather(
         redis_cmd("GET", "spread_bot:settings"),
@@ -2933,6 +2979,7 @@ BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d in (
 # Остальные команды — в конце того же списка: скрытых подсказок в Telegram не бывает, он подсказывает только то, что в списке.
 # Набираешь «/arb_m» — остаются подходящие.
 _MORE = [(c, d) for c, d in arbitrage.BOT_COMMANDS] + [
+    ("upload", "📤 Перенести данные из Upstash файлом"),
     ("arb_data", "Выгрузка данных"), ("arb_reset", "Забыть сделку: да DKA"), ("arb_test", "Проверка связи с биржами"),
     ("settings", "Настройки"), ("menu", "Кнопки внизу экрана"), ("sp", "Порог чистого спреда для сигналов, %"),
     ("spm", "Порог спреда Gate → HTX, %"), ("spmax", "Самый большой спред, %"), ("gap", "Самый большой разрыв в стакане, %"),
@@ -2999,7 +3046,7 @@ async def main():
     arbitrage.setup(
         bot,
         session_getter=lambda: http_session,
-        redis_cmd=redis_cmd if UPSTASH_REDIS_REST_URL else None,
+        redis_cmd=redis_cmd if UPSTASH_REDIS_REST_URL or localstore.enabled() else None,
         chat_get=lambda: settings["chat_id"],
         chat_set=_set_chat,
     )
@@ -3008,19 +3055,19 @@ async def main():
         # перезапуск Render) → Upstash (живое состояние, выставленное командами).
         apply_env_overrides()
         await load_state()  # восстанавливаем settings/blacklist/muted из Upstash, если настроен
-        if UPSTASH_REDIS_REST_URL and not state_loaded["ok"]:
+        if (UPSTASH_REDIS_REST_URL or localstore.enabled()) and not state_loaded["ok"]:
             state_retry = asyncio.create_task(retry_load_state())
 
         print(f"--- Старт: сборка {BUILD_TAG} ({BUILD_COMMIT}), "
               f"mt={settings['min_turnover_usd']}, sp={settings['spread_percent']}, "
-              f"upstash={'да' if UPSTASH_REDIS_REST_URL else 'НЕТ'} ---", flush=True)
+              f"данные: {'на сервере' if localstore.enabled() and localstore.ready() else 'Upstash'} ---", flush=True)
 
         # Регистрируем список команд в Telegram — по нажатию "/" в чате сразу
         # всплывает меню с подсказками, без этого вызова Telegram о командах не знает.
         await bot.set_my_commands(ALL_COMMANDS)
 
         # Нажатия и команды, пришедшие за время обновления, выполняем, а не теряем.
-        await bot.delete_webhook(drop_pending_updates=await load_session() if UPSTASH_REDIS_REST_URL else True)
+        await bot.delete_webhook(drop_pending_updates=await load_session() if UPSTASH_REDIS_REST_URL or localstore.enabled() else True)
         ub_task = asyncio.create_task(ub.keep_connected())  # не задерживает старт; не вышло — повторит
         _background_tasks.add(ub_task)
         ub_task.add_done_callback(_background_tasks.discard)
@@ -3028,6 +3075,10 @@ async def main():
         _background_tasks.add(old_chat)
         old_chat.add_done_callback(_background_tasks.discard)
         scanner = asyncio.create_task(scanner_task())
+        if localstore.enabled():
+            arb_tasks_store = [asyncio.create_task(localstore.upload_loop(arbitrage.notify)),
+                               asyncio.create_task(localstore.keep_loop(upstash_cmd if UPSTASH_REDIS_REST_URL else None))]
+            _background_tasks.update(arb_tasks_store)
         arb_tasks = await arbitrage.start()
         await dp.start_polling(bot)
     finally:
@@ -3047,7 +3098,7 @@ async def main():
         await save_state()
         await arbitrage.save()
         try:
-            if UPSTASH_REDIS_REST_URL:
+            if (UPSTASH_REDIS_REST_URL or localstore.enabled()) and state_loaded["ok"]:
                 await save_session()
         except Exception as e:
             print(f"[стоп] сеанс не сохранил: {type(e).__name__} {e}", flush=True)
