@@ -5496,7 +5496,8 @@ def _err(e):
 def _is_net_error(e):
     """Обрыв связи / таймаут / 5xx биржи — пройдёт само, на следующем проходе."""
     return (isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, RpcUnavailable, json.JSONDecodeError))
-            or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit|credit rate exceeded",
+            or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit|credit rate exceeded|"
+                              r"network issue, please retry",  # BingX 100500: сбой у них самих
                               str(e), re.I)))
 
 
