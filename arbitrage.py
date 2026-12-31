@@ -3669,12 +3669,54 @@ async def mina_balance():
     return acc[0] if acc else 0
 
 
-async def mina_send_all(to, memo=None):
+async def mina_send_all(to, memo=None, only=None):
     async with _mina_lock:
         try:
-            return await mina.send_all(http(), MINA_NODES, mina_keys(), to, memo)
+            return await mina.send_all(http(), MINA_NODES, mina_keys(), to, memo, only)
         except mina.MinaError as e:
             raise ExchangeError(str(e)) from None
+
+
+MINA_PROBE = D(5)  # на адрес биржи, которого ещё нет в сети: 1 MINA сеть заберёт за открытие счёта
+
+
+async def mina_probe_ok(coin, address, memo):
+    """Можно ли отправлять всё на этот адрес биржи. Адрес уже есть в сети — да. Ещё нет — сначала пробная сумма (одна на
+    адрес, запись — до отправки), и только когда биржа её зачислит, остальное."""
+    book = arb.setdefault("mina_probe", {})
+    p = book.get(address)
+    if p and p.get("ok"):
+        return True
+    there = venue_title(VENUE.get())
+    if not p or not p.get("tx"):
+        try:
+            exists = await mina.account(http(), MINA_NODES, address)
+        except mina.MinaError as e:
+            raise ExchangeError(str(e)) from None
+        if not p and exists:
+            return True
+        if not p:
+            p = book[address] = {"t": time.time(), "base": str(await gate_total(coin))}
+            await save()
+        if exists:
+            p["tx"] = "?"  # проба дошла, а бот перезапустился, не записав хэш
+        else:
+            with sending(f"пробный перевод {coin}"):
+                p["tx"], sent = await mina_send_all(address, memo, int(MINA_PROBE * D(10) ** 9))
+            await save()
+            await notify(f"🧪 <b>{coin}</b>: адреса {there} ещё нет в сети Mina, поэтому сначала отправил пробные {fmt(D(sent) / D(10) ** 9)} шт."
+                         + (f" (memo <code>{html.escape(str(memo))}</code>)" if memo else " (без memo)")
+                         + f"\nОстальное — когда биржа их зачислит.\ntx: <code>{p['tx']}</code>")
+        await save()
+    if await gate_total(coin) - D(p["base"]) >= MINA_PROBE * D("0.5"):
+        p["ok"] = True
+        await save()
+        await notify(f"✅ <b>{coin}</b>: {there} зачислил пробный перевод за {_dur(time.time() - p['t'])} — отправляю остальное.")
+        return True
+    if time.time() - p["t"] > 3 * 3600:
+        await note_once(f"minaprobe:{address}", f"⚠️ <b>{coin}</b>: {there} за 3 часа не зачислил пробный перевод <code>{p['tx']}</code>. "
+                                                f"Остальное лежит на кошельке бота, не отправляю.", every=DAILY)
+    return False
 
 
 # ---------- eCash (XEC) ----------
@@ -8835,6 +8877,8 @@ async def transport_step(d):
     if _stopping["on"]:
         return
     _not_halted()
+    if net == "mina" and not await mina_probe_ok(coin, address, memo):
+        return
     if relay_for(net):
         return await relay_start(d, relay_for(net))
     with sending(f"пересылку {coin}"):

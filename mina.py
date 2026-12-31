@@ -355,8 +355,8 @@ async def _wait(session, nodes, me, tx_hash, nonce):
     raise MinaError(f"Mina: перевод {tx_hash} не попал в блок за {WAIT_SEC // 60} минут — проверю снова")
 
 
-async def send_all(session, nodes, key, to, memo=None):
-    """Пересылает все MINA на to с memo. (хэш, отправлено в нано). Повтор не удваивает: сначала смотрит, не летит ли уже перевод."""
+async def send_all(session, nodes, key, to, memo=None, only=None):
+    """Пересылает все MINA (или пробную сумму only, в нано) на to с memo. На адрес, которого ещё нет в сети, уходит только проба. (хэш, отправлено в нано). Повтор не удваивает: сначала смотрит, не летит ли уже перевод."""
     k, pub, me = key
     to = str(to).strip()
     parse_address(to)
@@ -370,10 +370,12 @@ async def send_all(session, nodes, key, to, memo=None):
         if c["receiver"]["publicKey"] != to:
             raise MinaError("Mina: дождался прошлого перевода, теперь отправлю этот")
         return c["hash"], int(c["amount"])
-    if not await account(session, nodes, to):
+    if only is None and not await account(session, nodes, to):
         raise MinaError(f"Mina: адреса биржи {to} нет в сети — не отправляю")
     acc = await account(session, nodes, me)
     amount = acc[0] - FEE if acc else 0
+    if only is not None:
+        amount = min(amount, int(only))
     if amount <= 0:
         raise MinaError(f"Mina: на кошельке {me} нет MINA для пересылки")
     nonce = acc[1]
