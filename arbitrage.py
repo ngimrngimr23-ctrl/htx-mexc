@@ -284,6 +284,8 @@ arb = {
     "amb_small_usd": 45.0,
     "amb_small_max": 6,
     "amb_live_max": 4,
+    # Дорогой вывод: копить начинаем, только если сразу берём не меньше этой доли (%) суммы, выгодной для вывода; 0 — любую.
+    "accum_from": 50.0,
     "amb_live_usd": 200.0,
     "mexc_check": False,    # сверка с MEXC перед покупкой — выключена, хватает медианы рынка (/arb_set mexc on|off)  # «живая» заявка (и ⚡) — не больше стольких $ (/arb_set liveusd 200)
     "live_gap_pct": 15.0,
@@ -6180,6 +6182,11 @@ async def _amb_plan(coin, cfg, b):
         return None
     if res and (qty - wd_fee) * gate_bid < D(res.get("sell_min") or 0) * SELL_MIN_X:
         return None  # купленное биржа продажи не примет: меньше её минимального ордера
+    if res:
+        carry = arb.get("carry", {}).get(coin) or {}
+        if accum_small(D(carry.get("qty") or 0) + qty, D(carry.get("cost") or 0) + qty * price, gate_bid, pct, wd_fee,
+                       D(res.get("htx_min_withdraw") or 0) + D(res.get("htx_fee") or 0), wd_share(cfg.get("net"))):
+            return None  # вывод дорогой: даже полностью исполненная заявка — крошки
     return {"kind": "live" if live else "small", "pct": pct, "price": price, "qty": qty, "usd": qty * price,
             "spread": float((gate_bid / price - 1) * 100), "gate_bid": gate_bid, "hpair": hpair, "gap": float(gap),
             "info": info, "fee_known": wd_fee is not None}
@@ -6796,6 +6803,8 @@ def _sellers_tradable(asks, ref_bid, base_pct, gbids, cap, min_value, need_qty, 
     enough = have_q + qty * D("0.997") >= need_qty or need_qty * gbids[0][0] <= limit  # до минимума вывода докопим
     if (have_q + qty * D("0.997") - D(fee or 0)) * gbids[0][0] < D(sell_min) * SELL_MIN_X:
         enough = False  # столько биржа продажи потом продать не даст
+    if limit > 0 and accum_small(have_q + qty, carry_cost + cost, gbids[0][0], base_pct, fee, need_qty, share):
+        enough = False  # вывод дорогой, а это крошки
     return (cost > 0 and cost >= min_value and enough), qty, cost
 
 
@@ -7667,6 +7676,11 @@ async def buy_step(d):
         if _buy_too_small(d, qty, gbids[0][0]):
             await _idle(d, f"у продавцов меньше, чем потом примет биржа продажи (ордер от {fmt(D(d['sell_min']))}$)")
             return
+        small = accum_small(_dd(d, "unw_qty") + qty, unw_c + cost, gbids[0][0], base_pct, fees_q, wd_min,
+                            wd_share(cfg["net"])) if limit > 0 else D(0)
+        if small:
+            await _idle(d, f"у продавцов меньше {arb.get('accum_from', 50):g}% суммы, выгодной для вывода (~{small:.0f}$)")
+            return
         price = min(cap, round_up(last, tick)) if (last is not None and arb.get("book_depth", True)) else cap
         qty = clamp_qty(info, round_down(qty, info["step"]), price)  # лимит HTX на ордер; остальное — следующим
         if _stopping["on"]:
@@ -7773,6 +7787,32 @@ def fee_reserve_pct(fee_q, bid, batch_cost, base_pct, limit, share):
     if limit <= 0:
         return own
     return min(own, max(D(base_pct) * share / (100 - share), fee_extra_pct(D(fee_q), bid, limit)))
+
+
+ACCUM_FEE_USD = D("0.5")  # с такой комиссии (вывод + сеть) вывод считается дорогим
+ACCUM_MIN_USD = D(15)     # или с такого минимума вывода HTX
+
+
+def accum_goal(qty, cost, bid, pct, fee_q, need_qty, share):
+    """Партия в $, которую при наценке этой уже выгодно вывести (те же условия, что batch_pays), — только если вывод
+    дорогой, иначе 0. fee_q — все комиссии в монетах, need_qty — минимум вывода HTX с комиссией."""
+    if qty <= 0 or cost <= 0 or bid <= 0:
+        return D(0)
+    goal, gain, fees = D(0), qty * bid / cost - 1, D(fee_q or 0) * bid
+    if fees >= ACCUM_FEE_USD and gain > 0:
+        goal = fees * (100 + share) / (gain * share) if share > 0 else D(10) ** 9
+        over = gain - (D(str(pct)) - D("0.05")) / 100
+        if over > 0:
+            goal = min(goal, fees / over)
+    low = D(need_qty or 0) * cost / qty
+    return max(goal, low) if low >= ACCUM_MIN_USD else goal
+
+
+def accum_small(qty, cost, bid, pct, fee_q, need_qty, share):
+    """Вместе с накопленным это меньше accum_from % выгодной для вывода партии — крошки не берём. 0 — берём, иначе её сумма, $."""
+    v = arb.get("accum_from", 50)
+    goal = accum_goal(qty, cost, bid, pct, fee_q, need_qty, share)
+    return goal if cost < goal * min(max(D(str(50 if v is None else v)), D(0)), D(100)) / 100 else D(0)
 
 
 def batch_pays(qty, cost, ratio, pct, fees_usd, bid, share):
@@ -13744,6 +13784,23 @@ async def cmd_set(message: types.Message, command: CommandObject):
             arb["ambush_on"] = args[1].lower() == "on"
             await save()
         await message.answer(_amb_text(), parse_mode="HTML")
+        return
+    if args and args[0].lower() == "accum":
+        if len(args) == 2:
+            try:
+                v = args[1].lower().replace(",", ".").replace("%", "")
+                v = {"on": 50.0, "off": 0.0}[v] if v in ("on", "off") else float(v)
+                if not 0 <= v <= 100:
+                    raise ValueError
+            except ValueError:
+                await message.answer("Пример: /arb_set accum 50 · /arb_set accum off")
+                return
+            arb["accum_from"] = v
+            await save()
+        v = arb.get("accum_from", 50)
+        await message.answer(f"📦 Где вывод дорогой, покупаю, только если сразу набирается от {v:g}% суммы, выгодной для вывода. "
+                             f"Например, вывести выгодно от 100$ — покупаю от {v:g}$." if v else
+                             "📦 Коплю любыми суммами. Включить: /arb_set accum on")
         return
     if len(args) == 2 and args[0].lower() == "sweep":
         v = args[1].lower().replace(",", ".")

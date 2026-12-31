@@ -118,6 +118,7 @@ P = {
     "fastwdtrx": ("a", "wd_share_trx", "Комиссия Tron до", "%", 0.1, 100, False, "то же для сети Tron"),
     "check": ("a", "check_sec", "Проверка вывода", " сек", 10, 3600, True, "через сколько смотреть, ушли ли монеты"),
 
+    "accum": ("a", "accum_from", "Копить от", "%", 0, 100, False, "где вывод дорогой: покупать, если сразу набирается столько от суммы, выгодной для вывода; 0 — любую"),
     "htxsell": ("a", "carry_htx_sell", "Продавать на HTX", None, None, None, None, "монеты, которые рано выводить, — по цене Gate"),
     "step": ("a", "step_pct", "Шаг снижения", "%", 0.01, 50, False, "на столько опускать цену, если не покупают"),
     "interval": ("a", "step_sec", "Раз в", " сек", 1, 86400, True, "как часто опускать цену"),
@@ -145,7 +146,7 @@ P = {
 }
 
 GROUPS = {
-    "buy": ("🟢 Покупка", ("depth", "forcemin", "poll", "bingx")),
+    "buy": ("🟢 Покупка", ("depth", "accum", "forcemin", "poll", "bingx")),
     "out": ("📤 Вывод с HTX", ("batch", "fastwd", "fastwdtrx", "check")),
     "sell": ("💰 Продажа", ("htxsell", "step", "interval", "floor")),
     "guard": ("🛡 Защита от пампов", ("spike", "rise", "rise4", "riseslow", "rise4slow", "range", "median", "mexc")),
