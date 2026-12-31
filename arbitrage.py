@@ -45,6 +45,7 @@ import aiohttp
 
 import datalog
 import exchanges
+import mina
 import scanner_quality
 import spreader
 from aiogram import F, Router, types
@@ -99,6 +100,7 @@ RPC_URLS = {
     "verona": (os.environ.get("XION_REST_URL") or "https://api.xion-mainnet-1.burnt.com").rstrip("/"),
     # Akash (AKT): Cosmos SDK, REST ноды ecostake.
     "akt": (os.environ.get("AKASH_REST_URL") or "https://rest-akash.ecostake.com").rstrip("/"),
+    "mina": os.environ.get("MINA_GRAPHQL_URL") or "https://api.minascan.io/node/mainnet/v1/graphql",
     "sol": os.environ.get("SOLANA_RPC_URL") or "https://api.mainnet-beta.solana.com",
     "trx": (os.environ.get("TRON_API_URL") or "https://api.trongrid.io").rstrip("/"),
 }
@@ -124,10 +126,10 @@ _RPC_TRY_SPARE = re.compile(r"limit|rate|too many|-32005|-32001|-32029|personal 
                             r"unauthori[sz]ed|not allowed|forbidden|-32052|not available on free", re.I)
 NET_TITLES = {"eth": "Ethereum", "bsc": "BNB Chain", "monad": "Monad", "base": "Base", "sui": "Sui", "atom": "Cosmos Hub",
               "sol": "Solana", "trx": "Tron", "waves": "Waves", "egld": "MultiversX", "xec": "eCash",
-              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)", "iost": "IOST", "akt": "Akash", "telos": "Telos (мост в EVM)"}
+              "ultima": "Ultima", "band": "BandChain", "verona": "XION (VERONA)", "iost": "IOST", "akt": "Akash", "telos": "Telos (мост в EVM)", "mina": "Mina"}
 NATIVE_COIN = {"eth": "ETH", "bsc": "BNB", "monad": "MON", "base": "ETH", "sui": "SUI", "atom": "ATOM", "sol": "SOL", "trx": "TRX",
-               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA", "iost": "IOST", "akt": "AKT", "telos": "TLOS"}
-BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona", "iost", "akt", "telos")
+               "waves": "WAVES", "egld": "EGLD", "xec": "XEC", "ultima": "ULTIMA", "band": "BAND", "verona": "VERONA", "iost": "IOST", "akt": "AKT", "telos": "TLOS", "mina": "MINA"}
+BUILTIN_NETS = ("eth", "bsc", "monad", "base", "sui", "atom", "sol", "trx", "waves", "egld", "xec", "ultima", "band", "verona", "iost", "akt", "telos", "mina")
 # Как сеть может называться у бирж. Сравниваем по отдельным словам названия
 # ("BEP20(BSC)" → BEP20, BSC), а не подстрокой — иначе ETH совпал бы с ETHW.
 NET_ALIASES = {
@@ -147,6 +149,7 @@ NET_ALIASES = {
     "verona": {"VERONA", "XION"},
     "iost": {"IOST", "IOST2"},
     "akt": {"AKT", "AKASH", "AKASHNET"},
+    "mina": {"MINA", "MINAPROTOCOL"},
     "telos": {"TELOSZERO", "TLOS2", "TLOS", "TELOS"},
 }
 SUI_NATIVE_TYPE = "0x2::sui::SUI"
@@ -2067,7 +2070,7 @@ COSMOS_SPARES = {"band": ["https://band-api.polkachu.com"], "verona": ["https://
                  "akt": ["https://akash-api.polkachu.com", "https://akash-rest.publicnode.com", "https://api.akashnet.net"]}
 COSMOS_DENOM = "uatom"
 COSMOS_GAS_LIMIT = 150000
-MEMO_NETS = {"atom", "band", "verona", "iost", "akt"}  # сети, где бот умеет передать memo для депозита Gate
+MEMO_NETS = {"atom", "band", "verona", "iost", "akt", "mina"}  # сети, где бот умеет передать memo для депозита Gate
 
 
 def _bech32_encode(hrp, data8):
@@ -3639,6 +3642,41 @@ async def egld_send_all(to):
         raise ExchangeError(f"MultiversX: перевод {tx_hash} не подтвердился за 5 мин — проверь в explorer.multiversx.com")
 
 
+# ---------- Mina (MINA) ----------
+# Подпись, адреса и GraphQL — в mina.py. Ключ свой, выводится из EVM-ключа бота (как у MultiversX).
+MINA_NODES = list(dict.fromkeys([RPC_URLS["mina"], "https://api.minascan.io/node/mainnet/v1/graphql",
+                                 "https://mina-mainnet-graphql.aurowallet.com/graphql"]))
+_mina_keys = None
+_mina_lock = asyncio.Lock()
+
+
+def mina_keys():
+    """(секретное число, точка, адрес B62…)."""
+    global _mina_keys
+    if _mina_keys is None:
+        evm = (EVM_PRIVATE_KEY or "").strip()
+        if not evm:
+            raise ExchangeError("не задан EVM_PRIVATE_KEY для Mina")
+        _mina_keys = mina.keys(bytes.fromhex(evm[2:] if evm.startswith("0x") else evm))
+    return _mina_keys
+
+
+async def mina_balance():
+    try:
+        acc = await mina.account(http(), MINA_NODES, mina_keys()[2])
+    except mina.MinaError as e:
+        raise ExchangeError(str(e)) from None
+    return acc[0] if acc else 0
+
+
+async def mina_send_all(to, memo=None):
+    async with _mina_lock:
+        try:
+            return await mina.send_all(http(), MINA_NODES, mina_keys(), to, memo)
+        except mina.MinaError as e:
+            raise ExchangeError(str(e)) from None
+
+
 # ---------- eCash (XEC) ----------
 # Модель как у Bitcoin: на адресе «монетки» (UTXO), перевод собирается из них. Ключ — EVM-ключ бота
 # (та же кривая secp256k1), адрес ecash:q… = cashaddr от hash160 сжатого публичного ключа (P2PKH).
@@ -3837,6 +3875,8 @@ def wallet_address(net):
         return telos_account()
     if net == "iost":
         return iost_account_name()
+    if net == "mina":
+        return mina_keys()[2]
     if net == "ultima":
         return ultima_address()
     if net == "xec":
@@ -3869,6 +3909,8 @@ async def wallet_balance(net, token):
         return (await egld_account(wallet_address("egld")))[0]
     if net == "xec":
         return sum(u[2] for u in await xec_utxos())
+    if net == "mina":
+        return await mina_balance()
     if net == "ultima":
         return await ultima_balance()
     if net == "sol":
@@ -3893,6 +3935,8 @@ async def wallet_decimals(net, token):
         return 18
     if net == "xec":
         return 2  # 1 XEC = 100 сатоши
+    if net == "mina":
+        return 9
     if net == "ultima":
         return 6
     if net == "sol":
@@ -3927,6 +3971,8 @@ async def wallet_send_all(net, token, to, memo=None):
         if memo:
             raise ExchangeError("eCash: Gate требует memo — эта сеть в боте memo не передаёт")
         return await xec_send_all(to)
+    if net == "mina":
+        return await mina_send_all(to, memo)
     if net == "ultima":
         if memo:
             raise ExchangeError("Ultima: Gate требует memo — эта сеть в боте memo не передаёт")
@@ -3966,7 +4012,7 @@ async def tx_gas(net, token, tx):
                            f"{{ computationCost storageCost storageRebate }} }} }} }} }}")
         g = r["transaction"]["effects"]["gasEffects"]["gasSummary"]
         return "SUI", D(int(g["computationCost"]) + int(g["storageCost"]) - int(g["storageRebate"])) / D(10) ** 9
-    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima", "iost", "telos"):
+    if net in COSMOS_CHAINS or net in ("waves", "egld", "xec", "ultima", "iost", "telos", "mina"):
         return None  # здесь бот пересылает только родную монету
     r = await rpc(net, "eth_getTransactionReceipt", [tx])
     if not r:
@@ -8567,7 +8613,7 @@ DEP_PRICE = D("1.003")       # без разницы во времени мен�
 # Сколько на деле шли депозиты с кошелька бота (сек., по сделкам 14–25.12), пока не накопится своя история.
 DEP_SEED = {"gate:manta": 7800, "gate:waves": 6000, "gate:xec": 1260, "gate:theta": 1020, "gate:scroll": 290, "gate:monad": 230,
             "gate:arbitrumone": 175, "gate:eth": 170, "gate:base": 145, "gate:sol": 95, "gate:bsc": 85, "bybit:waves": 3200}
-BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6, "iost": 0.5, "akt": 6, "telos": 0.5}
+BLOCK_SEC = {"waves": 60, "theta": 6, "xec": 600, "sol": 0.4, "trx": 3, "sui": 0.25, "atom": 6, "egld": 6, "band": 3, "verona": 6, "iost": 0.5, "akt": 6, "telos": 0.5, "mina": 250}
 _block_sec = {}
 
 
@@ -11075,6 +11121,7 @@ def _keys_text():
             f"👛 BandChain (BAND, тот же EVM-ключ): {_safe_addr('band')}\n"
             f"👛 XION (VERONA, тот же EVM-ключ): {_safe_addr('verona')}\n"
             f"👛 Akash (AKT, тот же EVM-ключ): {_safe_addr('akt')}\n"
+            f"👛 Mina (MINA): {_safe_addr('mina')}\n"
             f"👛 IOST: {_safe_addr('iost')}\n"
             f"👛 Telos Zero (TLOS): {_safe_addr('telos')}\n"
             f"👛 Aptos (пополнение HTX в USDT): {_aptos_addr_text()}"
@@ -13941,7 +13988,7 @@ async def cmd_wallet(message: types.Message):
     for net in list(NET_TITLES):
         try:
             bal = await wallet_balance(net, None)
-            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6, "iost": 8, "akt": 6, "telos": 4}.get(net, 18)
+            dec = {"sui": 9, "atom": 6, "band": 6, "verona": 6, "sol": 9, "trx": 6, "waves": 8, "xec": 2, "ultima": 6, "iost": 8, "akt": 6, "telos": 4, "mina": 9}.get(net, 18)
             lines.append(f"{NET_TITLES[net]}: {fmt(D(bal) / (D(10) ** dec))} {NATIVE_COIN[net]} (на газ)")
         except Exception as e:
             lines.append(f"{NET_TITLES[net]}: {e}")

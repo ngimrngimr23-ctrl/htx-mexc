@@ -526,7 +526,7 @@ async def scr_stats(arg=""):
 # ---------- сети ----------
 
 # Здесь ходит только своя монета сети, и комиссия берётся из неё самой: отдельный газ не нужен.
-SELF_PAID = {"waves", "egld", "xec", "ultima", "atom", "band", "verona", "iost", "akt", "telos"}
+SELF_PAID = {"waves", "egld", "xec", "ultima", "atom", "band", "verona", "iost", "akt", "telos", "mina"}
 GAS_MIN = {"sol": 2_100_000, "sui": 10_000_000}
 DECIMALS = {"sui": 9, "sol": 9, "trx": 6}
 _gas_seen = {}  # сеть → (когда, хватает ли (None — не узнали), сколько)
