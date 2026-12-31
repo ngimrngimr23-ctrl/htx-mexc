@@ -1782,6 +1782,16 @@ async def _evm_send(net, token, to, want=None, acct=None):
             "from": acct.address, "to": token, "data": data}]), 16)
         tx = {"to": to_checksum_address(token), "value": 0, "data": data,
               "gas": int(est * 1.3) + 10000}
+        have = int(await rpc(net, "eth_getBalance", [acct.address, "latest"]), 16)
+        if tx["gas"] * gas_price > have:
+            # На обычный запас газа не хватает (DKA 31.12: не хватило цента, а сам перевод стоил вдвое меньше) — берём запас поменьше.
+            tx["gas"] = int(est * 1.1)
+            low = int(gas_price / 1.2 * 1.05)
+            gas_price = min(gas_price, have // tx["gas"])
+            if gas_price < low:
+                cur = NATIVE_COIN.get(net, "монеты сети")
+                raise ExchangeError(f"{NET_TITLES[net]}: на кошельке {acct.address} не хватает {cur} на комиссию сети: есть "
+                                    f"{fmt(D(have) / D(10) ** 18)}, нужно от {fmt(D(low * tx['gas']) / D(10) ** 18)}. Пополни — перешлю сам")
     else:
         gas = 21000
         amount = balance - gas * gas_price * 2  # запас на скачок цены газа
