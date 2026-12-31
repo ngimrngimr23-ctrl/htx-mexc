@@ -7079,6 +7079,8 @@ def deal_smooth(d):
         return False
     if d.get("by_test") and not d.get("credit_at"):
         return False  # проверочная ещё не зачислилась
+    if d["cfg"].get("net") == "mina" and any(not p.get("ok") for p in (arb.get("mina_probe") or {}).values()):
+        return False  # пробный перевод ещё не зачислен: путь на биржу не проверен
     now = time.time()
     if any(b.get("warned") or (not b.get("fwd") and now - b["at"] > MORE_BATCH_LATE) for b in d.get("batches") or []):
         return False
@@ -8877,8 +8879,11 @@ async def transport_step(d):
     if _stopping["on"]:
         return
     _not_halted()
-    if net == "mina" and not await mina_probe_ok(coin, address, memo):
-        return
+    if net == "mina":
+        if d.get("order") or d.get("ioc"):
+            return  # перевод ждёт блока минутами, а заявка на HTX всё это время стояла бы без присмотра
+        if not await mina_probe_ok(coin, address, memo):
+            return
     if relay_for(net):
         return await relay_start(d, relay_for(net))
     with sending(f"пересылку {coin}"):
