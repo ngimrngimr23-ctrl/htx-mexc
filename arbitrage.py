@@ -290,6 +290,7 @@ arb = {
     "spike_pct": 6.0,       # рывок на Gate: рост от стольких % за минуту — нужен спред больше (0 — выключено)
     "range_share": 20.0,    # размах цены на Gate за час: нужен спред от этой доли размаха (сверх 2.5%); 0 — выключено
     "rise_share": 35.0,     # монета за час выросла: нужен чистый спред от этой доли роста (вырос на 20% — от 7%); 0 — выключено
+    "rise4_share": 25.0,    # то же за 4 часа (рост от 10%): вырос на 20% — от 5%; 0 — выключено
     "band_pct": 15.0,
     "amb_wd_share": 15.0,
     "wd_share_trx": 25.0,   # то же для сети Tron: комиссия сети там дорогая (/arb_set fastwdtrx 25)
@@ -5247,6 +5248,7 @@ def _dl_book(coin, pct, hasks, hbids, gasks, gbids, deal=""):
 #   нужно чистыми = 20% × (размах − 2.5%):  размах 10% → 1.5%, 20% → 3.5%, 50% → 9.5%; в медленных сетях — вдвое больше.
 # На данных, которых формула не видела, вместе с рывками отсеивает 76% крупных минусов (одни рывки — 37%).
 # Рост за час (от минимума до более позднего максимума) от 5% — по просьбе владельца строже: чистыми от 35% роста (20% → 7%).
+# Рост за 4 часа от 10% — чистыми от 25% роста (20% → 5%).
 # Рывков несколько — берём самый строгий. Сети, где доставка идёт около часа и дольше, на рывках не берём.
 
 SPIKE_FIRST_SEC = 5 * 60
@@ -5259,6 +5261,7 @@ SPIKE_SLOW_NETS = ("waves", "trx", "mina")
 RANGE_SEC = 3600
 RANGE_FREE = 2.5          # % — обычное движение цены за час
 RISE_MIN = 5.0            # % — с такого роста за час действует правило роста
+RISE4_MIN = 10.0          # % — то же для роста за 4 часа
 RANGE_MIN_NEED = 1.0      # меньше этого не требуем: на спокойных монетах правило молчит
 SPIKE_NO = D(999)         # «не брать ни при каком спреде»
 _spike = {}               # монета → (когда спросили, [рывки])
@@ -5321,18 +5324,38 @@ def range_calc(m1, now, share, rise=0):
     px = [c for _, c, _ in before + hour if c > 0]
     if not px or sum(v for _, _, v in hour) < SPIKE_MIN_USD:
         return []
-    out, low, up = [], px[0], 0.0
-    for c in px:
-        low = min(low, c)
-        up = max(up, (c / low - 1) * 100)
+    out, up = [], _climb(px)
     if rise > 0 and up >= RISE_MIN:
         need = rise / 100 * up
-        out.append({"end": now, "t": now, "j": up, "kind": "рост за час", "wide": True, "rise": True, "first": need, "later": need})
+        out.append({"end": now, "t": now, "j": up, "kind": "рост за час", "wide": True, "rise": 1, "first": need, "later": need})
     size = (max(px) / min(px) - 1) * 100
     need = share / 100 * (size - RANGE_FREE)
     if share > 0 and need * 2 >= RANGE_MIN_NEED:  # ×2 — для медленных сетей
         out.append({"end": now, "t": now, "j": size, "kind": "размах за час", "wide": True, "first": need, "later": need})
     return out
+
+
+def _climb(px):
+    """Самый большой рост внутри ряда цен: от минимума до более позднего максимума, %."""
+    low, up = px[0] if px else 0, 0.0
+    for c in px:
+        low = min(low, c)
+        up = max(up, (c / low - 1) * 100)
+    return up
+
+
+def rise4_calc(m1, k5, now, rise):
+    """Рост за 4 часа как запись для _spike. k5 — пятиминутные [(начало, закрытие)] (давние часы), m1 — свежие свечи."""
+    if not m1 or rise <= 0:
+        return []
+    first = min(int(t) for t, _, _ in m1)
+    rows = sorted([(int(t), float(c)) for t, c in k5 if t + 300 <= first] + [(int(t), float(c)) for t, c, _ in m1])
+    rows = [c for t, c in rows if t > now - 4 * 3600 and c > 0]
+    up = _climb(rows)
+    if up < RISE4_MIN or sum(float(v) for _, _, v in m1) < SPIKE_MIN_USD:
+        return []
+    need = rise / 100 * up
+    return [{"end": now, "t": now, "j": up, "kind": "рост за 4 часа", "wide": True, "rise": 4, "first": need, "later": need}]
 
 
 async def _candles(coin, sec, limit):
@@ -5371,16 +5394,17 @@ def _range_share():
     return float(20 if v is None else v)
 
 
-def _rise_share():
-    v = arb.get("rise_share", 35)
-    return float(35 if v is None else v)
+def _rise_share(hours=1):
+    v = arb.get("rise4_share", 25) if hours == 4 else arb.get("rise_share", 35)
+    return float((25 if hours == 4 else 35) if v is None else v)
 
 
 async def spike_refresh(coin, ttl=10):
     """Свежие рывки по монете (кэш ttl сек.). Биржа не ответила — годится ответ не старше 2 мин., иначе ошибка."""
     hit = _spike.get(coin)
     th, share, rise = float(arb.get("spike_pct", 6) or 0), _range_share(), _rise_share()
-    if th <= 0 and share <= 0 and rise <= 0:
+    rise4 = _rise_share(4)
+    if th <= 0 and share <= 0 and rise <= 0 and rise4 <= 0:
         _spike.pop(coin, None)
         return []
     if hit and time.time() - hit[0] < ttl:
@@ -5389,11 +5413,11 @@ async def spike_refresh(coin, ttl=10):
         step, m1 = await _candles(coin, 10, 480)  # 80 мин.: 30 — где ищем рывок, ещё 30 — что было до него
         now, day = time.time(), _spike_day.get(coin)
         found = spike_calc(m1, lambda: [(0, 0.0)], now, th, step)  # есть ли рывок вообще — без суточных свечей
+        if (found or rise4 > 0) and (not day or now - day[0] > 600):
+            day = _spike_day[coin] = (now, [(t, c) for t, c, _ in (await _candles(coin, 300, 320))[1]])
         if found:
-            if not day or now - day[0] > 600:
-                day = _spike_day[coin] = (now, [(t, c) for t, c, _ in (await _candles(coin, 300, 320))[1]])
             found = spike_calc(m1, lambda: day[1], now, th, step)
-        wide = range_calc(m1, now, share, rise)
+        wide = range_calc(m1, now, share, rise) + rise4_calc(m1, day[1] if day else [], now, rise4)
     except Exception:
         if hit and time.time() - hit[0] < 120:
             return hit[1]
@@ -5418,7 +5442,8 @@ _spike_bid = {}            # монета → (покупатель Gate, при
 
 def _spike_known(coin, cfg):
     """Про рывки монеты знаем достаточно свежо, чтобы решать о заявке."""
-    return (_spike_ok(cfg) or (float(arb.get("spike_pct", 6) or 0) <= 0 and _range_share() <= 0 and _rise_share() <= 0)
+    return (_spike_ok(cfg) or (float(arb.get("spike_pct", 6) or 0) <= 0 and _range_share() <= 0 and _rise_share() <= 0
+                              and _rise_share(4) <= 0)
             or time.time() - (_spike.get(coin) or (0,))[0] < 120)
 
 
@@ -5457,10 +5482,10 @@ def _spike_now(coin, cfg=None):
     """Самое строгое из того, что сейчас действует, — рывок или размах за час: (чистый %, запись) или None.
     В медленной сети рывок строже всего (не берём вовсе), а размах требует вдвое больше."""
     now, best, slow = time.time(), None, _spike_slow(cfg)
-    jumps, wide, rise = float(arb.get("spike_pct", 6) or 0) > 0, _range_share() > 0, _rise_share() > 0
+    jumps, wide = float(arb.get("spike_pct", 6) or 0) > 0, _range_share() > 0
     for x in (_spike.get(coin) or (0, []))[1]:
         age = now - x["end"]
-        if age > SPIKE_SEC or not (rise if x.get("rise") else wide if x.get("wide") else jumps):
+        if age > SPIKE_SEC or not (_rise_share(x["rise"]) > 0 if x.get("rise") else wide if x.get("wide") else jumps):
             continue
         need = x["first"] if age <= SPIKE_FIRST_SEC else x["later"]
         if x.get("wide") and not x.get("rise"):
@@ -5490,7 +5515,8 @@ def spike_text(coin, cfg=None):
         return ""
     need, x = hit
     if x.get("rise"):
-        return f"за час на Gate выросла на {x['j']:.1f}% — сейчас нужен спред от {need:.1f}% чистыми ({_rise_share():g}% от роста)"
+        return (f"за {'4 часа' if x['rise'] == 4 else 'час'} на Gate выросла на {x['j']:.1f}% — сейчас нужен спред от {need:.1f}% чистыми "
+                f"({_rise_share(x['rise']):g}% от роста)")
     if x.get("wide"):
         return f"цена на Gate скачет: за час размах {x['j']:.1f}% — сейчас нужен спред от {need:.1f}% чистыми"
     return (f"рывок на Gate: +{x['j']:.1f}% за минуту, {_ago(x['end'])} назад ({x['kind']}) — "
@@ -13762,22 +13788,25 @@ async def cmd_set(message: types.Message, command: CommandObject):
         await message.answer(f"📈 Рывок на Gate: рост от {v:g}% за минуту — 30 мин. нужен спред больше обычного."
                              if v else "📈 Правило рывков выключено — /arb_set spike on")
         return
-    if args and args[0].lower() == "rise":
+    if args and args[0].lower() in ("rise", "rise4"):
+        word = args[0].lower()
+        hours, base = (4, 25.0) if word == "rise4" else (1, 35.0)
         if len(args) == 2:
             try:
                 v = args[1].lower().replace(",", ".").replace("%", "")
-                v = {"on": 35.0, "off": 0.0}[v] if v in ("on", "off") else float(v)
+                v = {"on": base, "off": 0.0}[v] if v in ("on", "off") else float(v)
                 if not 0 <= v <= 100:
                     raise ValueError
             except ValueError:
-                await message.answer("Пример: /arb_set rise 35 · /arb_set rise off")
+                await message.answer(f"Пример: /arb_set {word} {base:g} · /arb_set {word} off")
                 return
-            arb["rise_share"] = v
+            arb[f"{word}_share"] = v
             _spike.clear()
             await save()
-        v = _rise_share()
-        await message.answer(f"🚀 Рост на Gate за час (от {RISE_MIN:g}%): нужен чистый спред от {v:g}% роста. Например, выросла на 20% — "
-                             f"от {v / 5:.1f}%." if v else "🚀 Правило роста за час выключено — /arb_set rise on")
+        v, name = _rise_share(hours), "4 часа" if hours == 4 else "час"
+        await message.answer(f"🚀 Рост на Gate за {name} (от {RISE4_MIN if hours == 4 else RISE_MIN:g}%): нужен чистый спред от {v:g}% роста. "
+                             f"Например, выросла на 20% — от {v / 5:.1f}%." if v else
+                             f"🚀 Правило роста за {name} выключено — /arb_set {word} on")
         return
     if args and args[0].lower() == "range":
         if len(args) == 2:

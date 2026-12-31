@@ -125,6 +125,7 @@ P = {
 
     "spike": ("a", "spike_pct", "Рывок от", "%", 0, 100, False, "рост на Gate за минуту; после него 30 мин. нужен спред больше, 0 — выкл"),
     "rise": ("a", "rise_share", "Доля роста за час", "%", 0, 100, False, "монета за час выросла: чистый спред нужен от этой доли роста — при 35% и росте 20% это 7%; 0 — выкл"),
+    "rise4": ("a", "rise4_share", "Доля роста за 4 часа", "%", 0, 100, False, "то же за 4 часа (рост от 10%): при 25% и росте 20% нужно 5%; 0 — выкл"),
     "range": ("a", "range_share", "Доля размаха за час", "%", 0, 100, False, "чем сильнее цена скакала за час, тем больше нужен спред: при 20% и размахе 20% — от 3.5% чистыми; 0 — выкл"),
     "median": ("a", "auto_median_share", "Рынок дешевле Gate до", "%", 0, 100, False, "часть спреда; больше — дорого только на Gate, не беру"),
     "mexc": ("a", "mexc_check", "Сверка с MEXC", None, None, None, None, "спред должен быть и до MEXC"),
@@ -145,7 +146,7 @@ GROUPS = {
     "buy": ("🟢 Покупка", ("depth", "forcemin", "poll", "bingx")),
     "out": ("📤 Вывод с HTX", ("batch", "fastwd", "fastwdtrx", "check")),
     "sell": ("💰 Продажа", ("htxsell", "step", "interval", "floor")),
-    "guard": ("🛡 Защита от пампов", ("spike", "rise", "range", "median", "mexc")),
+    "guard": ("🛡 Защита от пампов", ("spike", "rise", "rise4", "range", "median", "mexc")),
     "amb": ("🎣 Заявки на HTX", ("ambush", "small", "smallmax", "liveusd", "livemax", "livegap")),
 }
 SIG = ("sp", "v", "cd", "mt", "mp", "ss", "dir", "tr")
@@ -171,7 +172,7 @@ def _shown(k):
 
 async def _put(k, v):
     _store(k)[P[k][1]] = v
-    if k in ("spike", "rise", "range"):
+    if k in ("spike", "rise", "rise4", "range"):
         A._spike.clear()
     if P[k][0] == "s":
         S.schedule_save()
