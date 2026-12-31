@@ -44,6 +44,7 @@ from types import SimpleNamespace
 import aiohttp
 
 import datalog
+import daybook
 import exchanges
 import mina
 import scanner_quality
@@ -12162,6 +12163,53 @@ async def coins_capital(htx_bal, gate_bal, bx_bal=None):
     return sum(places.values(), D(0)), list(places.items()), sorted(items, key=lambda x: -x[2]), errs
 
 
+async def day_read():
+    """Замер всего капитала (биржи, кошельки, монеты, в пути) в таблицу по дням. Возвращает (USDT, где лежат, что не посчиталось)."""
+    async def quiet(coro):
+        try:
+            return await coro
+        except Exception:
+            return None
+    with_bx = bool(exchanges.BINGX["key"])
+    hb, gb, bxb = await asyncio.gather(quiet(htx_all_balances()), quiet(gate_all_balances()),
+                                       quiet(bx_patient(bx_all_balances)) if with_bx else asyncio.sleep(0, None))
+    (usdt, parts, errs), (coins, _, _, cerr) = await asyncio.gather(
+        usdt_capital(patient=True, htx_bal=hb), coins_capital(hb, gb, bxb))
+    if await daybook.load(ctx.redis):
+        daybook.add_read(usdt + coins, coins, errs or cerr or (with_bx and bxb is None))
+        await daybook.save(ctx.redis)
+    return usdt, parts, errs
+
+
+@router.message(Command("arb_days"))
+async def cmd_days(message: types.Message):
+    """Баланс и прибыль по дням."""
+    if not await _guard(message):
+        return
+    text, kb = await days_screen()
+    await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+async def days_screen(month=""):
+    if not await daybook.load(ctx.redis):
+        return "⚠️ Таблица не прочиталась, попробуй ещё раз через минуту.", None
+    text, months = daybook.text(month)
+    b = lambda t, d: InlineKeyboardButton(text=t, callback_data=d)
+    nav = [b(daybook.MONTHS[int(m[5:]) - 1].capitalize(), f"p:days:{m}") for m in months[-6:]]
+    return text, InlineKeyboardMarkup(inline_keyboard=[nav[i:i + 3] for i in range(0, len(nav), 3)] + [
+        [b("📄 Файл Excel", "p:do:daysfile")], [b("⬅️ Прибыль", "p:stats"), b("🏠 Главная", "p:home")]])
+
+
+async def cmd_days_file(message):
+    if not await _guard(message):
+        return
+    if not await daybook.load(ctx.redis):
+        await message.answer("⚠️ Таблица не прочиталась, попробуй ещё раз через минуту.")
+        return
+    await message.answer_document(types.BufferedInputFile(daybook.xlsx(), filename=f"balans_{daybook.day_of(time.time())}.xlsx"),
+                                  caption="📅 Баланс и прибыль по дням")
+
+
 # ---------- полный отчёт: считается сам раз в час, показывается сразу ----------
 
 STATS_EVERY = 3600
@@ -12235,7 +12283,8 @@ async def _stats_show(message):
     msk = datetime.datetime.fromtimestamp(_stats["t"], datetime.timezone(datetime.timedelta(hours=3)))
     msgs = list(_stats["msgs"])
     msgs[-1] += f"\n🕐 Посчитан в {msk:%H:%M} ({_ago(_stats['t'])} назад), обновляется раз в час"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔄 Посчитать заново", callback_data="p:do:statsnow")],
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📅 По дням", callback_data="p:days"),
+                                                InlineKeyboardButton(text="🔄 Посчитать заново", callback_data="p:do:statsnow")],
                                                [InlineKeyboardButton(text="📦 Данные и выгрузка", callback_data="p:stats"),
                                                 InlineKeyboardButton(text="🏠 Главная", callback_data="p:home")]])
     for i, m in enumerate(msgs):
@@ -12482,6 +12531,10 @@ async def build_stats(say=None):
     (usdt, cap_parts, cap_err), (coins_usd, coin_places, coin_items, coin_err) = await asyncio.gather(
         usdt_capital(patient=True, htx_bal=hb2), coins_capital(hb, gb, bxb))
     capital = usdt + coins_usd
+    if await daybook.load(ctx.redis):
+        daybook.add_read(capital, coins_usd, cap_err or coin_err or hb2 is None or gb2 is None or (with_bx and bxb2 is None))
+        daybook.add_pnl(daybook.pnl_by_day(books, arb.get("gas_log")), bool(problems))
+        await daybook.save(ctx.redis)
     shown = [x for x in coin_items if x[2] >= 1][:12]
     rest = coins_usd - sum((x[2] for x in shown), D(0))
     coins_txt = [f"{c} {_money(v)}$ ({w})" for c, q, v, w in shown] + ([f"мелочь {_money(rest)}$"] if rest >= D("0.01") else [])
@@ -15340,7 +15393,7 @@ async def capital_log_loop():
                 row["gate_err"] = _err(e)[:80]
             if time.time() - last_full >= CAP_FULL_EVERY:
                 last_full = time.time()
-                total, parts, errs = await usdt_capital(patient=True)
+                total, parts, errs = await day_read()
                 row.update(total=float(total), parts={k: float(v) for k, v in parts}, errs=errs or None)
             datalog.log.add("cap", row)
         except Exception as e:
@@ -15951,6 +16004,7 @@ BOT_COMMANDS = [
     ("arb_help", "Автоарбитраж: помощь"),
     ("arb_list", "Список монет в автоарбитраже"),
     ("arb_stats", "Сделки и прибыль за сутки / неделю / месяц"),
+    ("arb_days", "Баланс и прибыль по дням, таблица"),
     ("server", "Сервер: до какого числа оплачен, напоминания"),
     ("arb_add", "Добавить монету: PEPE 3 bsc [проба$]"),
     ("arb_del", "Убрать монету из автоарбитража"),

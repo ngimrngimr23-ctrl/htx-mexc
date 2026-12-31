@@ -544,7 +544,7 @@ async def scr_stats(arg=""):
     if by:
         lines.append("За неделю: " + ", ".join(f"{c} {float(p):+.1f}$" for c, p in sorted(by.items(), key=lambda i: -abs(i[1]))[:8]))
     lines.append("\nПолный отчёт — по истории бирж вместе с твоими ручными сделками. Обновляется сам раз в час.")
-    return "\n".join(lines), _kb([_b("🧾 Полный отчёт", "p:do:fullstats")],
+    return "\n".join(lines), _kb([_b("📅 По дням", "p:days"), _b("🧾 Полный отчёт", "p:do:fullstats")],
                                  [_b("📦 Данные за 7 дней", "p:do:data7"), _b("📦 За 20 дней", "p:do:data20")], [HOME])
 
 
@@ -688,7 +688,7 @@ async def add_net(message, query, chain_id=None):
 
 
 SCREENS = {"nets": scr_nets, "net": scr_net, "home": scr_home, "coins": scr_coins, "coin": scr_coin, "auto": scr_auto, "money": scr_money, "sig": scr_sig,
-           "sigmore": scr_sigmore, "bl": scr_bl, "halal": scr_halal, "set": scr_set, "extra": scr_extra, "stats": scr_stats}
+           "sigmore": scr_sigmore, "bl": scr_bl, "halal": scr_halal, "set": scr_set, "extra": scr_extra, "stats": scr_stats, "days": A.days_screen}
 
 
 async def show(message, name, arg="", edit=False, note=""):
@@ -1078,6 +1078,7 @@ async def do(callback, what, coin):
     else:
         f, args = {"keys": (A.cmd_key, ""), "wallet": (A.cmd_wallet, None), "server": (A.cmd_server, ""), "ex": (S.ex_cmd, None),
                    "debug": (S.debug_cmd, None), "status": (S.status_cmd, None), "fullstats": (A.cmd_stats, None), "statsnow": (A.cmd_stats_now, None),
+                   "daysfile": (A.cmd_days_file, None),
                    "data7": (dataexport.cmd_data, "7"), "data20": (dataexport.cmd_data, "20")}[what]
         await _run(f, v, args)
         return None
