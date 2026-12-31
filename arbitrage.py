@@ -10066,7 +10066,10 @@ async def sell_step(d, alarm):
     if not s and not has_more and not d["buying"] and not d["forwarding"] \
             and d["batches"] and all(b["ok"] and b["fwd"] for b in d["batches"]):
         left = _dd(d, "forwarded") - _dd(d, "sold_qty")
-        if left * breakeven < info["min_value"] * 2 and _dd(d, "sold_qty") > 0:
+        # Чего на бирже ещё нет, то едет: маленькую последнюю партию (THETA 30.12, 75 шт.) принимали за хвост и бросали в пути.
+        coming = (left - max(new, D(0))) * breakeven >= D("0.2") and left > _dd(d, "forwarded") * D("0.002") \
+            and time.time() - max(b.get("fwd_at") or 0 for b in d["batches"]) < TAIL_WAIT_SEC
+        if left * breakeven < info["min_value"] * 2 and _dd(d, "sold_qty") > 0 and not coming:
             # Непроданный хвост меньше минимального ордера Gate — продать его нельзя, сделка закончена.
             d["sell_dust"] = True
         elif 0 < new and max(left, new) * breakeven < info["min_value"] and time.time() - max(
@@ -10316,6 +10319,13 @@ async def left_loop():
                 arb["left_seed"] = 2
                 if (arb.get("coins") or {}).get("CORE"):
                     arb.setdefault("left", {}).setdefault("gate:CORE", {"q": "1749", "cost": "13.66"})
+            if arb["left_seed"] < 3:  # последние партии, брошенные в пути 30.12 (TLOS — две, THETA — одна): дошли, но не проданы
+                arb["left_seed"] = 3
+                for key, q, cost in (("bybit:THETA", "75.38", "7.62"), ("bingx:TLOS", "745.97", "4.78")):
+                    if key.split(":")[1] in (arb.get("coins") or {}):
+                        r = arb.setdefault("left", {}).setdefault(key, {"q": "0", "cost": "0"})
+                        r["q"], r["cost"] = str(D(r["q"]) + D(q)), str(D(r["cost"]) + D(cost))
+                await save()
             for key in list(arb.get("left") or {}):
                 try:
                     await left_step(key)
@@ -10331,6 +10341,9 @@ UNSETTLED_GIVE_UP_SEC = 2 * 86400  # и сколько всего ждать
 def _px(usd, qty):
     """Средняя цена: 5 значащих цифр без экспоненты (у NFT цена 0.00000015771)."""
     return dstr(D(f"{D(usd) / D(qty):.4e}")) if D(qty) > 0 else "?"
+
+
+TAIL_WAIT_SEC = 3 * 3600  # сколько ждать зачисления маленькой последней партии
 
 
 @by_deal
@@ -10381,6 +10394,10 @@ async def finish_deal(d, recheck=False):
     if out_q > 0 and fwd > 0 and sold < fwd * D("0.97"):
         cost = cost * sold / fwd  # часть монет вывели с Gate — итог только по проданной на Gate доле
         out_note = f"\nИтог — по проданной на Gate доле (её закупка {fmt(cost)}$)." + out_note
+    elif out_q <= 0 and fwd > 0 and not d.get("sell_manual") and sold < fwd * D("0.97"):
+        cost = cost * sold / fwd  # непроданное не пропало: в убыток его не пишем
+        out_note = (f"\n📦 Не продано {fmt(fwd - sold)} шт. (закупка {fmt((full_cost - cost).quantize(D('0.01')))}$) — остались на Gate, "
+                    f"продам отдельно. В итог они не входят.")
     d["sold_qty"] = str(sold)
     mine = _dd(d, "qty")
     if fwd > mine * D("1.01") and sold > mine * D("1.01"):
