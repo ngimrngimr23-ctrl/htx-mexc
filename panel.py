@@ -124,6 +124,7 @@ P = {
     "floor": ("a", "floor_pct", "Убыток не больше", "%", 0, 50, False, "ниже безубытка минус столько не продавать"),
 
     "spike": ("a", "spike_pct", "Рывок от", "%", 0, 100, False, "рост на Gate за минуту; после него 30 мин. нужен спред больше, 0 — выкл"),
+    "range": ("a", "range_share", "Доля размаха за час", "%", 0, 100, False, "чем сильнее цена скакала за час, тем больше нужен спред: при 20% и размахе 20% — от 3.5% чистыми; 0 — выкл"),
     "median": ("a", "auto_median_share", "Рынок дешевле Gate до", "%", 0, 100, False, "часть спреда; больше — дорого только на Gate, не беру"),
     "mexc": ("a", "mexc_check", "Сверка с MEXC", None, None, None, None, "спред должен быть и до MEXC"),
 
@@ -143,7 +144,7 @@ GROUPS = {
     "buy": ("🟢 Покупка", ("depth", "forcemin", "poll", "bingx")),
     "out": ("📤 Вывод с HTX", ("batch", "fastwd", "fastwdtrx", "check")),
     "sell": ("💰 Продажа", ("htxsell", "step", "interval", "floor")),
-    "guard": ("🛡 Защита от пампов", ("spike", "median", "mexc")),
+    "guard": ("🛡 Защита от пампов", ("spike", "range", "median", "mexc")),
     "amb": ("🎣 Заявки на HTX", ("ambush", "small", "smallmax", "liveusd", "livemax", "livegap")),
 }
 SIG = ("sp", "v", "cd", "mt", "mp", "ss", "dir", "tr")
@@ -169,7 +170,7 @@ def _shown(k):
 
 async def _put(k, v):
     _store(k)[P[k][1]] = v
-    if k == "spike":
+    if k in ("spike", "range"):
         A._spike.clear()
     if P[k][0] == "s":
         S.schedule_save()
