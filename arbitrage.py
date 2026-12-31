@@ -3680,6 +3680,22 @@ async def mina_send_all(to, memo=None, only=None):
 MINA_PROBE = D(5)  # на адрес биржи, которого ещё нет в сети: 1 MINA сеть заберёт за открытие счёта
 
 
+async def mina_probe_seen(coin, p):
+    """Биржа показала пробный перевод в твоих депозитах — адрес твой, подтверждений можно не ждать. Только Gate."""
+    if (VENUE.get() or "gate") != "gate" or p["tx"] == "?":
+        return False
+    try:
+        rows = await gate_req("GET", "/wallet/deposits", {"currency": coin.upper(), "from": int(p["t"]) - 600, "to": int(time.time()), "limit": 50}) or []
+    except ExchangeError as e:
+        print(f"[arb] {coin}: депозиты Gate не прочитал: {_err(e)[:150]}", flush=True)
+        return False
+    seen = [(str(x.get("status")), str(x.get("amount")), str(x.get("txid"))[:12]) for x in rows]
+    if seen != p.get("seen"):
+        p["seen"] = seen
+        print(f"[arb] {coin}: депозиты на Gate после пробы: {seen}", flush=True)
+    return any(str(x.get("txid") or "").strip() == p["tx"] and str(x.get("status")).upper() not in ("CANCEL", "FAIL", "INVALID") for x in rows)
+
+
 async def mina_probe_ok(coin, address, memo):
     """Можно ли отправлять всё на этот адрес биржи. Адрес уже есть в сети — да. Ещё нет — сначала пробная сумма (одна на
     адрес, запись — до отправки), и только когда биржа её зачислит, остальное."""
@@ -3708,10 +3724,10 @@ async def mina_probe_ok(coin, address, memo):
                          + (f" (memo <code>{html.escape(str(memo))}</code>)" if memo else " (без memo)")
                          + f"\nОстальное — когда биржа их зачислит.\ntx: <code>{p['tx']}</code>")
         await save()
-    if await gate_total(coin) - D(p["base"]) >= MINA_PROBE * D("0.5"):
+    if await gate_total(coin) - D(p["base"]) >= MINA_PROBE * D("0.5") or await mina_probe_seen(coin, p):
         p["ok"] = True
         await save()
-        await notify(f"✅ <b>{coin}</b>: {there} зачислил пробный перевод за {_dur(time.time() - p['t'])} — отправляю остальное.")
+        await notify(f"✅ <b>{coin}</b>: {there} увидел пробный перевод за {_dur(time.time() - p['t'])} — отправляю остальное.")
         return True
     if time.time() - p["t"] > 3 * 3600:
         await note_once(f"minaprobe:{address}", f"⚠️ <b>{coin}</b>: {there} за 3 часа не зачислил пробный перевод <code>{p['tx']}</code>. "
