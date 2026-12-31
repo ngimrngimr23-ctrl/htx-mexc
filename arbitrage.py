@@ -14306,6 +14306,8 @@ async def cmd_arb_stop(message: types.Message, command: CommandObject):
         await message.answer(f"ℹ️ <b>{coin}</b>: нет ни сделки, ни заявки, и в списке её нет.", parse_mode="HTML")
         return
     arb.setdefault("stopped", {})[coin] = time.time()
+    for k in ("force_until", "force_pct", "force_ratio"):
+        (arb["coins"].get(coin) or {}).pop(k, None)  # 🛑 отменяет и начатое окно ⚡
     if d and d.get("buying"):
         d["stop_req"] = True
         d.pop("preempt", None)

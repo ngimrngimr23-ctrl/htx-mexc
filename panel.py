@@ -350,7 +350,8 @@ async def scr_coin(arg=""):
     c = A.arb.get("carry", {}).get(coin)
     rows, lines, htx_bids = [], [], None
     if cfg:
-        lines.append(f"🪙 <b>{coin}</b> · покупаю от <b>{cfg['pct']:g}%</b> · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {' / '.join(['Gate'] + [A.venue_title(v) for v in A.AUTO_VENUES if A.venue_key(v)]) + ', где выгоднее' if auto else venue}")
+        lines.append(f"🪙 <b>{coin}</b> · " + (f"🛑 <b>не покупаю</b> (было от {cfg['pct']:g}%)" if A.coin_paused(coin) else f"покупаю от <b>{cfg['pct']:g}%</b>")
+                     + f" · сеть {A.NET_TITLES.get(cfg['net'], cfg['net'])} · продаю на {' / '.join(['Gate'] + [A.venue_title(v) for v in A.AUTO_VENUES if A.venue_key(v)]) + ', где выгоднее' if auto else venue}")
         others = [v for v in A.AUTO_VENUES if A.venue_key(v)]
         if others and cfg.get("net"):
             async def secs(v):
@@ -372,7 +373,7 @@ async def scr_coin(arg=""):
                 lines.append(f"Спред сейчас: <b>{float(sp):+.2f}%</b> (HTX {fmt(ha[0][0])} → {venue} {fmt(gb[0][0])})")
             except Exception as e:
                 lines.append(f"Спред сейчас: не узнал ({html.escape((str(e) or type(e).__name__)[:80])})")
-        if cfg.get("force_until", 0) > time.time():
+        if cfg.get("force_until", 0) > time.time() and not A.coin_paused(coin):
             lines.append(f"⚡ Ещё {int((cfg['force_until'] - time.time()) // 60) + 1} мин. покупаю от {cfg['force_pct']:g}%")
     else:
         lines.append(f"🪙 <b>{coin}</b> — в автоарбитраже её нет.")
@@ -397,7 +398,7 @@ async def scr_coin(arg=""):
         lines.append(f"🎣 Заявка на HTX: {fmt(D(o['qty']))} шт. по {fmt(D(o['price']))}")
     stopped = A.coin_paused(coin)
     if stopped:
-        lines.append("🛑 Не покупаю, пока не включишь обратно.")
+        lines.append("🛑 Не покупаю. Включить обратно — «▶️ Снова покупать» или ⚡.")
     elif cfg and not d:
         w = A.why_not.get(coin)
         if w and time.time() - w[0] < 1800:
