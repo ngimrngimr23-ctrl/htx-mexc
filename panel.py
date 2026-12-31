@@ -129,6 +129,10 @@ P = {
     "rise4": ("a", "rise4_share", "Рост за 4 часа", "%", 0, 100, False, "быстрые сети, рост от 10%: при 25% и росте 20% нужно 5%; 0 — выкл"),
     "riseslow": ("a", "riseslow_share", "Рост за час, медленные", "%", 0, 100, False, "Waves, Tron, Mina: монеты едут 1–2 часа; при 50% и росте 20% нужно 10%; 0 — выкл"),
     "rise4slow": ("a", "rise4slow_share", "Рост за 4 часа, медленные", "%", 0, 100, False, "Waves, Tron, Mina: при 30% и росте 20% нужно 6%; 0 — выкл"),
+    "rise8": ("a", "rise8_share", "Рост за 8 часов", "%", 0, 100, False, "быстрые сети, рост от 15%: при 15% и росте 20% нужно 3%; 0 — выкл"),
+    "rise24": ("a", "rise24_share", "Рост за сутки", "%", 0, 100, False, "быстрые сети, рост от 20%: при 5% и росте 40% нужно 2%; 0 — выкл"),
+    "rise8slow": ("a", "rise8slow_share", "Рост за 8 часов, медленные", "%", 0, 100, False, "Waves, Tron, Mina: при 20% и росте 20% нужно 4%; 0 — выкл"),
+    "rise24slow": ("a", "rise24slow_share", "Рост за сутки, медленные", "%", 0, 100, False, "Waves, Tron, Mina: при 10% и росте 40% нужно 4%; 0 — выкл"),
     "range": ("a", "range_share", "Доля размаха за час", "%", 0, 100, False, "чем сильнее цена скакала за час, тем больше нужен спред: при 20% и размахе 20% — от 3.5% чистыми; 0 — выкл"),
     "median": ("a", "auto_median_share", "Рынок дешевле Gate до", "%", 0, 100, False, "часть спреда; больше — дорого только на Gate, не беру"),
     "mexc": ("a", "mexc_check", "Сверка с MEXC", None, None, None, None, "спред должен быть и до MEXC"),
@@ -149,7 +153,7 @@ GROUPS = {
     "buy": ("🟢 Покупка", ("depth", "accum", "forcemin", "poll", "bingx")),
     "out": ("📤 Вывод с HTX", ("batch", "fastwd", "fastwdtrx", "check")),
     "sell": ("💰 Продажа", ("htxsell", "step", "interval", "floor")),
-    "guard": ("🛡 Защита от пампов", ("spike", "rise", "rise4", "riseslow", "rise4slow", "range", "median", "mexc")),
+    "guard": ("🛡 Защита от пампов", ("spike", "rise", "rise4", "rise8", "rise24", "riseslow", "rise4slow", "rise8slow", "rise24slow", "range", "median", "mexc")),
     "amb": ("🎣 Заявки на HTX", ("ambush", "small", "smallmax", "liveusd", "livemax", "livegap")),
 }
 SIG = ("sp", "v", "cd", "mt", "mp", "ss", "dir", "tr")
