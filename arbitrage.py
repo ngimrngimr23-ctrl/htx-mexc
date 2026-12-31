@@ -3698,20 +3698,36 @@ async def mina_send_all(to, memo=None, only=None):
 MINA_PROBE = D(5)  # на адрес биржи, которого ещё нет в сети: 1 MINA сеть заберёт за открытие счёта
 
 
+async def _venue_deposits(coin, since):
+    """Депозиты монеты на бирже продажи, вместе с ещё не зачисленными: [(статус, сумма, tx, отклонён ли)]."""
+    where, ms = VENUE.get() or "gate", int(since * 1000)
+    if where == "bybit":
+        rows = (await by_req("/v5/asset/deposit/query-record", {"coin": coin.upper(), "startTime": ms, "limit": 50})).get("rows") or []
+        return [(str(x.get("status")), str(x.get("amount")), str(x.get("txID") or ""), str(x.get("status")) == "4") for x in rows]
+    if where == "bingx":
+        r = await bx_req("/openApi/api/v3/capital/deposit/hisrec", {"coin": coin.upper(), "startTime": ms, "limit": 100})
+        rows = (r.get("data") or r.get("list") or []) if isinstance(r, dict) else r or []
+        return [(str(x.get("status")), str(x.get("amount")), str(x.get("txId") or ""), str(x.get("status")) not in ("0", "1", "6")) for x in rows]
+    rows = await gate_req("GET", "/wallet/deposits", {"currency": coin.upper(), "from": int(since), "to": int(time.time()), "limit": 50}) or []
+    return [(str(x.get("status")), str(x.get("amount")), str(x.get("txid") or ""),
+             str(x.get("status")).upper() in ("CANCEL", "FAIL", "INVALID")) for x in rows]
+
+
 async def mina_probe_seen(coin, p):
-    """Биржа показала пробный перевод в твоих депозитах — адрес твой, подтверждений можно не ждать. Только Gate."""
-    if (VENUE.get() or "gate") != "gate" or p["tx"] == "?":
+    """Биржа показала пробный перевод в твоих депозитах — адрес твой, подтверждений можно не ждать."""
+    if p["tx"] == "?":
         return False
+    there = venue_title(VENUE.get())
     try:
-        rows = await gate_req("GET", "/wallet/deposits", {"currency": coin.upper(), "from": int(p["t"]) - 600, "to": int(time.time()), "limit": 50}) or []
-    except ExchangeError as e:
-        print(f"[arb] {coin}: депозиты Gate не прочитал: {_err(e)[:150]}", flush=True)
+        rows = await _venue_deposits(coin, p["t"] - 600)
+    except Exception as e:  # список не прочитался — дождёмся зачисления на баланс, как обычно
+        print(f"[arb] {coin}: депозиты {there} не прочитал: {_err(e)[:150]}", flush=True)
         return False
-    seen = [(str(x.get("status")), str(x.get("amount")), str(x.get("txid"))[:12]) for x in rows]
+    seen = [[st, amount, tx[:12]] for st, amount, tx, _ in rows]
     if seen != p.get("seen"):
         p["seen"] = seen
-        print(f"[arb] {coin}: депозиты на Gate после пробы: {seen}", flush=True)
-    return any(str(x.get("txid") or "").strip() == p["tx"] and str(x.get("status")).upper() not in ("CANCEL", "FAIL", "INVALID") for x in rows)
+        print(f"[arb] {coin}: депозиты на {there} после пробы: {seen}", flush=True)
+    return any(tx.strip() == p["tx"] and not bad for _, _, tx, bad in rows)
 
 
 async def mina_probe_ok(coin, address, memo):
