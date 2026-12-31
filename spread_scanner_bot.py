@@ -609,13 +609,112 @@ async def noop_button(callback: types.CallbackQuery):
     await callback.answer()
 
 
+BL_RECHECK_PAUSE = 4.0  # между вопросами халяль-боту: спрашиваем с обычного аккаунта, частить нельзя
+_bl_recheck = {"on": False}
+
+
+async def bl_recheck():
+    """Перепроверяет чёрный список: монеты из него сканер пропускает раньше халяль-проверки, поэтому сами они заново
+    не спрашиваются никогда. Ничего не возвращает само: итог — сообщением с кнопками (часть монет ты мог убрать сюда
+    не из-за халяльности). Свежие вердикты берёт из кэша, поэтому после перезапуска продолжает, а не начинает сначала."""
+    if _bl_recheck["on"]:
+        return None
+    _bl_recheck["on"] = True
+    try:
+        coins, out = sorted(p[:-4] for p in blacklist), {}
+        for attempt in range(2):
+            for coin in coins:
+                if coin in out and not out[coin].get("transient"):
+                    continue
+                if f"{coin}USDT" not in blacklist:
+                    out.pop(coin, None)
+                    continue
+                v = halal_checker.cached(coin) if not attempt else None
+                if v is None or v.get("transient"):
+                    for _ in range(60):  # Telegram просит подождать или юзербот переподключается
+                        if halal_checker.ready and not ub.cooldown_left():
+                            break
+                        await asyncio.sleep(min(60, max(5, ub.cooldown_left())))
+                    v = await halal_checker.check(coin, fresh=True)
+                    await asyncio.sleep(BL_RECHECK_PAUSE)
+                out[coin] = v
+        groups = {"halal": [], "none": [], "haram": [], "silent": []}
+        for coin, v in out.items():
+            groups["halal" if v["status"] == halal.HALAL else "haram" if v["status"] == halal.HARAM else
+                   "none" if v.get("no_ruling") else "silent"].append(coin)
+        settings["bl_found"] = {"halal": groups["halal"], "none": groups["none"]}
+        settings["bl_rechecked"] = time.time()
+        schedule_save()
+        return groups
+    finally:
+        _bl_recheck["on"] = False
+
+
+def bl_report(g):
+    names = lambda k: html.escape(", ".join(g[k]) or "нет")
+    text = (f"🕌 <b>Перепроверил чёрный список: {sum(map(len, g.values()))}</b>\n\n"
+            f"✅ <b>Халяль ({len(g['halal'])}):</b> {names('halal')}\n\n"
+            f"❔ <b>Хукма нет ({len(g['none'])}):</b> {names('none')}\n\n"
+            f"❌ <b>Харам или сомнительные ({len(g['haram'])}):</b> {names('haram')}"
+            + (f"\n\n💤 <b>Бот не ответил ({len(g['silent'])}):</b> {names('silent')}" if g["silent"] else "")
+            + "\n\nСам ничего не возвращал: какие-то монеты ты мог убрать сюда по другой причине."
+            + ("\nМонеты без хукма после возврата всё равно не торгуются: раз в сутки спрашиваю о них заново, "
+               "и только если станут халяль — пойдут сигналы." if g["none"] and settings["halal_only"] else ""))
+    rows = [[InlineKeyboardButton(text=f"{t} ({len(g[k])})", callback_data=f"blret:{k}")]
+            for k, t in (("halal", "✅ Вернуть халяльные"), ("none", "❔ Вернуть те, где нет хукма")) if g[k]]
+    return text, InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def bl_recheck_send():
+    g = await bl_recheck()
+    if g is None or not settings["chat_id"]:
+        return
+    text, kb = bl_report(g)
+    await _send_alert(settings["chat_id"], text, kb)
+
+
+async def bl_recheck_once():
+    """Один раз после обновления — без команды."""
+    if settings.get("bl_rechecked") or not blacklist or not state_loaded["ok"]:
+        return
+    for _ in range(60):
+        if halal_checker.ready:
+            return await bl_recheck_send()
+        await asyncio.sleep(10)
+
+
+@dp.callback_query(lambda c: (c.data or "").startswith("blret:"))
+async def bl_return_button(callback: types.CallbackQuery):
+    kind = callback.data[6:]
+    coins = [c for c in (settings.get("bl_found") or {}).get(kind) or [] if f"{c}USDT" in blacklist]
+    if kind == "halal":  # вердикт мог смениться, пока кнопка ждала
+        coins = [c for c in coins if (halal_checker.cache.get(c) or {}).get("status") == halal.HALAL]
+    blacklist.difference_update(f"{c}USDT" for c in coins)  # halal_ignore не трогаем: станет харам — снова заблокирует
+    schedule_save()
+    await callback.answer(f"Вернул: {len(coins)}" if coins else "Уже возвращены")
+    if coins and callback.message:
+        await callback.message.answer(f"✅ Вернул из чёрного списка ({len(coins)}): {html.escape(', '.join(coins))}\n"
+                                      f"Осталось в нём: {len(blacklist)}. Убрать обратно: /b МОНЕТА", parse_mode="HTML")
+
+
 @dp.message(Command("bl"))
-async def list_blacklist(message: types.Message):
+async def list_blacklist(message: types.Message, command: CommandObject = None):
+    if command and (command.args or "").strip().lower() == "check":
+        if not halal_checker.ready:
+            await message.answer(f"⚠️ Юзербот: {html.escape(ub.describe())}")
+        elif _bl_recheck["on"]:
+            await message.answer("⏳ Уже перепроверяю чёрный список, итог пришлю сюда.")
+        else:
+            await message.answer(f"⏳ Перепроверяю чёрный список ({len(blacklist)}), это минут 10–15. Итог пришлю сюда.")
+            t = asyncio.create_task(bl_recheck_send())
+            _background_tasks.add(t)
+            t.add_done_callback(_background_tasks.discard)
+        return
     if not blacklist:
         await message.answer("🚫 Чёрный список пуст")
         return
     coins = "\n".join(f"• {p}" for p in sorted(blacklist))
-    await message.answer(f"🚫 <b>Чёрный список ({len(blacklist)}):</b>\n{coins}", parse_mode="HTML")
+    await message.answer(f"🚫 <b>Чёрный список ({len(blacklist)}):</b>\n{coins}\n\nПерепроверить на халяльность: /bl check", parse_mode="HTML")
 
 
 def ex_menu_text():
@@ -3071,6 +3170,9 @@ async def main():
         ub_task = asyncio.create_task(ub.keep_connected())  # не задерживает старт; не вышло — повторит
         _background_tasks.add(ub_task)
         ub_task.add_done_callback(_background_tasks.discard)
+        bl_task = asyncio.create_task(bl_recheck_once())
+        _background_tasks.add(bl_task)
+        bl_task.add_done_callback(_background_tasks.discard)
         old_chat = asyncio.create_task(chatlog.backfill(ub, (await bot.get_me()).username))
         _background_tasks.add(old_chat)
         old_chat.add_done_callback(_background_tasks.discard)
