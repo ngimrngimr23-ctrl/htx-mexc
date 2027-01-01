@@ -14464,6 +14464,19 @@ async def _signals_key(message, args):
         out = await signalbot.off()
         return await message.answer("🗑 Сигналы платного бота отключил, ключ удалил. " + (
             "Из второго аккаунта вышел." if out else "Закрой вход сам: Telegram второго аккаунта → Настройки → Устройства."))
+    if len(args) == 1 and re.fullmatch(r"@\w{4,32}", args[0]):
+        async def say(me):
+            await message.answer(f"✅ Подключил {me}. Читаю только чат {args[0]}, ничего не отправляю и сделок по нему не делаю. "
+                                 "Историю дочитаю за несколько минут: /arb_key signals")
+        try:
+            code = await signalbot.new_login(args[0], say)
+        except Exception as e:
+            return await message.answer(f"❌ Ссылку не сделал: {html.escape(str(e)[:150])}", parse_mode="HTML")
+        return await message.answer(
+            f"🔐 Вход второго аккаунта, чтобы читать {args[0]}. Кнопка откроет страницу на твоём сервере: введи там номер и код. "
+            "Ссылка работает 20 минут. Никому её не пересылай, а код из Telegram вводи только на этой странице.",
+            reply_markup=types.InlineKeyboardMarkup(inline_keyboard=[[types.InlineKeyboardButton(
+                text="🔐 Войти", url=f"https://{SERVER_NAME}/ops/signin/{code}")]]))
     if len(args) == 4 and args[0].isdigit():
         wait = await message.answer(f"⏳ Подключаю второй аккаунт… {gone}")
         try:
@@ -14474,7 +14487,7 @@ async def _signals_key(message, args):
         return await wait.edit_text(f"✅ Подключил {html.escape(me)}. Читаю только чат {html.escape(args[3])}, ничего не отправляю и сделок по нему "
                                     f"не делаю. Историю дочитаю за несколько минут: /arb_key signals. {gone}", parse_mode="HTML")
     await message.answer(f"📡 Сигналы платного бота: {html.escape(signalbot.describe())}\n{gone}\n"
-                         "Подключить: <code>/arb_key signals API_ID API_HASH СЕССИЯ @бот</code>\n"
+                         "Подключить: <code>/arb_key signals @имя_бота</code>\n"
                          "Отключить: <code>/arb_key signals off</code>", parse_mode="HTML")
 
 

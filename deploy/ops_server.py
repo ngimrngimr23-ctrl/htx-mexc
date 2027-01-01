@@ -10,15 +10,18 @@
   GET /ops/check                        доступ к API бирж и Telegram с этого сервера
   /ops/upload/<код>                     страница загрузки файла с данными бота (единственное, что пишет на диск): код
                                         одноразовый, его выдаёт бот командой /upload, файл попадает только боту
+  /ops/signin/<код>                     вход второго аккаунта Telegram (одноразовый код выдаёт бот, страницу отдаёт он же)
 Заголовок: Authorization: Bearer <токен из /etc/htx-ops/token>.
 """
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import pwd
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -30,6 +33,7 @@ from urllib.parse import parse_qs
 APP = "/opt/htx-mexc"
 CHAT = "/var/lib/htx-bot/chat.jsonl"
 CHAT_OLD = "/var/lib/htx-bot/history.jsonl"
+SIGNIN = "/var/lib/htx-bot/signin.sock"
 SIGNALS = "/var/lib/htx-bot/signals.jsonl"
 CHAT_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TOKEN = open("/etc/htx-ops/token").read().strip()
@@ -174,7 +178,31 @@ class Handler(BaseHTTPRequestHandler):
             UP_LOCK.release()
         return self._send(200, {"text": "Готово. Файл у бота, результат он напишет в чат."})
 
+    def _signin(self, code):
+        """Страница входа второго аккаунта: её отдаёт сам бот через сокет (signalbot.py), здесь только передаём."""
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            size = -1
+        if not re.fullmatch(r"[A-Za-z0-9_-]{43}", code) or not 0 <= size <= 2000:
+            self.close_connection = True
+            return self._send(404, {"text": "Ссылка неверная."})
+        conn = http.client.HTTPConnection("localhost", timeout=90)
+        try:
+            conn.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            conn.sock.settimeout(90)
+            conn.sock.connect(SIGNIN)
+            conn.request(self.command, "/" + code, self.rfile.read(size) if size else None)
+            r = conn.getresponse()
+            return self._send(r.status, r.read(100_000).decode(), r.headers.get_content_type())
+        except (OSError, http.client.HTTPException):
+            return self._send(503, {"text": "Бот не отвечает (перезапускается?). Возьми в боте новую ссылку."})
+        finally:
+            conn.close()
+
     def do_POST(self):
+        if self.path.startswith("/ops/signin/"):
+            return self._signin(self.path[len("/ops/signin/"):])
         if self.path.startswith("/ops/upload/"):
             return self._upload(self.path[len("/ops/upload/"):])
         self.close_connection = True
@@ -191,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.startswith("/ops/signin/"):
+            return self._signin(self.path[len("/ops/signin/"):])
         if self.path.startswith("/ops/upload/"):
             return self._upload(self.path[len("/ops/upload/"):])
         auth = self.headers.get("Authorization", "")
