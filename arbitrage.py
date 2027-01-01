@@ -7308,6 +7308,8 @@ async def try_start(coin, cfg, opp, check_only=False, ignore_funds=False):
         there = venue_title(VENUE.get())
         # Адрес и счёт проверяем до покупки: иначе монеты встали бы на кошельке бота.
         try:
+            if VENUE.get() == "bingx" and await bx_sell_blocked():
+                raise ExchangeError("у ключа BingX нет права Universal Transfer (переводы между счетами) — продать там не смогу")
             _a, memo = await gate_deposit_address(coin, res["gate_net"])
             await gate_free(coin)
             if memo and cfg["net"] not in MEMO_NETS:
@@ -9281,6 +9283,8 @@ def venue_auto(coin):
 async def _venue_offer(v, d, bal):
     """Что даст биржа v за монеты сделки: (сколько $, срок депозита) или None — туда нельзя или невыгодно мало."""
     coin, cfg = d["coin"], d["cfg"]
+    if v == "bingx" and await bx_sell_blocked():
+        return None
     with in_venue(v):
         nets, info, book, t = await asyncio.gather(gate_networks(coin), gate_symbol(gsym(coin)), gate_depth(gsym(coin)),
                                                    dep_secs(v, coin, cfg["net"]))
@@ -9760,6 +9764,37 @@ async def bxs_account(asset):
     return free + fund, locked
 
 
+async def _bx_fund_to_spot(asset, amount):
+    """Fund → Spot на BingX. Нет права у ключа — запоминаем: пока не дадут, на BingX монеты не везём (продать их там нельзя)."""
+    try:
+        await bx_req("/openApi/api/asset/v1/transfer", {"fromAccount": "fund", "toAccount": "spot", "asset": asset, "amount": dstr(amount)}, "POST")
+    except ExchangeError as e:
+        if re.search(r"100004|Permission denied", str(e)):
+            arb["bx_no_transfer"] = time.time()
+            await save()
+        raise
+    if arb.pop("bx_no_transfer", None):
+        await save()
+
+
+async def bx_sell_blocked():
+    """Ключ BingX не может переводить Fund → Spot, а депозиты падают на Fund. Раз в 10 мин. пробуем перевести 0.01 USDT между
+    своими счетами: вышло или отказ уже не из-за прав — снова можно."""
+    t = arb.get("bx_no_transfer")
+    if not t:
+        return False
+    if time.time() - t < 600:
+        return True
+    try:
+        await _bx_fund_to_spot("USDT", D("0.01"))
+    except Exception as e:
+        if _is_net_error(e) or _is_rate_limit(e) or arb.get("bx_no_transfer") != t:
+            return True
+        arb.pop("bx_no_transfer", None)
+        await save()
+    return False
+
+
 async def bxs_place(sym, side, tif, qty, price, cid=None):
     coin = _bxc(sym)
     if side == "sell":
@@ -9768,8 +9803,7 @@ async def bxs_place(sym, side, tif, qty, price, cid=None):
             fund = await bxs_fund(coin)
             if fund > 0:
                 try:
-                    await bx_req("/openApi/api/asset/v1/transfer", {"fromAccount": "fund", "toAccount": "spot", "asset": coin,
-                                                                    "amount": dstr(min(fund, qty - free))}, "POST")
+                    await _bx_fund_to_spot(coin, min(fund, qty - free))
                 except ExchangeError as e:
                     raise ExchangeError(f"BingX не дал перевести {coin} со счёта Fund на Spot — дай ключу право на переводы "
                                         f"между счетами или переведи сам: {e}") from None
