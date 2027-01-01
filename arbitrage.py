@@ -48,6 +48,7 @@ import datalog
 import daybook
 import exchanges
 import mina
+import signalbot
 import scanner_quality
 import spreader
 from aiogram import F, Router, types
@@ -14450,6 +14451,33 @@ def _mask(x):
     return x[:4] + "…" + x[-4:] if len(x) > 10 else "…"
 
 
+async def _signals_key(message, args):
+    """/arb_key signals API_ID API_HASH СЕССИЯ @бот — читать сигналы платного бота со второго аккаунта (signalbot.py)."""
+    gone = ""
+    if len(args) > 1:
+        try:
+            await message.delete()
+            gone = "Сообщение с ключом удалил."
+        except Exception:
+            gone = "⚠️ Сообщение с ключом удалить не смог — удали его сам."
+    if len(args) == 1 and args[0].lower() == "off":
+        out = await signalbot.off()
+        return await message.answer("🗑 Сигналы платного бота отключил, ключ удалил. " + (
+            "Из второго аккаунта вышел." if out else "Закрой вход сам: Telegram второго аккаунта → Настройки → Устройства."))
+    if len(args) == 4 and args[0].isdigit():
+        wait = await message.answer(f"⏳ Подключаю второй аккаунт… {gone}")
+        try:
+            me = await signalbot.connect(*args)
+        except Exception as e:
+            text = str(e) if isinstance(e, PermissionError) else type(e).__name__  # текст ошибки может содержать ключ
+            return await wait.edit_text(f"❌ Не подключил: {html.escape(text[:200])}. Ключ не сохранил. {gone}", parse_mode="HTML")
+        return await wait.edit_text(f"✅ Подключил {html.escape(me)}. Читаю только чат {html.escape(args[3])}, ничего не отправляю и сделок по нему "
+                                    f"не делаю. Историю дочитаю за несколько минут: /arb_key signals. {gone}", parse_mode="HTML")
+    await message.answer(f"📡 Сигналы платного бота: {html.escape(signalbot.describe())}\n{gone}\n"
+                         "Подключить: <code>/arb_key signals API_ID API_HASH СЕССИЯ @бот</code>\n"
+                         "Отключить: <code>/arb_key signals off</code>", parse_mode="HTML")
+
+
 @router.message(Command("arb_key"))
 async def cmd_key(message: types.Message, command: CommandObject):
     """Ключ Gate без доступа к Render: /arb_key gate КЛЮЧ СЕКРЕТ. Сообщение с ключом бот
@@ -14457,6 +14485,8 @@ async def cmd_key(message: types.Message, command: CommandObject):
     if not await _guard(message):
         return
     args = (command.args or "").split()
+    if args and args[0].lower() == "signals":
+        return await _signals_key(message, args[1:])
     if len(args) == 3 and args[0].lower() == "gate":
         try:
             await message.delete()  # ключ не должен висеть в переписке

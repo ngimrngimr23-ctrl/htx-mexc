@@ -6,6 +6,7 @@
   GET /ops/logs?lines=500&since=...     журнал (unit=htx-bot | htx-update | htx-ops | caddy | <имя>-bot | <имя>-update)
   GET /ops/chat[?old=1]                 последние сообщения чата с ботом и нажатия (без ключей, chatlog.py)
   GET /ops/chat?days=1                  какие дни есть в архиве чата; ?day=2026-12-26 — сам день
+  GET /ops/signals?lines=1000&skip=0    сообщения платного бота (signalbot.py), последние; skip — отступить назад
   GET /ops/check                        доступ к API бирж и Telegram с этого сервера
   /ops/upload/<код>                     страница загрузки файла с данными бота (единственное, что пишет на диск): код
                                         одноразовый, его выдаёт бот командой /upload, файл попадает только боту
@@ -29,6 +30,7 @@ from urllib.parse import parse_qs
 APP = "/opt/htx-mexc"
 CHAT = "/var/lib/htx-bot/chat.jsonl"
 CHAT_OLD = "/var/lib/htx-bot/history.jsonl"
+SIGNALS = "/var/lib/htx-bot/signals.jsonl"
 CHAT_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TOKEN = open("/etc/htx-ops/token").read().strip()
 UNITS = {"htx-bot", "htx-update", "htx-ops", "caddy"}
@@ -218,6 +220,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(20_000_000), "text/plain")
             except OSError as e:
                 return self._send(404, {"error": type(e).__name__})
+        if path == "/ops/signals":
+            try:
+                n, skip = max(1, min(int(q.get("lines", "1000")), 5000)), max(0, int(q.get("skip", "0")))
+                with os.fdopen(os.open(SIGNALS, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+                    rows = f.readlines()
+            except ValueError:
+                return self._send(400, {"error": "lines/skip"})
+            except OSError as e:
+                return self._send(404, {"error": type(e).__name__})
+            end = max(0, len(rows) - skip)
+            return self._send(200, "".join(rows[max(0, end - n):end]), "text/plain")
         if path == "/ops/check":
             return self._send(200, {name: fetch(url) for name, url in CHECKS.items()})
         if path == "/ops/logs":

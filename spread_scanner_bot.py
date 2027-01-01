@@ -26,6 +26,7 @@ import localstore
 import panel
 import scanner_quality as sq
 import spreader
+import signalbot
 import userbot
 
 # ================= НАСТРОЙКИ =================
@@ -3182,6 +3183,7 @@ async def main():
                                asyncio.create_task(localstore.keep_loop(upstash_cmd if UPSTASH_REDIS_REST_URL else None))]
             _background_tasks.update(arb_tasks_store)
         arb_tasks = await arbitrage.start()
+        signalbot.start()  # сигналы платного бота со второго аккаунта, если подключён
         await dp.start_polling(bot)
     finally:
         # Render перезапускает процесс регулярно — закрываемся аккуратно, чтобы
