@@ -5965,6 +5965,8 @@ def _ago(ts):
 async def engine_loop():
     while True:
         engine_state["last_pass"] = time.time()
+        if arb.get("bx_no_transfer") and not arb["dry_run"]:
+            spawn(bx_sell_blocked())  # право у ключа могли уже включить — не ждём подходящей монеты
         try:
             if not store["loaded"]:
                 for c in arb["coins"]:
@@ -9777,17 +9779,23 @@ async def _bx_fund_to_spot(asset, amount):
         await save()
 
 
+_bx_probe = {"t": 0.0}  # когда пробовали в последний раз — и при сбое связи не чаще раза в минуту
+
+
 async def bx_sell_blocked():
-    """Ключ BingX не может переводить Fund → Spot, а депозиты падают на Fund. Раз в 10 мин. пробуем перевести 0.01 USDT между
+    """Ключ BingX не может переводить Fund → Spot, а депозиты падают на Fund. Раз в минуту пробуем перевести 0.01 USDT между
     своими счетами: вышло или отказ уже не из-за прав — снова можно."""
     t = arb.get("bx_no_transfer")
     if not t:
         return False
-    if time.time() - t < 600:
+    if time.time() - max(t, _bx_probe["t"]) < 60:
         return True
+    _bx_probe["t"] = time.time()
     try:
         await _bx_fund_to_spot("USDT", D("0.01"))
+        print("[arb] BingX: перевод Fund → Spot прошёл, право есть — снова вожу туда монеты", flush=True)
     except Exception as e:
+        print(f"[arb] BingX: проверка перевода Fund → Spot: {_err(e)[:200]}", flush=True)
         if _is_net_error(e) or _is_rate_limit(e) or arb.get("bx_no_transfer") != t:
             return True
         arb.pop("bx_no_transfer", None)
