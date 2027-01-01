@@ -6654,8 +6654,12 @@ async def _hot_loop():
                 pct = coin_pct(cfg, c) + D("0.5")
                 await _amb_eligible(c, cfg, {"gate_bid": bid, "price": bid * _ref_ratio(cfg) / (1 + pct / 100), "pct": coin_pct(cfg, c),
                                              "spread": pct}, b["gbids"])
-                if (_amb_elig.get(c) or (0, False))[1] and _is_evm_net(cfg["net"]):
-                    await evm_decimals(cfg["net"], _amb_elig[c][2].get("token"))
+                hit = _amb_elig.get(c)
+                if hit and hit[1] and hit[2] and _is_evm_net(cfg["net"]):
+                    try:
+                        await wallet_decimals(cfg["net"], hit[2].get("token"))
+                    except Exception:
+                        pass  # спросит сама сделка
         except Exception as e:
             print(f"[быстро] подготовка монет: {_err(e)[:120]}", flush=True)
 
