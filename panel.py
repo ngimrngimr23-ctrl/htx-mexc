@@ -476,6 +476,7 @@ async def scr_money(arg=""):
         [_b(f"BingX: от {A.arb.get('bx_sweep_min', 600):g}$", "p:ask:m_bingx"), _b("BingX: " + ("✅" if A.arb.get("bx_sweep", True) else "⏸"), "p:do:mbingx")],
         [_b(f"Bybit через Arbitrum: от {float(A.arb.get('by_arb_min', 300) or 0):g}$", "p:ask:m_byarb")],
         [_b(f"Держать на HTX: {float(A.arb.get('topup_usd') or 0):g}$", "p:ask:m_htx")],
+        [_b(f"Держать на BingX: {float(A.arb.get('bx_keep') or 0):g}$", "p:ask:m_bxkeep")],
         [_b("🔑 Ключи бирж", "p:do:keys"), _b("👛 Кошельки", "p:do:wallet")],
         [_b("🖥 Сервер", "p:do:server"), _b("🔄", "p:money"), HOME])
 
@@ -719,8 +720,9 @@ ASKS = {
     "m_bingx": "💸 С какой суммы выводить USDT с BingX? Сейчас от {cur}$. Напиши число от 10",
     "m_byarb": "💸 Если Aptos на Bybit закрыт, с какой суммы выводить через Arbitrum? Сейчас от {cur}$. Напиши число от 10, 0 — не выводить",
     "m_htx": "💸 Сколько USDT держать на HTX? Сейчас {cur}$. Напиши число, 0 — не пополнять",
+    "m_bxkeep": "💸 Сколько USDT держать на BingX для покупок там? Сейчас {cur}$. Напиши число от 20, 0 — не держать",
 }
-_MONEY = {"m_gate": "gate_sweep_min", "m_bybit": "by_sweep_min", "m_bingx": "bx_sweep_min", "m_byarb": "by_arb_min", "m_htx": "topup_usd"}
+_MONEY = {"m_gate": "gate_sweep_min", "m_bybit": "by_sweep_min", "m_bingx": "bx_sweep_min", "m_byarb": "by_arb_min", "m_htx": "topup_usd", "m_bxkeep": "bx_keep"}
 
 
 async def ask(message, key, arg=""):
@@ -819,6 +821,10 @@ async def on_number(message: types.Message):
         pending.pop(message.chat.id, None)
         if key == "m_htx":
             A.arb["topup_usd"] = min(v, 1e6)
+        elif key == "m_bxkeep":
+            A.arb["bx_keep"] = max(min(v, 1e6), 20.0) if v > 0 else 0.0
+            if v <= 0:
+                A.arb.pop("bx_topup_wait", None)
         elif key == "m_byarb":
             A.arb["by_arb_min"] = max(min(v, 1e6), float(A.GATE_SWEEP_FLOOR)) if v > 0 else 0.0
         elif v <= 0:
