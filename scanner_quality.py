@@ -268,7 +268,18 @@ def unify_gate(nets):
             for n in nets or []]
 
 
-def find_route_any(buy_nets, sell_nets):
+# Монеты в собственной сети: контракта у них нет, сверять нечего. Сюда — только сверенные вручную.
+# ULTIMA (01.01.2027): у Gate одна сеть ULTIMA без контракта; 180 свечей по 4 ч. на BingX и Gate — цена одна (в среднем 0.04%).
+OWN_CHAIN = {"ULTIMA": "ULTIMA"}
+
+
+def own_chain(coin, net):
+    """Сеть биржи — собственная сеть монеты, и контракта биржа не называет."""
+    want = OWN_CHAIN.get(str(coin or "").upper())
+    return bool(want) and not str(net.get("ca") or "").strip() and want in [str(n or "").strip().upper() for n in net.get("names", [])]
+
+
+def find_route_any(buy_nets, sell_nets, coin=None):
     """То же, что find_route, но для любых двух бирж: сети в общем виде (unify_*), покупаем на первой
     (нужен вывод), продаём на второй (нужен депозит). None вместо списка — биржа сети не отдаёт.
     Возвращает state/contract/best как find_route; best = {"buy", "sell", "fee", "same_ca"}."""
@@ -285,7 +296,7 @@ def find_route_any(buy_nets, sell_nets):
         b_ids, b_ca = net_ids(*b.get("names", [])), norm_contract(b.get("ca"))
         for s in sell_nets:
             s_ids, s_ca = net_ids(*s.get("names", [])), norm_contract(s.get("ca"))
-            same_ca = bool(b_ca and s_ca and b_ca == s_ca)
+            same_ca = bool(b_ca and s_ca and b_ca == s_ca) or (own_chain(coin, b) and own_chain(coin, s))
             diff_ca = bool(b_ca and s_ca and b_ca != s_ca)
             by_name = bool(b_ids & s_ids)
             if same_ca or (by_name and not diff_ca):

@@ -354,6 +354,8 @@ async def nets_bingx(session):
                               "prec": n.get("withdrawPrecision"),
                               "memo": str(n.get("needTagOrMemo")).lower() == "true"}
                              for n in coin.get("networkList") or []]
+            if not c["data"] and out.get("ULTIMA"):  # раз за запуск: сверка монеты в своей сети (scanner_quality.OWN_CHAIN)
+                print(f"[bingx] сети ULTIMA: {[(n['names'], n['ca']) for n in out['ULTIMA']]}", flush=True)
             c.update(ts=time.time(), data=out, err=None)
         except Exception as e:
             c.update(ts=time.time() - NETS_TTL + 120, err=str(e)[:150])  # повторим через 2 мин.

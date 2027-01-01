@@ -2054,7 +2054,7 @@ async def refresh_signal(text, b, sl, pair, hpair):
         books += [x for x in old[start:end] if x.startswith("💰 Объём")]
     else:
         nets = await _multi_nets({**_last_data, b: _last_data.get(b, {}), sl: _last_data.get(sl, {})}, htx_transfer, gate_contracts)
-        route = sq.find_route_any(nets(b, coin), nets(sl, coin))
+        route = sq.find_route_any(nets(b, coin), nets(sl, coin), coin)
         fee = (route.get("best") or {}).get("fee")
         fee_usd = fee * ask if fee is not None else None
         fees = {"htx": settings["fee_htx_pct"], "gate": settings["fee_gate_pct"], **exchanges.TAKER_FEE}
@@ -2180,7 +2180,7 @@ async def multi_exchange_pass(gate_data, huobi_data, extra_data, htx_transfer, g
 
     def dead_route(pair, b, sl):
         """Связка, по которой монету не перевести (или это разные монеты) при включённых фильтрах /tr и /ca."""
-        r = sq.find_route_any(nets(b, pair[:-4]), nets(sl, pair[:-4]))
+        r = sq.find_route_any(nets(b, pair[:-4]), nets(sl, pair[:-4]), pair[:-4])
         if settings["check_contracts"] and r["contract"] == "mismatch":
             return "contract", r
         if settings["require_transferable"] and r["state"] == "closed":
@@ -2352,7 +2352,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             qb = dict(qb, ask=bbook[1][0][0], bid=bbook[0][0][0] if bbook[0] else qb["bid"])
             qs = dict(qs, bid=sbook[0][0][0], ask=sbook[1][0][0] if sbook[1] else qs["ask"])
             sp = (qs["bid"] - qb["ask"]) / qb["ask"] * 100
-        route = sq.find_route_any(nets(b, coin), nets(sl, coin))
+        route = sq.find_route_any(nets(b, coin), nets(sl, coin), coin)
         _log(pair, b, sl, sp, "?", route=route.get("state"), ca=route.get("contract"))
         if settings["check_contracts"] and route["contract"] == "mismatch":
             log[(pair, b, sl)]["out"] = "contract"
@@ -2418,7 +2418,7 @@ async def _multi_finish(cands, data, names, fees, thr, _log, log, nets, now, qui
             if coin not in arbitrage.arb["coins"] and (anet is None or anet < need):
                 return f"🤖 Автоарбитраж: не беру — {f'чистый спред не больше {anet:.2f}%, это' if anet is not None else 'чистый спред только на сумме меньше 10$,'} ниже порога {need:g}% (/arb_auto)"
             g = data["gate"].get(pair)
-            if g and g["bid"] >= qs["bid"] and sq.find_route_any(nets(b, coin), nets("gate", coin))["state"] == "open":
+            if g and g["bid"] >= qs["bid"] and sq.find_route_any(nets(b, coin), nets("gate", coin), coin)["state"] == "open":
                 return f"🤖 Автоарбитраж: на {names[sl]} не везу — на Gate цена не хуже, такие сделки беру через Gate"
             return await arbitrage.auto_offer(coin, htx_net, route["contract"], halal_v, sp, anet, qs["bid"], qb["ask"],
                                               trade_fees, venue=sl)

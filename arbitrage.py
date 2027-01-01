@@ -10057,7 +10057,7 @@ async def bx_route(coin):
         raise ExchangeError(f"на Gate нет сетей {coin}")
     gate = [{"names": list(gate_net_names(n)), "deposit": bool(n["deposit_ok"]), "withdraw": True, "fee": None,
              "ca": n.get("contract") or None, "chain": n["chain"]} for n in gnets]
-    r = scanner_quality.find_route_any(bx, gate)
+    r = scanner_quality.find_route_any(bx, gate, coin)
     if r["state"] != "open" or not r.get("best"):
         why = {"closed": "нет общей сети, где открыт вывод BingX и депозит Gate",
                "nomatch": "сети BingX и Gate не сопоставились", "nodata": "сети неизвестны"}.get(r["state"], r["state"])
