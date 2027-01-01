@@ -293,10 +293,13 @@ def find_route_any(buy_nets, sell_nets, coin=None):
         return {"state": "nodata", "contract": "unknown", "best": None, "pairs": []}
     pairs, mismatched, any_same = [], [], False
     for b in buy_nets:
+        own = own_chain(coin, b)
         b_ids, b_ca = net_ids(*b.get("names", [])), norm_contract(b.get("ca"))
         for s in sell_nets:
+            if own != own_chain(coin, s):
+                continue  # собственная сеть монеты и чужая — разные сети, как бы биржи их ни назвали
             s_ids, s_ca = net_ids(*s.get("names", [])), norm_contract(s.get("ca"))
-            same_ca = bool(b_ca and s_ca and b_ca == s_ca) or (own_chain(coin, b) and own_chain(coin, s))
+            same_ca = bool(b_ca and s_ca and b_ca == s_ca) or own
             diff_ca = bool(b_ca and s_ca and b_ca != s_ca)
             by_name = bool(b_ids & s_ids)
             if same_ca or (by_name and not diff_ca):

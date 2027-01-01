@@ -334,6 +334,13 @@ async def nets_bybit(session):
     return c["data"]
 
 
+def bingx_net_names(coin, n):
+    """Названия сети BingX для сопоставления. В name BingX пишет саму монету (ULTIMA: сети SMART, ULTIMA и BEP20 — и у всех
+    name «ULTIMA»): по такому «названию» BEP20 сошла бы за собственную сеть монеты, и вывод ушёл бы не туда."""
+    net, name = str(n.get("network") or ""), str(n.get("name") or "")
+    return [net, "" if net and name.upper() == str(coin).upper() else name]
+
+
 async def nets_bingx(session):
     """Сети BingX по ключу (только чтение): {МОНЕТА: [...]} или {} без ключа / при ошибке."""
     c = _nets_cache["bingx"]
@@ -345,7 +352,7 @@ async def nets_bingx(session):
             out = {}
             for coin in rows or []:
                 name = str(coin.get("coin", "")).upper()
-                out[name] = [{"names": [n.get("network") or "", n.get("name") or ""],
+                out[name] = [{"names": bingx_net_names(name, n),
                               "withdraw": bool(n.get("withdrawEnable")), "deposit": bool(n.get("depositEnable")),
                               "fee": _f(n.get("withdrawFee")) if n.get("withdrawFee") not in (None, "") else None,
                               "ca": n.get("contractAddress") or n.get("contract") or None,
@@ -354,8 +361,9 @@ async def nets_bingx(session):
                               "prec": n.get("withdrawPrecision"),
                               "memo": str(n.get("needTagOrMemo")).lower() == "true"}
                              for n in coin.get("networkList") or []]
-            if not c["data"] and out.get("ULTIMA"):  # раз за запуск: сверка монеты в своей сети (scanner_quality.OWN_CHAIN)
-                print(f"[bingx] сети ULTIMA: {[(n['names'], n['ca']) for n in out['ULTIMA']]}", flush=True)
+            if not c["data"]:  # раз за запуск: монеты в своих сетях — по этим кодам сопоставляем сети
+                print("[bingx] сети: " + "; ".join(f"{x}: {', '.join(n['network'] for n in out[x])}" for x in
+                      ("ULTIMA", "CORE", "TLOS", "THETA", "WAVES", "MINA", "AKT", "XEC") if x in out), flush=True)
             c.update(ts=time.time(), data=out, err=None)
         except Exception as e:
             c.update(ts=time.time() - NETS_TTL + 120, err=str(e)[:150])  # повторим через 2 мин.

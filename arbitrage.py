@@ -9861,7 +9861,7 @@ async def bxs_networks(coin):
     if hit and time.time() - hit[0] < 120:
         return hit[1]
     rows = await bx_req("/openApi/wallets/v1/capital/config/getall", {"coin": coin.upper()}) or []
-    nets = [{"chain": str(n.get("network") or ""), "name": str(n.get("name") or n.get("network") or ""),
+    nets = [{"chain": str(n.get("network") or ""), "name": exchanges.bingx_net_names(coin, n)[1] or str(n.get("network") or ""),
              "contract": str(n.get("contractAddress") or n.get("contract") or "").strip(),
              "deposit_ok": str(n.get("depositEnable")).lower() == "true", "dep_min": str(n.get("depositMin") or 0),
              "conf": int(float(n.get("minConfirm") or 0))}
