@@ -643,10 +643,10 @@ async def htx_depth(sym):
 _my_asks_cache = {}
 
 
-async def htx_my_asks(sym):
-    """Наши открытые ордера на продажу по паре на HTX: {цена: остаток}. Кэш 3 сек."""
+async def htx_my_asks(sym, ttl=3):
+    """Наши открытые ордера на продажу по паре на HTX: {цена: остаток}. Кэш ttl сек."""
     hit = _my_asks_cache.get(sym)
-    if hit and time.time() - hit[0] < 3:
+    if hit and time.time() - hit[0] < ttl:
         return hit[1]
     rows = await htx_req("GET", "/v1/order/openOrders", {
         "account-id": str(await htx_account_id()), "symbol": sym.lower(), "side": "sell", "size": 500}) or []
@@ -660,14 +660,14 @@ async def htx_my_asks(sym):
     return mine
 
 
-async def without_my_asks(sym, asks):
+async def without_my_asks(sym, asks, ttl=3):
     """Стакан продавцов HTX, у которых можно купить, не задев НАШИ ордера на продажу:
     только цены строго ниже нашего самого дешёвого ордера. Ордер «исполнить сразу»
     с ценой P сводится со всеми продавцами до P — в том числе с нашим, если он
     дешевле или на той же цене раньше в очереди. Если свои ордера узнать не
     удалось — считаем, что их нет (как раньше)."""
     try:
-        mine = await htx_my_asks(sym)
+        mine = await htx_my_asks(sym, ttl)
     except Exception:
         return asks
     if not mine:
@@ -5607,12 +5607,12 @@ def spike_text(coin, cfg=None):
                f"сейчас нужен спред от {need:.1f}% чистыми"))
 
 
-async def spike_floor(coin, cfg, pct):
+async def spike_floor(coin, cfg, pct, ttl=10):
     """Процент покупки с учётом рывка. Узнать про рывки не вышло — не покупаем (следующий шаг спросит снова)."""
     if _spike_ok(cfg):
         return pct
     try:
-        await spike_refresh(coin)
+        await spike_refresh(coin, ttl)
     except Exception as e:
         print(f"[spike] {coin}: свечи не получил, не покупаю: {_err(e)[:120]}", flush=True)
         return SPIKE_NO
@@ -5631,22 +5631,26 @@ async def spike_warn(coin):
 
 
 @by_coin
-async def check_opportunity(coin, cfg):
-    """Спред HTX→Gate по лучшим ценам. None, если ниже минимума."""
+async def check_opportunity(coin, cfg, live=None):
+    """Спред HTX→Gate по лучшим ценам. None, если ниже минимума. live: (покупатели Gate, продавцы HTX) из потока — без запросов."""
     sym = gsym(coin)
     hpair = hsym(coin, cfg)
+    ttl = HOT_TTL if live else 0  # что для частых монет обновляется постоянно, заново не спрашиваем
     try:
-        (gbids, gasks), (hbids, hasks) = await asyncio.gather(gate_depth(sym), htx_depth(hpair))
+        (gbids, gasks), (hbids, hasks) = ((live[0], []), ([], live[1])) if live else \
+            await asyncio.gather(gate_depth(sym), htx_depth(hpair))
     except ExchangeError as e:
         # Чтобы из ошибки было видно, по какой именно паре спрашивали каждую биржу.
         raise ExchangeError(f"Gate {sym} / HTX {hpair}: {e}")
     if not gbids or not hasks:
         return None
-    _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
+    if not live:
+        _dl_book(coin, coin_pct(cfg), hasks, hbids, gasks, gbids)
     gbids = bids_after(gbids, held_qty(deals.get(coin)))
     if not gbids:
         return None  # наши же едущие монеты заберут весь стакан
-    _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
+    if not live:  # в потоке нет покупателей HTX, а заявкам они нужны
+        _books[coin] = {"t": time.time(), "hasks": hasks, "hbids": hbids, "gbids": gbids, "hpair": hpair}
     gate_bid = gbids[0][0]
     pct = coin_pct(cfg)
     max_price = gate_bid * _ref_ratio(cfg) / (1 + pct / 100)
@@ -5657,12 +5661,12 @@ async def check_opportunity(coin, cfg):
         return None
     if hasks[0][0] <= max_price:
         # Продавец по нужной цене есть — проверяем, не наш ли это ордер.
-        hasks = await without_my_asks(hpair, hasks)
+        hasks = await without_my_asks(hpair, hasks, ttl or 3)
         if not hasks:
             return None
     if hasks[0][0] <= max_price:
         # Был рывок на Gate — нужен спред больше обычного.
-        need = await spike_floor(coin, cfg, pct)
+        need = await spike_floor(coin, cfg, pct, ttl or 10)
         if need > pct:
             top = gate_bid * _ref_ratio(cfg) / (1 + need / 100)
             if hasks[0][0] > top:
@@ -6297,7 +6301,7 @@ async def _amb_account(coin, o, filled, cash):
     if dq <= 0:
         return
     o["filled"], o["cash"] = str(filled), str(cash)
-    o["last_fill"] = time.time()
+    o["last_fill"] = _hot["spent"] = time.time()
     if o.get("kind") == "live":
         arb.setdefault("amb_active", {})[coin] = time.time()  # по живой монете идут исполнения — ей деньги первой
     c = arb.setdefault("carry", {}).setdefault(coin, {"qty": "0", "cost": "0"})
@@ -6498,8 +6502,12 @@ HTX_WS = "wss://api.huobi.pro/ws"
 HOT_MAX = 10            # столько самых частых монет держим проверенными заранее
 HOT_DAYS = 14
 FAST_MAX = 4            # одновременно проверяем не больше монет
-PRE_FRESH = 2           # сек.: прочитанное быстрым путём годится первому шагу покупки
+PRE_FRESH = 3           # сек.: прочитанное быстрым путём годится первому шагу покупки
+HOT_EVERY = 4           # как часто обновляем заранее всё, что нужно для покупки частых монет
+HOT_TTL = 15            # сек.: старше — перед покупкой спрашиваем заново
+_hot = {"bids": {}, "usdt": (0, D(0)), "gate": (0, {}), "spent": 0}  # монета → (когда, покупатели Gate); деньги HTX вместе с заявками; остатки Gate
 _htx_top = {}           # монета → (лучшая цена продавца, сколько) из потока
+_htx_asks = {}          # частая монета → 5 лучших продавцов из потока
 _fast = {"busy": {}, "last": {}, "said": {}}
 _pre = {}               # id сделки → (когда, стаканы, свободно USDT)
 _wake = {}              # монета → событие: сделке пора сделать шаг, не досыпая
@@ -6606,6 +6614,17 @@ async def _quick_start(coin, cfg, res):
     d = deals.get(coin)
     if (d.get("venue") or "gate") != VENUE.get() if d else VENUE.get() != "gate" and not by_ready(coin, VENUE.get()):
         return None
+    ready = _hot_ready(coin)
+    if ready:
+        live, free, base = ready
+        opp = await check_opportunity(coin, cfg, live)
+        if opp and _elig_hit(coin, cfg, opp["gate_bid"]) and _fast_can(coin) is not None:
+            pre = (time.time(), {"gbids": live[0], "hbids": [], "hasks": live[1]}, free)
+            if d:
+                return await buy_more(coin, cfg, opp, known=res, pre=pre)
+            if await _quick_worth(coin, cfg, opp, res, free):
+                return await _open_deal(coin, cfg, res, False, pre=pre + (base,))
+            return False
     opp, base, bal, _ = await asyncio.gather(check_opportunity(coin, cfg), gate_free(coin), htx_balance("usdt"),
                                              htx_my_asks(hsym(coin, cfg)), return_exceptions=True)
     if any(isinstance(x, BaseException) for x in (opp, base, bal)):
@@ -6623,6 +6642,37 @@ async def _quick_start(coin, cfg, res):
     return await _open_deal(coin, cfg, res, False, pre=(time.time(), _books[coin], bal[0], base))
 
 
+def _hot_ready(coin):
+    """Всё для покупки частой монеты уже известно: ((покупатели Gate, продавцы HTX), свободно USDT, остаток монеты на Gate) или None."""
+    now, live, asks, bids = time.time(), _live_bid.get(coin), _htx_asks.get(coin), _hot["bids"].get(coin)
+    if VENUE.get() != "gate" or not asks or not live or not live[2] or not bids or now - bids[0] > HOT_TTL \
+            or now - _hot["usdt"][0] > HOT_TTL or _hot["usdt"][0] <= _hot["spent"] or now - _hot["gate"][0] > HOT_TTL:
+        return None
+    gbids = [(p, q) for p, q in bids[1] if p <= live[1]]  # Gate подешевел — кто стоял выше, того уже нет
+    free = _hot["usdt"][1] - amb_locked_total()
+    return ((gbids, asks), free, _hot["gate"][1].get(coin.upper(), D(0))) if gbids and free >= 20 else None
+
+
+async def _hot_refresh(hot):
+    """Обновить разом: покупателей Gate, свечи, свои ордера, деньги HTX и остатки Gate."""
+    async def coin_data(c):
+        cfg = arb["coins"][c]
+        with in_venue("gate"):
+            (bids, _), *_ = await asyncio.gather(gate_depth(gsym(c)), htx_my_asks(hsym(c, cfg), HOT_TTL / 2),
+                                                 asyncio.sleep(0) if _spike_ok(cfg) else spike_refresh(c, HOT_EVERY * 2))
+        _hot["bids"][c] = (time.time(), bids)
+
+    async def usdt():
+        t, locked = time.time(), amb_locked_total()
+        free = (await htx_balance("usdt"))[0]
+        _hot["usdt"] = (t, free + min(locked, amb_locked_total()))
+
+    async def gate():
+        t = time.time()
+        _hot["gate"] = (t, {k: free for k, (free, _) in (await _gate_balances()).items()})
+    await asyncio.gather(usdt(), gate(), *[coin_data(c) for c in hot if venue_of(c) == "gate"], return_exceptions=True)
+
+
 def hot_coins(now=None):
     """Монеты списка, с которыми за две недели было больше всего сделок от 20$."""
     now, n = now or time.time(), {}
@@ -6636,18 +6686,15 @@ async def _hot_loop():
     """Держит частые монеты проверенными заранее: сети, адрес, контракт, газ, рынок — раз в 10 мин., свечи — постоянно."""
     _quiet_checks.set(True)  # контекст у этой задачи свой: сообщений о проверках впрок в чат нет
     while True:
-        await asyncio.sleep(5)
+        await asyncio.sleep(HOT_EVERY)
         try:
             hot = [c for c in hot_coins() if _fast_can(c) and not (deals.get(c) or {}).get("buying")]
+            if hot:
+                await asyncio.wait_for(_hot_refresh(hot), 10)
             for c in hot:
                 cfg, b = arb["coins"][c], _books.get(c)
                 if not b or not b["gbids"] or time.time() - b["t"] > 30 or _forced(cfg) or cfg.get("probe"):
                     continue
-                if not _spike_ok(cfg):
-                    try:
-                        await spike_refresh(c, ttl=8)
-                    except Exception:
-                        continue
                 bid = b["gbids"][0][0]
                 if coin_pct(cfg, c) >= SPIKE_NO or _elig_hit(c, cfg, bid):
                     continue
@@ -6678,8 +6725,11 @@ async def _htx_stream():
                 while arb["enabled"] and arb.get("fast", True):
                     if time.time() - checked > 2:
                         checked = time.time()
-                        want = {f"market.{hsym(c, cfg).lower()}.bbo": c for c, cfg in arb["coins"].items() if cfg.get("htx_symbol")}
+                        hot = set(hot_coins())
+                        want = {f"market.{hsym(c, cfg).lower()}.{'mbp.refresh.5' if c in hot else 'bbo'}": c
+                                for c, cfg in arb["coins"].items() if cfg.get("htx_symbol")}
                         for ch in [x for x in subs if want.get(x) != subs[x]]:
+                            _htx_asks.pop(subs[ch], None)
                             _htx_top.pop(subs.pop(ch), None)
                             if ch not in want:
                                 await ws.send_json({"unsub": ch, "id": ch})
@@ -6702,12 +6752,17 @@ async def _htx_stream():
                         await ws.send_json({"pong": r["ping"]})
                         continue
                     coin, t = subs.get(r.get("ch")), r.get("tick") or {}
-                    if coin and t.get("ask"):
+                    if coin and t.get("asks"):
+                        asks = _htx_asks[coin] = [(D(str(p)), D(str(q))) for p, q in t["asks"]]
+                        _htx_top[coin] = (asks[0][0], sum(q for _, q in asks))
+                        fast_tick(coin)
+                    elif coin and t.get("ask"):
                         _htx_top[coin] = (D(str(t["ask"])), D(str(t.get("askSize") or 0)))
                         fast_tick(coin)
         except Exception as e:
             print(f"[быстро] поток цен HTX: {_err(e)[:120]}", flush=True)
         _htx_top.clear()
+        _htx_asks.clear()
         await asyncio.sleep(2)
 
 
@@ -7429,7 +7484,7 @@ async def _open_deal(coin, cfg, res, forced, pre=None):
         return False  # пока шли проверки, сделку начали кнопкой (или монету остановили) — второй покупки не надо
     d = new_deal(coin, cfg, res)
     if pre:
-        d["gate_baseline"] = str(pre[3])
+        d["gate_baseline"], d["base_at"] = str(pre[3]), time.time()  # перепроверка остатка — после первой покупки
         _pre[d["id"]] = pre[:3]
     deals[coin] = d  # место занято сразу: ниже есть ожидания
     if forced:
@@ -7540,13 +7595,13 @@ def dep_usual(d):
     return x[len(x) // 2] if x else DEP_SEED.get(k, 0)
 
 
-async def buy_more(coin, cfg, opp, known=None):
+async def buy_more(coin, cfg, opp, known=None, pre=None):
     """Новая покупка в идущую сделку. Проверки — те же, что перед новой сделкой (known — они недавно пройдены: res монеты)."""
     d = deals.get(coin)
     if not d or not deal_smooth(d):
         return False
     with in_venue(d.get("venue") or "gate"):
-        if not await (_quick_worth(coin, cfg, opp, known) if known else try_start(coin, cfg, opp, check_only=True)):
+        if not await (_quick_worth(coin, cfg, opp, known, pre[2] if pre else None) if known else try_start(coin, cfg, opp, check_only=True)):
             return False
     if deals.get(coin) is not d or not deal_smooth(d) or coin_paused(coin) or _in_rescue(coin, cfg) or not arb["enabled"] or halted() \
             or any(x.get("buying") and not is_bx(x) for x in deals.values()):
@@ -7557,6 +7612,8 @@ async def buy_more(coin, cfg, opp, known=None):
     d.pop("buy_pct", None)
     d.pop("buy_until", None)
     d["buying"], d["idle_since"], d["probe_left"] = True, None, None
+    if pre:
+        _pre[d["id"]] = pre
     _wake_deal(coin)
     await save()
     print(f"[arb] {coin}: покупаю ещё, не дожидаясь прошлой партии (не продано {fmt(held_qty(d))} шт.), спред {opp['spread']:.2f}%", flush=True)
@@ -7912,7 +7969,7 @@ async def buy_step(d):
     by_button = d.get("buy_pct") and d.get("buy_until", 0) > time.time()
     own_pct = buy_pct  # процент монеты: по нему решаем, выводить ли купленное (спред рывка — только условие покупки)
     if not by_button and hasks and hasks[0][0] <= gbids[0][0] * _ref_ratio(cfg) / (1 + buy_pct / 100):
-        buy_pct = await spike_floor(coin, cfg, buy_pct)  # рывок на Gate — нужен спред больше
+        buy_pct = await spike_floor(coin, cfg, buy_pct, HOT_TTL if pre else 10)  # рывок на Gate — нужен спред больше
     pct = buy_pct
     fees_q = full_fee(d["wd_fee"], d.get("gas_usd"), gbids[0][0]) if d.get("wd_fee") is not None else None
     if fees_q is not None:
@@ -7936,7 +7993,7 @@ async def buy_step(d):
     # 1) Есть продавцы в пределах процента — выкупаем сразу (только чужих: свои ордера
     #    на продажу из стакана вычитаем).
     if hasks and hasks[0][0] <= max_price:
-        hasks = await without_my_asks(hpair, hasks)
+        hasks = await without_my_asks(hpair, hasks, HOT_TTL if pre else 3)
     cap = exact_cap(hpair)
     if cap is not None:
         # Выше потолка HTX купить не даст (ордер исполнится на 0) — берём только продавцов ниже него.
@@ -7944,14 +8001,15 @@ async def buy_step(d):
         hasks = [(p_, q_) for p_, q_ in hasks if p_ <= cap]
     if hasks and hasks[0][0] <= max_price:
         await _cancel_order(d)
-        if _amb_orders():
+        # Быстрый путь: сначала покупаем на свободные — заявки снимаем следующим шагом, если продавцы ещё останутся.
+        if _amb_orders() and not (pre and free_usdt >= 20):
             _, need, _ = plan_buy(hasks, max_price, D(10) ** 9, gbids if arb.get("book_depth", True) else None, pct)
             if d["probe_left"] is not None:
                 need = min(need, D(d["probe_left"]))  # проба купит не больше остатка пробы
             free0, _ = await htx_balance("usdt")
             if free0 * D("0.995") < need:
                 await amb_release(need - free0 * D("0.995"))
-        if o or _amb_orders():
+        if not pre or o or (_amb_orders() and free_usdt < 20):
             free_usdt, _ = await htx_balance("usdt")
         budget = free_usdt * D("0.995")
         if d["probe_left"] is not None:
@@ -8006,6 +8064,7 @@ async def buy_step(d):
             d["ioc_cid"], d["ioc_cid2"], d["ioc_at"] = "ioc" + uuid.uuid4().hex[:20], None, time.time()
             await save()
             sent = {}
+            _hot["spent"] = time.time()
             try:
                 d["ioc"] = await htx_place(hpair, "buy-ioc", qty, price, client_id=d["ioc_cid"], out=sent)
                 seen = _seen_at.pop(coin, 0)
@@ -8022,7 +8081,7 @@ async def buy_step(d):
             st = await htx_wait_final(d["ioc"])
             if st["state"] not in HTX_FINAL:
                 return
-            d["ioc"] = None
+            d["ioc"], _hot["spent"] = None, time.time()  # деньги ушли: прочитанный раньше баланс для быстрого пути не годится
             if st["filled"] > 0:
                 _note_buy(d, st["filled"], st["cash"], gbids[0][0], own_pct)
                 _add(d, "unw_qty", st["filled"])
@@ -8048,6 +8107,7 @@ async def buy_step(d):
                 d["idle_since"] = None
                 # Сколько $ принесла эта покупка — столько должна обещать другая монета, чтобы перебить нашу.
                 d["last_gain"] = [time.time(), str(st["filled"] * gbids[0][0] - st["cash"])]
+                _wake_deal(coin)  # остались продавцы — берём сразу, без паузы
             else:
                 _zero_buy[coin] = time.time()
                 # Ордер исполнился на 0 (продавцы ушли / потолок HTX) — это не покупка: таймер «нет продавцов»
@@ -9363,8 +9423,8 @@ async def transport_step(d):
         return
     _not_halted()
     if net == "mina":
-        if d.get("order") or d.get("ioc"):
-            return  # перевод ждёт блока минутами, а заявка на HTX всё это время стояла бы без присмотра
+        if d.get("buying") or d.get("order") or d.get("ioc"):
+            return  # и покупка держала бы деньги от других монет (MINA 01.01: 4 мин.): перевод ждёт блока минутами, а заявка на HTX всё это время стояла бы без присмотра
         if not await mina_probe_ok(coin, address, memo):
             return
     if relay_for(net):
