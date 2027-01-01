@@ -15202,7 +15202,9 @@ async def topup_step():
                                        f"а на кошельке бота нет USDT в сетях BNB / Arbitrum / Avalanche / Aptos для пополнения.",
                         every=6 * 3600)
         return
-    bal, net, token, dec = max(options, key=lambda o: o[0])
+    # Aptos бережём для BingX (там он избавляет от ожидания), если HTX целиком хватает и другой сети.
+    spare = [o for o in options if o[1] != "apt" and o[0] >= need] if arb.get("bx_keep") else []
+    bal, net, token, dec = max(spare or options, key=lambda o: o[0])
     amount = min(need, bal)
     amount = amount.quantize(D("0.01"), rounding=ROUND_DOWN)
     address, chain = await htx_usdt_deposit_address(net, token)
@@ -15256,24 +15258,29 @@ RELAY_MIN = D(10)           # с промежуточного кошелька �
 gate_sweep_status = {"t": 0.0, "text": "ещё не проверял"}
 
 
+_relay_apt_lock = asyncio.Lock()  # два перевода Aptos с одного кошелька разом взяли бы один номер
+
+
 async def relay_aptos_step():
     """Aptos: промежуточный кошелёк → кошелёк бота, всё, что пришло с Bybit и BingX (дальше — пополнение HTX)."""
     from_by, from_bx = arb.get("by_sweep", True) and exchanges.BYBIT["key"], arb.get("bx_sweep", True) and exchanges.BINGX["key"]
-    if not RELAY["key"] or not (from_by or from_bx) or not arb["enabled"] or arb["dry_run"] \
+    if not RELAY["key"] or not (from_by or from_bx or arb.get("bx_keep") or arb.get("gate_sweep")) or not arb["enabled"] or arb["dry_run"] \
             or not store["loaded"]:
         return
     keys, to = relay_aptos_keys(), aptos_keys()[2]
     if keys[2] == to:
         return
     raw = await aptos_usdt_balance(keys)
+    raw -= int(bx_relay_hold("apt") * D(10) ** 6)  # бронь читаем после баланса: новая — тоже учтётся
     if D(raw) / D(10) ** 6 < RELAY_MIN:
         return
     if await aptos_apt_balance(keys) < APTOS_MAX_GAS * 150:
         await note_once("relay_apt_gas", f"⚠️ На промежуточном кошельке Aptos <code>{keys[2]}</code> лежит {fmt(D(raw) / D(10) ** 6)} USDT, "
                                          f"но мало APT на газ — пополни на 0.1 APT, и перешлю сам.", every=6 * 3600)
         return
-    with sending("пересылка USDT в Aptos"):
-        tx = await aptos_send_usdt(to, raw, keys)
+    async with _relay_apt_lock:
+        with sending("пересылка USDT в Aptos"):
+            tx = await aptos_send_usdt(to, raw, keys)
     await notify(f"🔁 Переслал {fmt(D(raw) / D(10) ** 6)} USDT (Aptos) с <code>{keys[2]}</code> на кошелёк бота <code>{to}</code>.\n"
                  f"tx: <code>{tx}</code>")
 
@@ -15290,21 +15297,43 @@ async def relay_aptos_loop():
         await asyncio.sleep(60)
 
 
+async def gate_aptos_way():
+    """Адрес промежуточного кошелька в Aptos для вывода с Gate. Деньги не должны застрять: газ на обоих кошельках, депозит HTX открыт."""
+    keys = relay_aptos_keys()
+    if not keys or not re.fullmatch(r"0x[0-9a-f]{64}", keys[2]):
+        raise ExchangeError("не задан ключ промежуточного кошелька")
+    if min(await aptos_apt_balance(), await aptos_apt_balance(keys)) < APTOS_MAX_GAS * 150:
+        raise ExchangeError("мало APT на газ")
+    rows = await gate_req("GET", "/wallet/currency_chains", {"currency": "USDT"}, signed=False) or []
+    c = next((x for x in rows if x.get("chain") == "APT"), None)
+    if not c or any(int(c.get(k) or 0) for k in ("is_disabled", "is_withdraw_disabled")):
+        raise ExchangeError("Gate закрыл вывод USDT в Aptos")
+    if norm_contract(c.get("contract_address") or "") != norm_contract(APTOS_USDT):
+        raise ExchangeError("на Gate другой контракт USDT в Aptos")
+    st = await gate_req("GET", "/wallet/withdraw_status", {"currency": "USDT"}) or []
+    fee = ((st[0] if st else {}).get("withdraw_fix_on_chains") or {}).get("APT")
+    if fee is None or D(str(fee)) > 1:
+        raise ExchangeError(f"комиссия Gate в Aptos {fee if fee is not None else 'неизвестна'}")
+    await htx_usdt_deposit_address("apt", APTOS_USDT)
+    return keys[2]
+
+
 async def gate_sweep_step():
     """Цепочка USDT в Arbitrum: Gate / Bybit → промежуточный кошелёк → кошелёк бота (дальше — пополнение HTX)."""
-    if not RELAY["acct"] or not (arb.get("gate_sweep") or arb.get("by_sweep", True)) or not arb["enabled"] or arb["dry_run"] \
+    if not RELAY["acct"] or not (arb.get("gate_sweep") or arb.get("by_sweep", True) or arb.get("bx_keep")) or not arb["enabled"] or arb["dry_run"] \
             or not store["loaded"]:
         return
     net = await _evm_net_by_chain_id(42161, "Arbitrum One")
     relay, bot_addr = RELAY["acct"], evm_account(net).address
     # 1) Промежуточный кошелёк → кошелёк бота: всё, что пришло с Gate и Bybit.
     bal = D(await evm_balance(net, ARB_USDT, relay)) / D(10) ** 6
+    bal -= bx_relay_hold(net)  # это идёт на BingX
     if bal >= RELAY_MIN:
         if not await relay_gas_fill(net, ARB_USDT, relay):
             await note_once("relay_gas", f"⚠️ На промежуточном кошельке <code>{relay.address}</code> {fmt(bal)} USDT, "
                                          f"но нет ETH в Arbitrum на газ — пополни на 1–2$.", every=6 * 3600)
         else:
-            tx, sent = await evm_send_all(net, ARB_USDT, bot_addr, acct=relay)
+            tx, sent = await evm_send_all(net, ARB_USDT, bot_addr, int(bal * D(10) ** 6), acct=relay)
             await notify(f"🔁 Переслал {fmt(D(sent) / D(10) ** 6)} USDT (Arbitrum) с <code>{relay.address}</code> на "
                          f"кошелёк бота <code>{bot_addr}</code>.\ntx: <code>{tx}</code>")
     # 2) Gate → промежуточный кошелёк, когда накопилось от порога.
@@ -15317,18 +15346,32 @@ async def gate_sweep_step():
     if amount < D(str(arb.get("gate_sweep_min") or 700)):
         gate_sweep_status.update(t=time.time(), text=f"на Gate {fmt(free)} USDT — до порога ещё не накопилось")
         return
+    apt = None
+    if time.time() - (arb.get("gate_apt_bad") or 0) > DAILY:
+        try:
+            apt = await gate_aptos_way()
+        except Exception as e:
+            print(f"[arb] вывод с Gate: Aptos не подходит, вывожу в Arbitrum: {_err(e)[:200]}", flush=True)
+    title, address = ("Aptos", apt) if apt else ("Arbitrum", relay.address)
     arb["gate_sweep_last"] = time.time()  # отметка до запроса: ответ мог потеряться, а вывод — уйти
     await save()
     try:
         res = await gate_req("POST", "/withdrawals", body={
-            "currency": "USDT", "address": relay.address, "amount": dstr(amount), "chain": "ARBEVM"})
+            "currency": "USDT", "address": address, "amount": dstr(amount), "chain": "APT" if apt else "ARBEVM"})
     except ExchangeError as e:
         if not _is_net_error(e):
+            if apt and re.search(r"address|whitelist", str(e), re.I):  # адреса Aptos нет в адресной книге — сутки через Arbitrum
+                arb["gate_apt_bad"] = time.time()
+                await note_once("gate_apt_bad", f"ℹ️ Gate не принял вывод USDT в Aptos: <code>{html.escape(_err(e)[:200])}</code>\nДобавь в адресную "
+                                                f"книгу вывода Gate адрес (сеть Aptos):\n<code>{apt}</code>\nПока вывожу через Arbitrum.", every=DAILY)
+                arb["gate_sweep_last"] = time.time() - GATE_SWEEP_PAUSE + SWEEP_RETRY
+                await save()
+                return
             arb["gate_sweep_last"] = time.time() - GATE_SWEEP_PAUSE + SWEEP_RETRY
             await save()
         raise
     gate_sweep_status.update(t=time.time(), text=f"вывел {fmt(amount)} USDT")
-    await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети Arbitrum на <code>{relay.address}</code> "
+    await notify(f"💸 Вывел с Gate {fmt(amount)} USDT в сети {title} на <code>{address}</code> "
                  f"(id {html.escape(str((res or {}).get('id') or '?'))}). Дальше — на кошелёк бота и на HTX.")
 
 
@@ -15702,7 +15745,7 @@ def _money_text():
     level = D(str(arb.get("topup_usd") or 0))
     st = lambda s: f"\n   <i>{html.escape(s['text'])}</i>" if s["t"] else ""
     return ("💸 <b>Движение USDT</b>\n"
-            + (f"• <b>Gate</b>: вывожу, когда накопилось от <b>{arb.get('gate_sweep_min', 700):g}$</b> (Arbitrum)" if gate_on else
+            + (f"• <b>Gate</b>: вывожу, когда накопилось от <b>{arb.get('gate_sweep_min', 700):g}$</b> (Aptos, запасная — Arbitrum)" if gate_on else
                "• <b>Gate</b>: вывод выключен" + ("" if RELAY["acct"] else " — нет ключа промежуточного кошелька (/arb_key relay)"))
             + (st(gate_sweep_status) if gate_on else "")
             + (f"\n• <b>Bybit</b>: вывожу всё, когда накопилось от <b>{arb.get('by_sweep_min', 10):g}$</b> в Aptos"
@@ -15712,7 +15755,7 @@ def _money_text():
             + (f"\n• <b>BingX</b>: вывожу {'всё' if not arb.get('bx_keep') else 'лишнее'}, когда накопилось от <b>{arb.get('bx_sweep_min', 600):g}$</b>{' сверх того, что держу' if arb.get('bx_keep') else ''} (Aptos)" + st(bx_sweep_status)
                if arb.get("bx_sweep", True) and exchanges.BINGX["key"] else
                "\n• <b>BingX</b>: вывод выключен" + ("" if exchanges.BINGX["key"] else " — нет ключа (/arb_key bingx)"))
-            + (f"\n• <b>BingX</b>: держу <b>{arb['bx_keep']:g}$</b> для покупок там — не хватает, перевожу с кошелька бота (сначала HTX)" + st(bx_topup_status)
+            + (f"\n• <b>BingX</b>: держу <b>{arb['bx_keep']:g}$</b> для покупок там — не хватает, перевожу: кошелёк бота → промежуточный → BingX, сначала Aptos (HTX — в первую очередь)" + st(bx_topup_status)
                if arb.get("bx_keep") and exchanges.BINGX["key"] else "")
             + (f"\n• <b>HTX</b>: держу <b>{fmt(level)}$</b> — перевожу с кошелька бота ровно столько, сколько не хватает"
                if level > 0 else "\n• <b>HTX</b>: пополнение выключено") + (st(topup_status) if level > 0 else "")
@@ -15835,6 +15878,23 @@ def _bxt_say(text):
     bx_topup_status.update(t=time.time(), text=text)
 
 
+def bx_relay_hold(net):
+    """Сколько USDT на промежуточном кошельке ждёт отправки на BingX: эти деньги назад на кошелёк бота не пересылаем."""
+    w = arb.get("bx_topup_wait") or {}
+    return D(w["amount"]) if w.get("hop") and w["net"] == net and not w["tx"] else D(0)
+
+
+async def _relay_nonce(net):
+    """Сколько переводов уже отправил промежуточный кошелёк."""
+    if net != "apt":
+        return int(await rpc(net, "eth_getTransactionCount", [RELAY["acct"].address, "pending"]), 16)
+    return int((await aptos_req("GET", f"/accounts/{relay_aptos_keys()[2]}"))["sequence_number"])
+
+
+async def _relay_usdt(net):
+    return D(await (aptos_usdt_balance(relay_aptos_keys()) if net == "apt" else evm_balance(net, ARB_USDT, RELAY["acct"]))) / D(10) ** 6
+
+
 async def _bx_topup_waiting():
     """Прошлый перевод на BingX ещё не зачислен (по истории депозитов BingX). Не узнали — считаем, что да."""
     w = arb.get("bx_topup_wait")
@@ -15851,12 +15911,11 @@ async def _bx_topup_waiting():
             arb.setdefault("bx_topup_ok", {})[w["net"]] = time.time()  # путь проверен: дальше — всю сумму сразу
             await save()
             return False
-    if not w["tx"] and time.time() - w["t"] > BX_TOPUP_LATE:  # отправка оборвалась ошибкой: ушли ли деньги, видно по кошельку
-        raw = await aptos_usdt_balance() if w["net"] == "apt" else await evm_balance(w["net"], w["token"])
-        if D(raw) / D(10) ** int(w["dec"]) > D(w["bal"]) - D(w["amount"]) * D("0.9"):
-            arb.pop("bx_topup_wait")
-            await save()
-            return False
+    # Отправка оборвалась ошибкой: ушла ли она, видно по счётчику переводов кошелька (баланс мог измениться и от чужих денег).
+    if not w["tx"] and w.get("nonce") is not None and time.time() - w["t"] > BX_TOPUP_LATE and await _relay_nonce(w["net"]) == w["nonce"]:
+        w.update(hop=1, t=time.time())  # не ушла: деньги ещё на промежуточном кошельке — отправим оттуда снова
+        await save()
+        return False
     _bxt_say(f"BingX ещё не зачислил перевод {fmt(D(w['amount']))} USDT ({_ago(w['t'])} назад) — новых не шлю")
     if time.time() - w["t"] > BX_TOPUP_LATE:
         await note_once("bx_topup_late", f"⏳ BingX не зачисляет перевод {fmt(D(w['amount']))} USDT, отправлен {_ago(w['t'])} назад. Новых не делаю, "
@@ -15866,41 +15925,105 @@ async def _bx_topup_waiting():
 
 
 async def _bx_topup_ways():
-    """Где на кошельке бота есть USDT, который можно отправить на BingX: [(сумма, сеть, контракт, знаков, сеть BingX)]."""
+    """Где на кошельке бота есть USDT, который можно отправить на BingX через промежуточный: [(сумма, сеть, сеть BingX)].
+    Только Arbitrum и Aptos: там застрявшее на промежуточном бот сам возвращает на свой кошелёк."""
     out = []
-    nets = [n for n in await bxs_networks("USDT") if n["deposit_ok"]]
-    for cid, query, token in TOPUP_NETS:
-        n = next((n for n in nets if n["contract"] and norm_contract(n["contract"]) == norm_contract(token)), None)
-        if not n:
-            continue
-        try:
-            net = await _evm_net_by_chain_id(cid, query)
-            dec = await evm_decimals(net, token)
-            bal = D(await evm_balance(net, token)) / D(10) ** dec
-            if bal >= TOPUP_MIN and await evm_balance(net, None) > 0:
-                out.append((bal, net, token, dec, n))
-        except Exception as e:
-            print(f"[arb] пополнение BingX: сеть {query} недоступна: {_err(e)[:120]}", flush=True)
-    n = next((n for n in nets if {"APTOS", "APT"} & set(re.findall(r"[A-Z0-9]+", f"{n['chain']} {n['name']}".upper()))), None)
-    if n and (APTOS_PRIVATE_KEY or EVM_PRIVATE_KEY) and (not n["contract"] or norm_contract(n["contract"]) == norm_contract(APTOS_USDT)):
-        try:
+    try:
+        net = await _evm_net_by_chain_id(42161, "Arbitrum One")
+        bal = D(await evm_balance(net, ARB_USDT)) / D(10) ** 6
+        if relay_for(net) and bal >= TOPUP_MIN:
+            out.append((bal, net, await _bx_topup_net(net)))
+    except Exception as e:
+        print(f"[arb] пополнение BingX: Arbitrum недоступен: {_err(e)[:120]}", flush=True)
+    try:
+        keys = relay_aptos_keys()
+        if keys and keys[2] != aptos_keys()[2]:
             bal = D(await aptos_usdt_balance()) / D(10) ** 6
-            if bal >= TOPUP_MIN and await aptos_apt_balance() >= APTOS_MAX_GAS * 150:
-                out.append((bal, "apt", APTOS_USDT, 6, n))
-        except Exception as e:
-            print(f"[arb] пополнение BingX: сеть Aptos недоступна: {_err(e)[:120]}", flush=True)
-    return out
+            if bal >= TOPUP_MIN and min(await aptos_apt_balance(), await aptos_apt_balance(keys)) >= APTOS_MAX_GAS * 150:
+                out.append((bal, "apt", await _bx_topup_net("apt")))
+    except Exception as e:
+        print(f"[arb] пополнение BingX: Aptos недоступен: {_err(e)[:120]}", flush=True)
+        if "открой один раз" in str(e):
+            await note_once("bx_topup_apt", f"ℹ️ {html.escape(_err(e)[:250])}. Пока пополняю BingX через Arbitrum.", every=DAILY)
+    return [o for o in out if o[2]]
+
+
+async def _bx_usdt_net(net):
+    """Сеть USDT на BingX с открытым депозитом и нашим контрактом; None — такой сейчас нет."""
+    for n in await bxs_networks("USDT"):
+        ca = norm_contract(n["contract"]) if n["contract"] else ""
+        if not n["deposit_ok"]:
+            continue
+        if net != "apt" and ca == norm_contract(ARB_USDT):
+            return n
+        if net == "apt" and {"APTOS", "APT"} & set(re.findall(r"[A-Z0-9]+", f"{n['chain']} {n['name']}".upper())) and ca in ("", norm_contract(APTOS_USDT)):
+            return n
+    return None
+
+
+async def _bx_topup_net(net):
+    """Сеть, куда можно отправить прямо сейчас: депозит открыт и адрес BingX даёт."""
+    n = await _bx_usdt_net(net)
+    if n:
+        await _bx_usdt_address(net, n)
+    return n
+
+
+async def _bx_usdt_address(net, n):
+    address, memo = await bxs_deposit_address("USDT", n)
+    if memo or not re.fullmatch(r"0x[0-9a-fA-F]{64}" if net == "apt" else r"0x[0-9a-fA-F]{40}", address):
+        raise ExchangeError("BingX дал неподходящий адрес депозита USDT — не шлю")
+    return address
+
+
+async def _bx_topup_forward():
+    """Второй шаг пополнения: промежуточный кошелёк → BingX."""
+    w = arb["bx_topup_wait"]
+    net, amount, title = w["net"], D(w["amount"]), "Aptos" if w["net"] == "apt" else NET_TITLES[w["net"]]
+    if time.time() - w["t"] > BX_TOPUP_LATE:  # не дошло или BingX не принимает — бронь снимаем, деньги бот вернёт на свой кошелёк
+        arb.pop("bx_topup_wait")
+        await save()
+        return await note_once("bx_topup_back", f"⚠️ {fmt(amount)} USDT ({title}) для BingX за полчаса не отправил с промежуточного кошелька — "
+                                                f"верну на кошелёк бота и попробую снова.", every=6 * 3600)
+    if await _relay_usdt(net) < amount:
+        return _bxt_say(f"жду {fmt(amount)} USDT на промежуточном кошельке ({title})")
+    n = await _bx_usdt_net(net)
+    if not n:
+        return _bxt_say(f"BingX закрыл депозит USDT в сети {title} — жду")
+    address = await _bx_usdt_address(net, n)
+    if net != "apt" and not await relay_gas_fill(net, ARB_USDT, RELAY["acct"]):
+        return _bxt_say(f"на промежуточном кошельке нет газа ({title})")
+    nonce = await _relay_nonce(net)
+    if _stopping["on"] or halted() or arb.get("bx_topup_wait") is not w:  # пока проверяли, пополнение выключили
+        return
+    w.update(hop=2, t=time.time(), nonce=nonce)  # запись — до отправки: ответ мог потеряться, а деньги уйти
+    await save()
+    with sending("перевод USDT на BingX"):
+        if net == "apt":
+            async with _relay_apt_lock:
+                tx = await aptos_send_usdt(address, int(amount * D(10) ** 6), relay_aptos_keys())
+        else:
+            tx, _ = await evm_send_all(net, ARB_USDT, address, int(amount * D(10) ** 6), RELAY["acct"])
+    w["tx"] = str(tx)
+    await save()
+    _bxt_say(f"перевёл {fmt(amount)} USDT ({title})")
+    await notify(f"💵 Пополнил BingX: {fmt(amount)} USDT, сеть {title}, через промежуточный кошелёк"
+                 + (" — пробный перевод. Зачислят — отправлю остальное" if w.get("trial") else "") + f".\ntx: <code>{w['tx']}</code>")
 
 
 async def bx_topup_step():
-    """USDT на BingX меньше bx_keep — переводим недостающее с кошелька бота. HTX — первая: пока не хватает там, на BingX не шлём."""
+    """USDT на BingX меньше bx_keep — переводим недостающее: кошелёк бота → промежуточный → BingX. HTX — первая: пока не хватает там, на BingX не шлём."""
     keep = D(str(arb.get("bx_keep") or 0))
     if keep <= 0 or not exchanges.BINGX["key"] or not store["loaded"] or not arb["enabled"] or arb["dry_run"] or halted() or _stopping["on"]:
         return
+    if (arb.get("bx_topup_wait") or {}).get("hop") == 1:
+        return await _bx_topup_forward()
     if arb.get("bx_sweep_try") or arb.get("bx_sweep_wd"):
         return _bxt_say("жду: с BingX идёт вывод")
-    if await _bx_topup_waiting():
+    if await _bx_topup_waiting() or arb.get("bx_topup_wait"):
         return
+    if not RELAY["acct"]:
+        return _bxt_say("не задан ключ промежуточного кошелька (/arb_key relay)")
     (spot, locked), fund = await asyncio.gather(bx_balance("USDT"), bxs_fund("USDT"))
     if await bx_sell_blocked():
         return _bxt_say("у ключа BingX нет права Universal Transfer: пополнение легло бы на Fund, покупать с него нельзя")
@@ -15923,32 +16046,32 @@ async def bx_topup_step():
             return _bxt_say(f"на BingX не хватает {fmt(need.quantize(D('0.01')))} USDT, но сначала пополняю HTX")
     ways = await _bx_topup_ways()
     if not ways:
-        return _bxt_say(f"на BingX не хватает {fmt(need.quantize(D('0.01')))} USDT, а на кошельке бота свободных нет (BNB / Arbitrum / Avalanche / Aptos)")
-    bal, net, token, dec, n = max(ways, key=lambda o: o[0])
+        return _bxt_say(f"на BingX не хватает {fmt(need.quantize(D('0.01')))} USDT, а на кошельке бота свободных нет (Arbitrum / Aptos)")
+    # Сначала Aptos: после депозита в Arbitrum BingX минут 20 не даёт ничего выводить, и купленные монеты ждали бы.
+    bal, net, n = max(ways, key=lambda o: (o[1] == "apt", o[0]))
+    if net != "apt" and any(is_bx(d) and _dd(d, "unw_qty") > 0 for d in deals.values()):
+        return _bxt_say("жду: сначала выведу с BingX купленные монеты — депозит в Arbitrum задержал бы вывод")
     first = net not in (arb.get("bx_topup_ok") or {})
     least = max(TOPUP_MIN, D(n["dep_min"]))
     amount = round_down(min(need, bal, least if first else need), D("0.01"))  # новая сеть — сначала пробный перевод
     if amount < least:
         return _bxt_say(f"на кошельке бота {fmt(bal)} USDT — меньше минимума BingX")
-    address, memo = await bxs_deposit_address("USDT", n)
-    if memo or not re.fullmatch(r"0x[0-9a-fA-F]{64}" if net == "apt" else r"0x[0-9a-fA-F]{40}", address):
-        raise ExchangeError("BingX дал неподходящий адрес депозита USDT — не шлю")
-    if _stopping["on"] or halted():
+    if net != "apt" and not await relay_gas_fill(net, ARB_USDT, RELAY["acct"]):
+        return _bxt_say("на промежуточном кошельке нет газа (ETH в Arbitrum), и у бота его не хватает")
+    if _stopping["on"] or halted() or not arb.get("bx_keep"):
         return
-    title = "Aptos" if net == "apt" else NET_TITLES[net]
-    # Запись — до отправки: ответ мог потеряться, а деньги уйти. Второй раз не шлём, пока не разберёмся.
-    w = arb["bx_topup_wait"] = {"t": time.time(), "amount": str(amount), "tx": "", "net": net, "token": token, "dec": dec, "bal": str(bal)}
+    # Запись — до отправки. Оборвётся — ждём деньги на промежуточном кошельке; не придут за полчаса — начнём заново.
+    w = arb["bx_topup_wait"] = {"hop": 1, "t": time.time(), "amount": str(amount), "tx": "", "net": net, "trial": bool(first and need > amount)}
     await save()
-    with sending("перевод USDT на BingX"):
+    with sending("перевод USDT на промежуточный кошелёк"):
         if net == "apt":
-            w["tx"] = str(await aptos_send_usdt(address, int(amount * D(10) ** dec)))
+            await aptos_send_usdt(relay_aptos_keys()[2], int(amount * D(10) ** 6))
         else:
-            tx, raw = await evm_send_all(net, token, address, int(amount * D(10) ** dec))
-            w.update(tx=str(tx), amount=str(D(raw) / D(10) ** dec))
+            _, raw = await evm_send_all(net, ARB_USDT, RELAY["acct"].address, int(amount * D(10) ** 6))
+            w["amount"] = str(D(raw) / D(10) ** 6)
     await save()
-    _bxt_say(f"перевёл {fmt(D(w['amount']))} USDT ({title})")
-    await notify(f"💵 Пополнил BingX: {fmt(D(w['amount']))} USDT, сеть {title}"
-                 + (" — пробный перевод. Зачислят — отправлю остальное" if first and need > amount else "") + f".\ntx: <code>{w['tx']}</code>")
+    if arb.get("bx_topup_wait") is w:
+        await _bx_topup_forward()
 
 
 async def topup_loop():
