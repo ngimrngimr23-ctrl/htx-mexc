@@ -1592,6 +1592,10 @@ async def gate_deposit_address(coin, net_entry):
             return data["address"].strip(), None
     got = "; ".join(f"{r.get('chain')}: {'ошибка выдачи' if int(r.get('obtain_failed') or 0) else (r.get('address') or 'пусто')}"
                     for r in rows) or f"сетей нет, общий адрес: {data.get('address') or 'пусто'}"
+    if any(int(r.get("obtain_failed") or 0) for r in rows) or re.search(r"generat", str(data.get("address") or ""), re.I):
+        # Первый запрос по монете: Gate создаёт адрес только сейчас (AKT 01.01 — готов через 16 сек.). _is_net_error: молча повторяем.
+        raise ExchangeError(f"Gate создаёт адрес депозита {coin} в сети {net_entry['chain']} (отдал: {got[:200]}). Если это "
+                            f"не проходит — открой депозит {coin} на сайте Gate в этой сети")
     raise ExchangeError(f"Gate: не удалось получить адрес депозита {coin} в сети {net_entry['chain']} "
                         f"(Gate отдал: {got[:200]}). Если адреса нет — открой один раз депозит {coin} "
                         f"на сайте Gate в этой сети, Gate его создаст")
@@ -5787,7 +5791,8 @@ def _is_net_error(e):
     """Обрыв связи / таймаут / 5xx биржи — пройдёт само, на следующем проходе."""
     return (isinstance(e, (asyncio.TimeoutError, aiohttp.ClientError, RpcUnavailable, json.JSONDecodeError))
             or bool(re.search(r"HTTP (5\d\d|429)|'code': 429|Too many requests|rate limit|credit rate exceeded|"
-                              r"network issue, please retry",  # BingX 100500: сбой у них самих
+                              r"network issue, please retry|"  # BingX 100500: сбой у них самих
+                              r"Gate создаёт адрес депозита",
                               str(e), re.I)))
 
 
